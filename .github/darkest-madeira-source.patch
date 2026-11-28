@@ -1,6 +1,6 @@
 diff --git a/.github/workflows/build-ipa.yml b/.github/workflows/build-ipa.yml
 new file mode 100644
-index 0000000..d36b08c
+index 0000000000000000000000000000000000000000..d36b08c5132a2f6a7b38db9c97522c853a2f61fd
 --- /dev/null
 +++ b/.github/workflows/build-ipa.yml
 @@ -0,0 +1,21 @@
@@ -26,7 +26,7 @@ index 0000000..d36b08c
 +    with:
 +      configuration: ${{ inputs.configuration || 'Release' }}
 diff --git a/.github/workflows/build.yml b/.github/workflows/build.yml
-index 71a7976..5c2dea6 100644
+index 71a79769ccd0065436b8f72f0f315a41dbc1e124..5c2dea64185049631df0c8cdf46cc240572d53b3 100644
 --- a/.github/workflows/build.yml
 +++ b/.github/workflows/build.yml
 @@ -1,14 +1,19 @@
@@ -100,7 +100,7 @@ index 71a7976..5c2dea6 100644
            compression-level: 0
 diff --git a/PORT_AUDIT.md b/PORT_AUDIT.md
 new file mode 100644
-index 0000000..438eb19
+index 0000000000000000000000000000000000000000..6c8fdb0b878cb77b9381b7a3115341fc66d6c357
 --- /dev/null
 +++ b/PORT_AUDIT.md
 @@ -0,0 +1,36 @@
@@ -137,11 +137,11 @@ index 0000000..438eb19
 +
 +## 侧载与验收
 +
-+从 Actions 下载 `DarkestDungeon-iOS-Madeira-unsigned.ipa` artifact，解开外层 ZIP 后用支持 Madeira 的工具签名安装。检查应用中的 JIT 和 Memory+，再导入游戏。JIT 的设备设置沿用 [上游文档](docs/JIT.md)。
++从 Actions 下载 `DarkestDungeon-iOS-Madeira-unsigned.ipa` artifact，解开外层 ZIP 后用支持 Madeira 的工具签名安装。检查应用中的 JIT 和 Memory+，再导入游戏。JIT 的设备设置沿用 [上游文档](docs/JIT.md)。启动器提供「JIT 设置」。在 LiveContainer 内使用 StikDebug，开启 Use LiveContainer’s Bundle ID，把本机配对文件导入 StikDebug，然后连接 LocalDevVPN 并点「用 StikDebug 启用 JIT」。
 +
 +真机上用相同存档依次检查主菜单、进地牢、完整战斗、道具拖拽和保存重开。按住 A 或 D 时用另一根手指点击游戏，测试 Shift 锁定、双指轻点、长按阈值和自动隐藏齿轮。修改 HUD 后重开确认读取 `hud_config.json`。云端包使用 Wine 的 C++ 运行库。当游戏报告缺少微软运行库时，可按 [上游说明](tools/fetch-vcruntime.md) 准备用户本地的 VC++ 运行库。
 diff --git a/app/Madeira.xcodeproj/project.pbxproj b/app/Madeira.xcodeproj/project.pbxproj
-index cf86a5a..9553eb0 100644
+index cf86a5a9bb724b42d67993b3c1bec9e6628b21e2..411ba727db68a6e39fc848b67943337eaa263c45 100644
 --- a/app/Madeira.xcodeproj/project.pbxproj
 +++ b/app/Madeira.xcodeproj/project.pbxproj
 @@ -99,6 +99,8 @@
@@ -198,8 +198,44 @@ index cf86a5a..9553eb0 100644
  				MTL_ENABLE_DEBUG_INFO = NO;
  				MTL_FAST_MATH = YES;
  				SDKROOT = iphoneos;
+@@ -1351,7 +1359,7 @@
+ 				CODE_SIGN_ENTITLEMENTS = Madeira/Madeira.entitlements;
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Automatic;
+-				CURRENT_PROJECT_VERSION = 5;
++				CURRENT_PROJECT_VERSION = 6;
+ 				DEVELOPMENT_TEAM = V8NU3FX3TL;
+ 				GENERATE_INFOPLIST_FILE = NO;
+ 				HEADER_SEARCH_PATHS = (
+@@ -1403,7 +1411,7 @@
+ 				"OTHER_LDFLAGS[sdk=iphoneos*]" = ("$(inherited)", "$(MADEIRA_VULKAN_LDFLAGS)");
+ 				CODE_SIGN_ENTITLEMENTS = Madeira/Madeira.entitlements;
+ 				CODE_SIGN_STYLE = Automatic;
+-				CURRENT_PROJECT_VERSION = 5;
++				CURRENT_PROJECT_VERSION = 6;
+ 				DEVELOPMENT_TEAM = V8NU3FX3TL;
+ 				GENERATE_INFOPLIST_FILE = NO;
+ 				HEADER_SEARCH_PATHS = (
+@@ -1453,7 +1461,7 @@
+ 				APPLICATION_EXTENSION_API_ONLY = YES;
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Automatic;
+-				CURRENT_PROJECT_VERSION = 5;
++				CURRENT_PROJECT_VERSION = 6;
+ 				DEVELOPMENT_TEAM = V8NU3FX3TL;
+ 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(SRCROOT)/Frameworks/StikJIT.xcframework/ios-arm64";
+ 				GENERATE_INFOPLIST_FILE = NO;
+@@ -1484,7 +1492,7 @@
+ 			buildSettings = {
+ 				APPLICATION_EXTENSION_API_ONLY = YES;
+ 				CODE_SIGN_STYLE = Automatic;
+-				CURRENT_PROJECT_VERSION = 5;
++				CURRENT_PROJECT_VERSION = 6;
+ 				DEVELOPMENT_TEAM = V8NU3FX3TL;
+ 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(SRCROOT)/Frameworks/StikJIT.xcframework/ios-arm64";
+ 				GENERATE_INFOPLIST_FILE = NO;
 diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
-index 0c85315..e3583d7 100644
+index 0c8531537d14f2b2b60cbd7c7d8a350eab377847..e3583d7f98f9dd5811d314d04cdaaf5d6a7f18cd 100644
 --- a/app/Madeira/ContentView.swift
 +++ b/app/Madeira/ContentView.swift
 @@ -356,7 +356,9 @@ final class MetalBackedView: UIView {
@@ -514,7 +550,7 @@ index 0c85315..e3583d7 100644
      /// The dismissal gesture must never take a control's drag on iOS 26.
 diff --git a/app/Madeira/DarkestHUD.swift b/app/Madeira/DarkestHUD.swift
 new file mode 100644
-index 0000000..bad5fa3
+index 0000000000000000000000000000000000000000..bad5fa3ee53435db57b608f912aa71f1f80e9b3e
 --- /dev/null
 +++ b/app/Madeira/DarkestHUD.swift
 @@ -0,0 +1,339 @@
@@ -859,10 +895,10 @@ index 0000000..bad5fa3
 +}
 diff --git a/app/Madeira/DarkestPort.swift b/app/Madeira/DarkestPort.swift
 new file mode 100644
-index 0000000..be6ee37
+index 0000000000000000000000000000000000000000..eaec556eca68ffd11cc290b7af3eed72343e7c76
 --- /dev/null
 +++ b/app/Madeira/DarkestPort.swift
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,275 @@
 +import Foundation
 +import SwiftUI
 +import UIKit
@@ -1059,12 +1095,12 @@ index 0000000..be6ee37
 +struct DarkestLaunchView: View {
 +    let play: (URL, String) -> Void
 +    let enableJIT: () -> Void
++    @ObservedObject private var jit = JITCoordinator.shared
 +    @ObservedObject private var library = LibraryModel.shared
 +    @AppStorage("ddExecutable") private var selected = ""
 +    @AppStorage("ddArguments") private var arguments = ""
 +    @State private var executable: URL?
 +    @State private var showFiles = false
-+    @State private var showJIT = false
 +    @State private var showMemory = false
 +
 +    private func scan() {
@@ -1098,12 +1134,17 @@ index 0000000..be6ee37
 +                    .textInputAutocapitalization(.never).autocorrectionDisabled()
 +                Button("开始游戏") {
 +                    guard let executable else { return }
-+                    guard StikJITHelper.ready else { showJIT = true; return }
 +                    guard EntitlementStatus.check().increasedMemory else { showMemory = true; return }
 +                    play(executable, arguments)
 +                }
-+                .disabled(executable == nil)
-+                Button("启用 JIT", action: enableJIT)
++                .disabled(executable == nil || jit.busy)
++                Button(MadeiraBuiltInJIT.isRunningInLiveContainer ? "用 StikDebug 启用 JIT" : "启用 JIT", action: enableJIT)
++                    .disabled(jit.busy)
++                Button("JIT 设置") { jit.showSetup = true }
++                    .disabled(jit.busy)
++                if let status = jit.status, jit.busy {
++                    ProgressView(status)
++                }
 +                Text(EntitlementStatus.check().increasedMemory ? "Memory+ 已启用" : "Memory+ 未启用")
 +                    .foregroundStyle(.secondary)
 +            }
@@ -1125,12 +1166,6 @@ index 0000000..be6ee37
 +                scan()
 +            } catch { library.error = error.localizedDescription }
 +        }
-+        .alert("需要启用 JIT", isPresented: $showJIT) {
-+            Button("打开 JIT 设置", action: enableJIT)
-+            Button("返回", role: .cancel) {}
-+        } message: {
-+            Text("使用 Madeira 的 JIT 流程或设备已配置的 StikDebug，确认 JIT 就绪后再开始游戏。")
-+        }
 +        .alert("需要 Memory+", isPresented: $showMemory) {
 +            Button("继续尝试启动") { if let executable { play(executable, arguments) } }
 +            Button("返回", role: .cancel) {}
@@ -1140,7 +1175,7 @@ index 0000000..be6ee37
 +    }
 +}
 diff --git a/app/Madeira/Info.plist b/app/Madeira/Info.plist
-index 15c078a..346d10c 100644
+index 15c078afbffc33a94d302e4353ca29835e4fb9af..346d10c418fbc803a124ccf105ab28f785a9f3d8 100644
 --- a/app/Madeira/Info.plist
 +++ b/app/Madeira/Info.plist
 @@ -16,7 +16,7 @@
@@ -1152,8 +1187,111 @@ index 15c078a..346d10c 100644
  	<key>CFBundleDocumentTypes</key>
  	<array>
  		<dict>
+diff --git a/app/Madeira/JITBuiltInHost.swift b/app/Madeira/JITBuiltInHost.swift
+index 51bf93a4cdb197e73916679e205ffd51515367e3..d7bc9d91eab9ddd4fe8e0bd31402ba7ebd40a69b 100644
+--- a/app/Madeira/JITBuiltInHost.swift
++++ b/app/Madeira/JITBuiltInHost.swift
+@@ -44,6 +44,8 @@ enum MadeiraBuiltInJIT {
+     /// Requests that have started and not finished, kept alive until they do.
+     private static var running: [HelperRequest] = []
+ 
++    static var isRunningInLiveContainer: Bool { getenv("LC_HOME_PATH") != nil }
++
+     static var unavailableReason: String? {
+ #if targetEnvironment(simulator)
+         return "Built-in JIT is available only on a physical device."
+@@ -51,7 +53,7 @@ enum MadeiraBuiltInJIT {
+         guard #available(iOS 26.0, *) else {
+             return "Built-in JIT requires iOS 26 or later."
+         }
+-        if getenv("LC_HOME_PATH") != nil {
++        if isRunningInLiveContainer {
+             return "Built-in JIT is unavailable inside LiveContainer. Choose StikDebug instead."
+         }
+         return nil
+diff --git a/app/Madeira/JITSetup.swift b/app/Madeira/JITSetup.swift
+index 9d6179b51978f2a9780ca8d5b28d6cc8de6da0ab..56ae231e3d46fd6205b9cf66843bcebb53e0abe9 100644
+--- a/app/Madeira/JITSetup.swift
++++ b/app/Madeira/JITSetup.swift
+@@ -197,6 +197,7 @@ final class JITCoordinator: ObservableObject {
+     }
+ 
+     var resolvedMethod: JITMethod {
++        if MadeiraBuiltInJIT.isRunningInLiveContainer { return .stikDebug }
+         guard method == .automatic else { return method }
+         return StikJITHelper.isAvailable ? .stikDebug : .builtIn
+     }
+@@ -312,7 +313,8 @@ final class JITCoordinator: ObservableObject {
+         case .automatic:
+             assertionFailure("Automatic must resolve to a concrete JIT method")
+         case .stikDebug:
+-            guard StikJITHelper.isAvailable else {
++            // The containing app can control scheme queries in LiveContainer.
++            guard MadeiraBuiltInJIT.isRunningInLiveContainer || StikJITHelper.isAvailable else {
+                 let message = L("StikDebug is not installed. Install it or choose Built-in StikJIT.")
+                 error = message
+                 showSetup = true
+@@ -599,26 +601,33 @@ struct JITSetupView: View {
+         NavigationStack {
+             Form {
+                 Section {
+-                    Picker("Method", selection: $coordinator.method) {
+-                        ForEach(JITMethod.allCases) { method in
+-                            Text(method.title).tag(method)
++                    if MadeiraBuiltInJIT.isRunningInLiveContainer {
++                        LabeledContent("JIT 方式", value: "StikDebug")
++                        Text("在 LiveContainer 中开启 Use LiveContainer’s Bundle ID。把这台 iPhone 的配对文件导入 StikDebug，并连接 LocalDevVPN。")
++                    } else {
++                        Picker("Method", selection: $coordinator.method) {
++                            ForEach(JITMethod.allCases) { method in
++                                Text(method.title).tag(method)
++                            }
+                         }
++                        if coordinator.method == .automatic {
++                            Text(coordinator.automaticDescription)
++                                .font(.caption).foregroundStyle(.secondary)
++                        }
++                        LabeledContent("StikDebug",
++                                       value: StikJITHelper.isAvailable ? L("Installed") : L("Not detected"))
++                        LabeledContent("Built-in helper",
++                                       value: MadeiraBuiltInJIT.isAvailable ? "Available" : "Unavailable")
+                     }
+-                    if coordinator.method == .automatic {
+-                        Text(coordinator.automaticDescription)
+-                            .font(.caption).foregroundStyle(.secondary)
+-                    }
+-                    LabeledContent("StikDebug",
+-                                   value: StikJITHelper.isAvailable ? L("Installed") : L("Not detected"))
+-                    LabeledContent("Built-in helper",
+-                                   value: MadeiraBuiltInJIT.isAvailable ? "Available" : "Unavailable")
+                 } header: {
+                     Text("JIT method")
+                 } footer: {
+-                    Text("Automatic uses StikDebug when it is installed. Madeira does not silently change methods after a failure.")
++                    if !MadeiraBuiltInJIT.isRunningInLiveContainer {
++                        Text("Automatic uses StikDebug when it is installed. Madeira does not silently change methods after a failure.")
++                    }
+                 }
+ 
+-                if coordinator.method != .stikDebug {
++                if !MadeiraBuiltInJIT.isRunningInLiveContainer && coordinator.method != .stikDebug {
+                     Section {
+                         LabeledContent("Pairing", value: pairingLabel)
+                         if OnDevicePairing.isSupported {
+@@ -651,8 +660,9 @@ struct JITSetupView: View {
+                     }
+                 } else {
+                     Section {
+-                        if StikJITHelper.isAvailable {
+-                            Button("Enable JIT with StikDebug") { coordinator.enable() { _ in } }
++                        if MadeiraBuiltInJIT.isRunningInLiveContainer || StikJITHelper.isAvailable {
++                            Button("用 StikDebug 启用 JIT") { coordinator.enable() { _ in } }
++                                .disabled(coordinator.busy)
+                         } else {
+                             Link("Install StikDebug",
+                                  destination: URL(string: "https://github.com/StikDebug/StikDebug/releases/latest")!)
 diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
-index 651c0d2..b734dd8 100644
+index 651c0d2515ae55e350b459b38836b4e18ad19c5d..b734dd819511e6f7fe597c06e68794d8215c400c 100644
 --- a/app/Madeira/Library.swift
 +++ b/app/Madeira/Library.swift
 @@ -1532,6 +1532,12 @@ final class LibraryModel: ObservableObject {
@@ -1170,7 +1308,7 @@ index 651c0d2..b734dd8 100644
              if path == root.path { return "External/" + root.name }
              if path.hasPrefix(root.path + "/") {
 diff --git a/app/Madeira/LogStore.swift b/app/Madeira/LogStore.swift
-index db4248b..b224c5a 100644
+index db4248b662a397876d7890401f4f8c2069d2d892..b224c5a6f5dd02c9c5e81317817b5e3a74ce220d 100644
 --- a/app/Madeira/LogStore.swift
 +++ b/app/Madeira/LogStore.swift
 @@ -172,9 +172,9 @@ final class LogStore: ObservableObject {
@@ -1194,8 +1332,31 @@ index db4248b..b224c5a 100644
              .sorted {
                  let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                  let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+diff --git a/tests/host/check-jit-method.py b/tests/host/check-jit-method.py
+index 5184340435feb0d9b49ab0e80d24055a71d86ea4..89b5f28bf5b004abbfd8e20bdc03634e689adf64 100644
+--- a/tests/host/check-jit-method.py
++++ b/tests/host/check-jit-method.py
+@@ -144,7 +144,7 @@ project = (root / "app/Madeira.xcodeproj/project.pbxproj").read_text()
+ helper_source = (root / "app/MadeiraJITHelper/MadeiraJITHelper.swift").read_text()
+ require(project.count('PRODUCT_BUNDLE_IDENTIFIER = "$(MADEIRA_BUNDLE_IDENTIFIER)";') == 2
+         and project.count('PRODUCT_BUNDLE_IDENTIFIER = "$(MADEIRA_BUNDLE_IDENTIFIER).JITHelper";') == 2
+-        and project.count("MADEIRA_BUNDLE_IDENTIFIER = com.willfaust.madeora;") == 2
++        and project.count("MADEIRA_BUNDLE_IDENTIFIER = com.aai.darkest.madeira;") == 2
+         and "AppExtensionPoint" not in helper_source,
+         "one setting, MADEIRA_BUNDLE_IDENTIFIER, names the app and the helper")
+ 
+@@ -195,4 +195,9 @@ require("guard jitReadyForLaunch(inLibrary: true, entry: entry.id, then: { start
+         and "then: { startDock(game, compactPool: compactPool, profile: profile) }) else { return }" in content,
+         "Play and Dock starts continue after JIT without repeating the checks already passed")
+ 
++darkest = (app / "DarkestPort.swift").read_text(encoding="utf-8")
++require('Button("JIT 设置") { jit.showSetup = true }' in darkest
++        and "if MadeiraBuiltInJIT.isRunningInLiveContainer { return .stikDebug }" in setup
++        and "guard MadeiraBuiltInJIT.isRunningInLiveContainer || StikJITHelper.isAvailable else {" in setup,
++        "Darkest Dungeon opens JIT setup and lets StikDebug handle LiveContainer requests")
+ print("check-jit-method: PASS")
 diff --git a/tools/build-ipa.sh b/tools/build-ipa.sh
-index 81a36b8..d59623e 100755
+index 81a36b85d98f8d7916b6be06397848b90b0b4304..d59623ea60f1cb970d0f518ff70eac0675d25bed 100755
 --- a/tools/build-ipa.sh
 +++ b/tools/build-ipa.sh
 @@ -52,7 +52,13 @@ log "Building Wine unix libraries"
@@ -1214,7 +1375,7 @@ index 81a36b8..d59623e 100755
  
  log "Building and verifying the bundled runtime components"
 diff --git a/tools/build/package-ipa.sh b/tools/build/package-ipa.sh
-index 65b000c..34126b1 100755
+index 65b000ca0eb84d3515377e1decf41003f2048625..34126b1e7ec5b8b65c19dfb58cb34c205e261130 100755
 --- a/tools/build/package-ipa.sh
 +++ b/tools/build/package-ipa.sh
 @@ -48,23 +48,32 @@ python3 "$ROOT/tools/build/runtime-components.py" bundle "$APP"
@@ -1259,7 +1420,7 @@ index 65b000c..34126b1 100755
  mkdir -p "$DIST/Payload"
  ditto "$APP" "$DIST/Payload/Madeira.app"
 diff --git a/tools/build/runtime-components.py b/tools/build/runtime-components.py
-index 579d0cb..6a20d3f 100755
+index 579d0cb0d90f161c15662ee6f1f89b6b3f2b50db..6a20d3fc62744a5ccbe7aa298fa7cfb25d0ac97c 100755
 --- a/tools/build/runtime-components.py
 +++ b/tools/build/runtime-components.py
 @@ -269,8 +269,16 @@ def validate_ipa(ipa, sdk):
