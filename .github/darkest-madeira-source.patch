@@ -1086,10 +1086,10 @@ index 0000000..92a8cad
 +}
 diff --git a/app/Madeira/DarkestPort.swift b/app/Madeira/DarkestPort.swift
 new file mode 100644
-index 0000000..c406d85
+index 0000000..260cf54
 --- /dev/null
 +++ b/app/Madeira/DarkestPort.swift
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,323 @@
 +import Foundation
 +import SwiftUI
 +import UIKit
@@ -1272,12 +1272,44 @@ index 0000000..c406d85
 +        entry?.relativePath.hasPrefix(driveName + "/") == true
 +    }
 +
++    static func bufferUploadRegistry(_ text: String, now: Int) -> (text: String, changed: Int) {
++        let key = #"Software\Wine\AppDefaults\darkest.exe\OpenGL"#
++        let name = "DisabledExtensions"
++        let section = "[" + SteamInstallRegistry.text(key, quote: "[]") + "]"
++        let valuePrefix = "\"\(name)\"=\""
++        let lines = text.components(separatedBy: "\n")
++        var extensions: [String] = []
++        if let start = lines.firstIndex(where: { $0.lowercased().hasPrefix(section.lowercased()) }) {
++            let entries = lines.dropFirst(start + 1).prefix { !$0.hasPrefix("[") }
++            if let line = entries.first(where: { $0.lowercased().hasPrefix(valuePrefix.lowercased()) }) {
++                let value = line.dropFirst(valuePrefix.count).prefix { $0 != "\"" }
++                extensions = value.split(separator: " ").map(String.init)
++            }
++        }
++        // This engine checks the advertised ARB extension before using its mapped
++        // vertex buffers. Without it the same renderer uploads with glBufferSubData.
++        let mappedBuffers = "GL_ARB_map_buffer_range"
++        if !extensions.contains(mappedBuffers) { extensions.append(mappedBuffers) }
++        let value = SteamInstallValue(hive: .user, key: key, name: name,
++                                      data: .string(extensions.joined(separator: " ")), followsInstall: true)
++        return SteamInstallRegistry.write([value], in: text, now: now)
++    }
++
 +    static func configureGraphics() throws {
 +        let fm = FileManager.default
 +        let gl = Bundle.main.bundleURL.appendingPathComponent("gl")
 +        guard ["libOSMesa.dylib", "libMoltenVK.dylib"].allSatisfy({
 +            fm.fileExists(atPath: gl.appendingPathComponent($0).path)
 +        }) else { throw Failure("本 IPA 缺少桌面 OpenGL 运行库，请使用含 Zink 和 MoltenVK 的构建。") }
++        let prefix = documents.appendingPathComponent("wine", isDirectory: true)
++        guard fm.isReadableFile(atPath: prefix.appendingPathComponent("user.reg").path) else {
++            throw Failure("Wine 的 user.reg 无法读取，无法应用战役渲染兼容设置。")
++        }
++        let now = Int(Date().timeIntervalSince1970)
++        try SteamInstallScripts.rewrite(hives: [.user], prefix: prefix) { _, text in
++            bufferUploadRegistry(text, now: now)
++        }
++        LogStore.shared.log("[dd-gl] Darkest.exe: use glBufferSubData for dynamic vertex buffers")
 +        let cache = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0]
 +            .appendingPathComponent("dd_shader_cache", isDirectory: true)
 +        try fm.createDirectory(at: cache, withIntermediateDirectories: true)
@@ -1332,14 +1364,16 @@ index 0000000..c406d85
 +            Section("启动") {
 +                TextField("自定义命令行参数", text: $arguments)
 +                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-+                Button("开始游戏") {
++                Button(StikJITHelper.ready ? "开始游戏" : "开始游戏并启用 JIT") {
 +                    guard let executable else { return }
 +                    guard EntitlementStatus.check().increasedMemory else { showMemory = true; return }
 +                    play(executable, arguments)
 +                }
 +                .disabled(executable == nil || jit.busy)
-+                Button(MadeiraBuiltInJIT.isRunningInLiveContainer ? "用 StikDebug 启用 JIT" : "启用 JIT", action: enableJIT)
-+                    .disabled(jit.busy)
++                if !StikJITHelper.ready {
++                    Button(MadeiraBuiltInJIT.isRunningInLiveContainer ? "用 StikDebug 启用 JIT" : "仅启用 JIT", action: enableJIT)
++                        .disabled(jit.busy)
++                }
 +                Button("JIT 设置") { jit.showSetup = true }
 +                    .disabled(jit.busy)
 +                if let status = jit.status, jit.busy {
@@ -1347,6 +1381,11 @@ index 0000000..c406d85
 +                }
 +                Text(EntitlementStatus.check().increasedMemory ? "Memory+ 已启用" : "Memory+ 未启用")
 +                    .foregroundStyle(.secondary)
++                if MadeiraBuiltInJIT.isRunningInLiveContainer, let url = StikJITHelper.scriptURL {
++                    ShareLink(item: url) { Label("导出 LiveContainer JIT 脚本", systemImage: "square.and.arrow.up") }
++                    Text("在 LiveContainer 的游戏设置中开启「使用 JIT 启动」，选中导出的脚本。之后从 LiveContainer 启动游戏即可自动请求 JIT。")
++                        .font(.footnote).foregroundStyle(.secondary)
++                }
 +            }
 +            Section("Mod 与存档") {
 +                Text("将每个解压后的 PC 数据 Mod 文件夹放进 DarkestDungeon/mods，结束当前会话后重新启动游戏。存档在 DarkestDungeon/saves，删除应用前请通过「文件」备份。")
@@ -1561,6 +1600,24 @@ index db4248b..b224c5a 100644
              .sorted {
                  let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                  let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+diff --git a/app/Madeira/StikJITHelper.swift b/app/Madeira/StikJITHelper.swift
+index 70fbc8f..83bfd19 100644
+--- a/app/Madeira/StikJITHelper.swift
++++ b/app/Madeira/StikJITHelper.swift
+@@ -29,8 +29,12 @@ enum StikJITHelper {
+ 
+     /// The script in Copy Bundle Resources is the single source used by both
+     /// StikDebug and Built-in StikJIT.
++    static var scriptURL: URL? {
++        Bundle.main.url(forResource: "madeira-jit", withExtension: "js")
++    }
++
+     static var scriptData: Data? {
+-        guard let url = Bundle.main.url(forResource: "madeira-jit", withExtension: "js") else { return nil }
++        guard let url = scriptURL else { return nil }
+         return try? Data(contentsOf: url)
+     }
+ 
 diff --git a/app/Madeira/WineProcessBridge.m b/app/Madeira/WineProcessBridge.m
 index d528ab5..1ed81de 100644
 --- a/app/Madeira/WineProcessBridge.m
@@ -2005,12 +2062,12 @@ index 0000000..8268735
 +     {
 diff --git a/tests/host/check-darkest-hud.py b/tests/host/check-darkest-hud.py
 new file mode 100644
-index 0000000..3e314b7
+index 0000000..631c7e5
 --- /dev/null
 +++ b/tests/host/check-darkest-hud.py
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,132 @@
 +#!/usr/bin/env python3
-+"""Run the Darkest HUD hit testing and click timing without UIKit or a game session."""
++"""Run the Darkest HUD and launch registry checks without UIKit or a game session."""
 +from pathlib import Path
 +import os
 +import subprocess
@@ -2021,6 +2078,15 @@ index 0000000..3e314b7
 +source = (root / "app/Madeira/DarkestHUD.swift").read_text(encoding="utf-8")
 +model = source[source.index("enum DarkestKey:"):source.index("/// A touch belongs")]
 +model = model.replace("@Published ", "").replace(": ObservableObject", "")
++
++port_source = (root / "app/Madeira/DarkestPort.swift").read_text(encoding="utf-8")
++buffer_profile = port_source[port_source.index("    static func bufferUploadRegistry("):
++                             port_source.index("    static func configureGraphics(")]
++registry_source = (root / "app/Madeira/DockInstallers.swift").read_text(encoding="utf-8")
++registry = registry_source[registry_source.index("struct SteamInstallValue:"):
++                           registry_source.index("    /// Writes the values into the prefix's system.reg")]
++keys = registry_source[registry_source.index("    static func keys(_ hive:"):
++                       registry_source.index("    /// Install scripts:")]
 +
 +harness = r'''
 +import Foundation
@@ -2045,6 +2111,9 @@ index 0000000..3e314b7
 +var pressed = Set<Int32>()
 +func winios_post_key(_ key: Int32, _ down: Int32) {
 +    if down == 0 { pressed.remove(key) } else { pressed.insert(key) }
++}
++enum SteamInstallRun {
++    enum Hive: Sendable { case machine, user }
 +}
 +'''
 +
@@ -2105,11 +2174,29 @@ index 0000000..3e314b7
 +RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
 +precondition(events.suffix(2) == ["next down", "next up"] && events.count == 6)
 +print("Darkest touch clicks preserve a press interval and release exactly once")
++
++let key = #"[Software\\Wine\\AppDefaults\\darkest.exe\\OpenGL]"#
++let unrelated = #"[Software\\Wine\\OpenGL] 1700000000"# + "\n" +
++    #""DisabledExtensions"="GL_ARB_texture_storage""#
++let original = "WINE REGISTRY Version 2\n\n" + unrelated + "\n"
++let compatibility = DarkestRegistry.bufferUploadRegistry(original, now: 1700000001)
++precondition(compatibility.changed == 1 && compatibility.text.contains(unrelated))
++precondition(compatibility.text.contains(key + " 1700000001\n" +
++    #""DisabledExtensions"="GL_ARB_map_buffer_range""#))
++let configured = original + "\n" + key + " 1700000000\n" +
++    #""DisabledExtensions"="GL_ARB_buffer_storage""# + "\n"
++let merged = DarkestRegistry.bufferUploadRegistry(configured, now: 1700000001)
++precondition(merged.changed == 1 && merged.text.contains(unrelated))
++precondition(merged.text.contains(#""DisabledExtensions"="GL_ARB_buffer_storage GL_ARB_map_buffer_range""#))
++precondition(DarkestRegistry.bufferUploadRegistry(merged.text, now: 1700000002).changed == 0)
++print("Darkest GL upload compatibility applies only to Darkest.exe and merges existing settings")
 +'''
 +
 +with tempfile.TemporaryDirectory(prefix="darkest-hud-") as directory:
 +    main = Path(directory) / "main.swift"
-+    main.write_text(harness + "\n" + model + "\n" + checks, encoding="utf-8")
++    assembled = "\n".join([harness, model, "enum DarkestRegistry {", buffer_profile, "}",
++                           "enum SteamInstallScripts {", keys, "}", registry, "}", checks])
++    main.write_text(assembled, encoding="utf-8")
 +    subprocess.run([os.environ.get("SWIFT", "swift"), str(main), directory], check=True)
 diff --git a/tests/host/check-jit-method.py b/tests/host/check-jit-method.py
 index 5184340..89b5f28 100644
