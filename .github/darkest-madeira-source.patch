@@ -239,10 +239,22 @@ index cf86a5a..2d4865e 100644
  				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(SRCROOT)/Frameworks/StikJIT.xcframework/ios-arm64";
  				GENERATE_INFOPLIST_FILE = NO;
 diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
-index 0c85315..57b7acc 100644
+index 0c85315..867e69d 100644
 --- a/app/Madeira/ContentView.swift
 +++ b/app/Madeira/ContentView.swift
-@@ -356,7 +356,9 @@ final class MetalBackedView: UIView {
+@@ -289,7 +289,10 @@ final class MetalBackedView: UIView {
+ 
+     override func didMoveToWindow() {
+         super.didMoveToWindow()
+-        guard let w = window else { return }   // detach: leave the host be
++        guard let w = window else {
++            if darkestTouch { resetDarkestPointer() }
++            return
++        }
+         MetalBackedView.keyboardTarget = self  // keyboard button targets the live view
+         // SwiftUI ancestors attach gesture recognizers that can delay or
+         // cancel raw touch delivery (double-tap timing is exactly what
+@@ -356,7 +359,9 @@ final class MetalBackedView: UIView {
          }
          let client = pointerRect()
          let g = GameSurfaceLayout.map(point: p, guest: client.size, bounds: gameRect(), mode: .stretch)
@@ -253,8 +265,20 @@ index 0c85315..57b7acc 100644
      }
  
      // ==================================================================
-@@ -382,7 +384,27 @@ final class MetalBackedView: UIView {
+@@ -370,6 +375,7 @@ final class MetalBackedView: UIView {
+     // the gesture resolves, so a multi-finger tap never leaves a stray click.
+     // ==================================================================
+     private var tmDownPoints: [ObjectIdentifier: CGPoint] = [:]
++    private var tmLiveTouches: Set<UITouch> = []
+     private var tmGestureDownPoint = CGPoint.zero
+     private var tmPeak = 0
+     private var tmResolved = false
+@@ -380,12 +386,40 @@ final class MetalBackedView: UIView {
+     private var tmScrollAccum: CGFloat = 0
+     private static let tmHoldDelay: TimeInterval = 0.25
      private static let tmSlop: CGFloat = 10
++    private static let darkestDragSlop: CGFloat = 12
++    private let darkestClick = DarkestTouchClick()
      private let F_MDOWN: UInt32 = 0x20, F_MUP: UInt32 = 0x40
  
 -    private var touchPointerMode: Bool { InputSettings.shared.touchMode }
@@ -266,23 +290,48 @@ index 0c85315..57b7acc 100644
 +    private var relativeTrackpad: Bool { !darkestTouch && InputSettings.shared.relative }
 +
 +    static func resetDarkestTouchMode() {
-+        guard let view = keyboardTarget else { return }
-+        if let finger = view.tmDragTouch {
-+            let (x, y) = view.mapTouch(finger)
-+            view.postSurfaceTouchUp(x, y)
++        guard let view = keyboardTarget, view.darkestTouch else { return }
++        view.resetDarkestPointer()
++    }
++
++    private func resetDarkestPointer() {
++        darkestClick.finish()
++        if let finger = tmDragTouch {
++            let (x, y) = mapTouch(finger)
++            postSurfaceTouchUp(x, y)
 +        }
-+        if view.dragActive { view.postPointer(view.F_LUP) }
-+        view.tmResetGesture()
-+        view.touchGeneration += 1
-+        view.touchStartTime = 0
-+        view.dragActive = false
-+        view.dragTouch = nil
-+        view.twoFingerActive = false
++        if dragActive { postPointer(F_LUP) }
++        tmResetGesture()
++        touchGeneration += 1
++        touchStartTime = 0
++        dragActive = false
++        dragTouch = nil
++        twoFingerActive = false
 +    }
  
      private func tmResetGesture() {
          tmDownPoints.removeAll()
-@@ -422,36 +444,63 @@ final class MetalBackedView: UIView {
++        tmLiveTouches.removeAll()
+         tmGestureDownPoint = .zero
+         tmPeak = 0
+         tmResolved = false
+@@ -416,42 +450,77 @@ final class MetalBackedView: UIView {
+     /// left-button only, so these go through winios_pointer with ABSOLUTE.
+     private func tmAbsoluteClick(down: UInt32, up: UInt32, at p: CGPoint) {
+         let (x, y) = mapPoint(p)
+-        postSurfacePointer(x, y, down | F_ABS)
+-        postSurfacePointer(x, y, up | F_ABS)
++        if darkestTouch {
++            darkestClick.start(down: { postSurfacePointer(x, y, F_MOVE | down | F_ABS) },
++                               up: { [weak self] in
++                guard let self else { return }
++                self.postSurfacePointer(x, y, up | self.F_ABS)
++            })
++        } else {
++            postSurfacePointer(x, y, down | F_ABS)
++            postSurfacePointer(x, y, up | F_ABS)
++        }
+     }
  
      private func touchModeBegan(_ touches: Set<UITouch>) {
          guard !tmResolved else { return }   // a finger joining mid-drag changes nothing
@@ -293,9 +342,11 @@ index 0c85315..57b7acc 100644
 +            let point = t.location(in: self)
 +            if !darkestTouch || surface.contains(point) {
 +                tmDownPoints[ObjectIdentifier(t)] = point
++                if darkestTouch { tmLiveTouches.insert(t) }
 +            }
          }
 +        guard tmDownPoints.count > previousCount else { return }
++        if darkestTouch && previousCount == 0 { darkestClick.finish() }
          tmPeak = max(tmPeak, tmDownPoints.count)
 -        if tmDownPoints.count == 1, let t = touches.first {
 +        if tmDownPoints.count == 1, let t = touches.first(where: { tmDownPoints[ObjectIdentifier($0)] != nil }) {
@@ -325,14 +376,12 @@ index 0c85315..57b7acc 100644
          }
      }
  
--    private func touchModeMoved(_ touches: Set<UITouch>, _ event: UIEvent?) {
 +    private func activePointerTouches(_ event: UIEvent?) -> [UITouch] {
-         let active = activeTouches(event)
-+        guard darkestTouch else { return active }
-+        return active.filter { tmDownPoints[ObjectIdentifier($0)] != nil }
++        darkestTouch ? Array(tmLiveTouches) : activeTouches(event)
 +    }
 +
-+    private func touchModeMoved(_ touches: Set<UITouch>, _ event: UIEvent?) {
+     private func touchModeMoved(_ touches: Set<UITouch>, _ event: UIEvent?) {
+-        let active = activeTouches(event)
 +        let active = activePointerTouches(event)
          if !tmResolved, tmDownPoints.count == 2, active.count == 2 {
              let avg = avgPoint(active)
@@ -352,17 +401,27 @@ index 0c85315..57b7acc 100644
              let (mx, my) = mapPoint(avg)
              while tmScrollAccum <= -14 { tmScrollAccum += 14
                  postSurfacePointer(mx, my, F_WHEEL, data: UInt32(bitPattern: Int32(-120))) }
-@@ -472,7 +521,8 @@ final class MetalBackedView: UIView {
+@@ -472,7 +541,8 @@ final class MetalBackedView: UIView {
                  if hypot(p.x - down.x, p.y - down.y) > Self.tmSlop { tmSlopBroken = true }
                  continue
              }
 -            if hypot(p.x - down.x, p.y - down.y) > Self.tmSlop {
-+            let dragSlop: CGFloat = darkestTouch ? 6 : Self.tmSlop
++            let dragSlop = darkestTouch ? Self.darkestDragSlop : Self.tmSlop
 +            if hypot(p.x - down.x, p.y - down.y) > dragSlop {
                  tmSlopBroken = true
                  tmCommitDrag(t)                  // button down at the ORIGINAL point
                  let (x, y) = mapPoint(p)
-@@ -488,13 +538,17 @@ final class MetalBackedView: UIView {
+@@ -482,22 +552,35 @@ final class MetalBackedView: UIView {
+     }
+ 
+     private func touchModeEnded(_ touches: Set<UITouch>, _ event: UIEvent?) {
++        if darkestTouch {
++            guard !tmLiveTouches.isDisjoint(with: touches) else { return }
++            tmLiveTouches.subtract(touches)
++        }
+         if tmResolved, let d = tmDragTouch, touches.contains(d) {
+             let (x, y) = mapPoint(d.location(in: self))
+             postSurfaceTouchUp(x, y)
              tmResetGesture()
              return
          }
@@ -378,15 +437,29 @@ index 0c85315..57b7acc 100644
          guard !brokeSlop else { return }
          switch peak {
          case 1:
-+            if darkestTouch { DarkestHUDModel.shared.gameplayTap() }
              let (x, y) = mapPoint(mid)
-             postSurfaceTouchDown(x, y)
-             postSurfaceTouchUp(x, y)
-@@ -505,13 +559,14 @@ final class MetalBackedView: UIView {
+-            postSurfaceTouchDown(x, y)
+-            postSurfaceTouchUp(x, y)
++            if darkestTouch {
++                DarkestHUDModel.shared.gameplayTap()
++                darkestClick.start(down: { postSurfaceTouchDown(x, y) },
++                                   up: { [weak self] in self?.postSurfaceTouchUp(x, y) })
++            } else {
++                postSurfaceTouchDown(x, y)
++                postSurfaceTouchUp(x, y)
++            }
+         case 2: tmAbsoluteClick(down: F_RDOWN, up: F_RUP, at: mid)
+         case 3: tmAbsoluteClick(down: F_MDOWN, up: F_MUP, at: mid)
+         default: break
+@@ -505,13 +588,18 @@ final class MetalBackedView: UIView {
      }
  
      private func touchModeCancelled(_ touches: Set<UITouch>) {
-+        if darkestTouch && !touches.contains(where: { tmDownPoints[ObjectIdentifier($0)] != nil }) { return }
++        if darkestTouch {
++            guard !tmLiveTouches.isDisjoint(with: touches) else { return }
++            resetDarkestPointer()
++            return
++        }
          if tmResolved, let d = tmDragTouch, touches.contains(d) {
              let (x, y) = mapPoint(d.location(in: self))
              postSurfaceTouchUp(x, y)   // never leave the button held
@@ -398,7 +471,25 @@ index 0c85315..57b7acc 100644
      }
  
      // ==================================================================
-@@ -602,7 +657,8 @@ final class MetalBackedView: UIView {
+@@ -567,6 +655,17 @@ final class MetalBackedView: UIView {
+         postSurfacePointer(Int32(Self.cursor.x), Int32(Self.cursor.y), flags, data: UInt32(bitPattern: data))
+     }
+ 
++    private func postTrackpadClick(down: UInt32, up: UInt32) {
++        if darkestTouch {
++            darkestClick.start(down: { postPointer(down) }, up: { [weak self] in
++                self?.postPointer(up)
++            })
++        } else {
++            postPointer(down)
++            postPointer(up)
++        }
++    }
++
+     private func postSurfacePointer(_ x: Int32, _ y: Int32, _ flags: UInt32, data: UInt32 = 0) {
+         guard let event = HardwareInput.shared.surfacePointerEvent(x: x, y: y, flags: flags, data: data) else { return }
+         winios_pointer(event.x, event.y, event.flags, event.data)
+@@ -602,7 +701,8 @@ final class MetalBackedView: UIView {
          return CGPoint(x: x / n, y: y / n)
      }
      private func activeTouches(_ event: UIEvent?) -> [UITouch] {
@@ -408,16 +499,17 @@ index 0c85315..57b7acc 100644
      }
  
      // Direct touches that began while TouchMouseGate was suppressing stay
-@@ -633,7 +689,7 @@ final class MetalBackedView: UIView {
+@@ -633,7 +733,8 @@ final class MetalBackedView: UIView {
          if HardwareInput.shared.interceptTouches(touches, event, .began) { return }
          guard let touches = tmgFilter(touches, .began) else { return }
          if touchPointerMode { touchModeBegan(touches); return }
 -        guard desktopMode else {
++        if darkestTouch { darkestClick.finish() }
 +        guard trackpadRouting else {
              guard let t = touches.first else { return }
              let (x, y) = mapTouch(t)
              postSurfaceTouchDown(x, y)
-@@ -667,7 +723,7 @@ final class MetalBackedView: UIView {
+@@ -667,7 +768,7 @@ final class MetalBackedView: UIView {
                    !self.movedBeyondSlop, !self.twoFingerActive,
                    // ml643: in mouse-look the finger is the CAMERA, not a pointer.
                    // Holding still to line up a shot must not press the mouse.
@@ -426,7 +518,7 @@ index 0c85315..57b7acc 100644
              self.dragActive = true
              self.dragTouch = t
              self.postPointer(self.F_LDOWN)
-@@ -680,7 +736,7 @@ final class MetalBackedView: UIView {
+@@ -680,7 +781,7 @@ final class MetalBackedView: UIView {
          if HardwareInput.shared.interceptTouches(touches, event, .moved) { return }
          guard let touches = tmgFilter(touches, .moved) else { return }
          if touchPointerMode { touchModeMoved(touches, event); return }
@@ -435,7 +527,7 @@ index 0c85315..57b7acc 100644
              guard let t = touches.first else { return }
              let (x, y) = mapTouch(t)
              postSurfaceTouchMove(x, y)
-@@ -735,7 +791,7 @@ final class MetalBackedView: UIView {
+@@ -735,7 +836,7 @@ final class MetalBackedView: UIView {
           * slides left, so a target to the RIGHT of the crosshair is pulled onto it
           * by dragging RIGHT. That is the same sign as a mouse. Negate both terms
           * for content-drag (finger-follows-world) feel. */
@@ -444,7 +536,7 @@ index 0c85315..57b7acc 100644
              let sens = CGFloat(InputSettings.shared.sensRel)
              relCarryX += dx * sens
              relCarryY += dy * sens
-@@ -762,7 +818,7 @@ final class MetalBackedView: UIView {
+@@ -762,7 +863,7 @@ final class MetalBackedView: UIView {
          if HardwareInput.shared.interceptTouches(touches, event, .ended) { return }
          guard let touches = tmgFilter(touches, .ended) else { return }
          if touchPointerMode { touchModeEnded(touches, event); return }
@@ -453,16 +545,19 @@ index 0c85315..57b7acc 100644
              guard let t = touches.first else { return }
              let (x, y) = mapTouch(t)
              postSurfaceTouchUp(x, y)
-@@ -772,7 +828,7 @@ final class MetalBackedView: UIView {
+@@ -772,9 +873,8 @@ final class MetalBackedView: UIView {
          if twoFingerActive {
              if activeTouches(event).isEmpty {
                  if !twoFingerMoved && now - twoFingerStartTime < 0.40
 -                    && !InputSettings.shared.relative {   // ml643: see touchesBegan
+-                    postPointer(F_RDOWN)
+-                    postPointer(F_RUP)
 +                    && !relativeTrackpad {   // ml643: see touchesBegan
-                     postPointer(F_RDOWN)
-                     postPointer(F_RUP)
++                    postTrackpadClick(down: F_RDOWN, up: F_RUP)
                  }
-@@ -795,7 +851,8 @@ final class MetalBackedView: UIView {
+                 twoFingerActive = false
+             }
+@@ -795,10 +895,10 @@ final class MetalBackedView: UIView {
          // stationary release before the 0.5s drag threshold = click.
          // ml643: NOT in relative mode — every small aim adjustment would fire the
          // weapon. Left/right click are on-screen buttons there instead.
@@ -470,9 +565,13 @@ index 0c85315..57b7acc 100644
 +        if !movedBeyondSlop && now - touchStartTime < 0.5 && !relativeTrackpad {
 +            if darkestTouch { DarkestHUDModel.shared.gameplayTap() }
              fputs("[trackpad] ended: click\n", stderr)
-             postPointer(F_LDOWN)
-             postPointer(F_LUP)
-@@ -806,7 +863,7 @@ final class MetalBackedView: UIView {
+-            postPointer(F_LDOWN)
+-            postPointer(F_LUP)
++            postTrackpadClick(down: F_LDOWN, up: F_LUP)
+         }
+     }
+ 
+@@ -806,7 +906,7 @@ final class MetalBackedView: UIView {
          if HardwareInput.shared.interceptTouches(touches, event, .cancelled) { return }
          guard let touches = tmgFilter(touches, .cancelled) else { return }
          if touchPointerMode { touchModeCancelled(touches); return }
@@ -481,7 +580,7 @@ index 0c85315..57b7acc 100644
              guard let t = touches.first else { return }
              let (x, y) = mapTouch(t)
              postSurfaceTouchUp(x, y)
-@@ -1320,18 +1377,19 @@ struct ContentView: View {
+@@ -1320,18 +1420,19 @@ struct ContentView: View {
           * two-column selection behaviour. */
          NavigationStack {
              Group {
@@ -507,7 +606,7 @@ index 0c85315..57b7acc 100644
              .toolbarBackground(.regularMaterial, for: .navigationBar)
              // The library keeps a material bar only before iOS 26. From iOS 26 the
              // system draws its soft scroll edge effect instead: content scrolls
-@@ -2564,6 +2622,17 @@ struct ContentView: View {
+@@ -2564,6 +2665,17 @@ struct ContentView: View {
      /// Play in the library (Library.swift): checks that a session can start,
      /// applies the entry's launch profile and runs the same full sequence as the
      /// developer interface's buttons.
@@ -525,7 +624,7 @@ index 0c85315..57b7acc 100644
      private func launchLibraryEntry(_ entry: LibraryEntry) {
          // madeira-bcd: a game seen for the first time starts with Madeira's recommended
          // settings (GameRecommendationsApply.swift).
-@@ -2672,6 +2741,10 @@ struct ContentView: View {
+@@ -2672,6 +2784,10 @@ struct ContentView: View {
              GOGGalaxy.shared.stop()
              library.error = "The executable path or launch arguments are too long."; return
          }
@@ -536,7 +635,7 @@ index 0c85315..57b7acc 100644
          entry.configureLaunch()
          // madeira-bcd: the game's own options (LibraryBCD.swift).
          BCDLaunch.applyLibrary(entry)
-@@ -2680,7 +2753,7 @@ struct ContentView: View {
+@@ -2680,7 +2796,7 @@ struct ContentView: View {
          // through Madeira Dock above gets its own from ntdll, once Valve's client starts it.
          let program = entry.desktop == true ? "explorer.exe"
              : entry.launchWindowsPath.split(separator: "\\").last.map(String.init) ?? entry.launchWindowsPath
@@ -545,7 +644,7 @@ index 0c85315..57b7acc 100644
          library.begin(entry)
          runWineFullSequence(profile: entry)
      }
-@@ -4229,6 +4302,13 @@ final class TouchControlsModel: ObservableObject {
+@@ -4229,6 +4345,13 @@ final class TouchControlsModel: ObservableObject {
  /// the game underneath — mouse-look must keep working between the buttons.
  final class ControlsWindow: UIWindow {
      override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
@@ -559,7 +658,7 @@ index 0c85315..57b7acc 100644
          let m = TouchControlsModel.shared
          // Edit mode owns the whole screen: drags and the scale pinch must not
          // leak through and swing the camera while you are arranging buttons.
-@@ -4242,7 +4322,6 @@ final class ControlsWindow: UIWindow {
+@@ -4242,7 +4365,6 @@ final class ControlsWindow: UIWindow {
          // A library session (Library.swift), in either orientation: its in-game
          // menu and starting screen take every touch; otherwise only its menu
          // button, its performance overlay and the touch controls do.
@@ -567,7 +666,7 @@ index 0c85315..57b7acc 100644
          // A Play getting ready: its starting screen takes every touch.
          if library.preparing != nil { return super.hitTest(point, with: event) }
          // The library itself, between sessions (a start that did not happen): nothing here.
-@@ -4300,13 +4379,26 @@ struct TouchControlsOverlay: View {
+@@ -4300,13 +4422,26 @@ struct TouchControlsOverlay: View {
  
      var body: some View {
          GeometryReader { geo in
@@ -595,7 +694,7 @@ index 0c85315..57b7acc 100644
                  // The library between sessions (the window came up for a start that did not
                  // happen) draws nothing over the library's own screens.
                  if landscape && !(library.enabled && !session && !m.editing) {
-@@ -4340,10 +4432,6 @@ struct TouchControlsOverlay: View {
+@@ -4340,10 +4475,6 @@ struct TouchControlsOverlay: View {
              .onChange(of: m.editing) { _, _ in configureGamepad(landscape: landscape) }
              .onChange(of: library.blocksGameplayTouch) { _, _ in configureGamepad(landscape: landscape) }
              .onDisappear { GamepadInput.shared.configureTouch(controls: []); TouchMouseGate.padOverlay = false }
@@ -608,10 +707,10 @@ index 0c85315..57b7acc 100644
      /// The dismissal gesture must never take a control's drag on iOS 26.
 diff --git a/app/Madeira/DarkestHUD.swift b/app/Madeira/DarkestHUD.swift
 new file mode 100644
-index 0000000..1d8a004
+index 0000000..92a8cad
 --- /dev/null
 +++ b/app/Madeira/DarkestHUD.swift
-@@ -0,0 +1,343 @@
+@@ -0,0 +1,373 @@
 +import Combine
 +import SwiftUI
 +import UIKit
@@ -712,7 +811,7 @@ index 0000000..1d8a004
 +    }
 +
 +    func gearRect(in bounds: CGRect) -> CGRect {
-+        CGRect(x: bounds.maxX - 54, y: bounds.midY - 22, width: 44, height: 44)
++        CGRect(x: bounds.maxX - 62, y: bounds.midY - 26, width: 52, height: 52)
 +    }
 +
 +    var controlsHidden: Bool { config.controlsHidden == true }
@@ -767,6 +866,29 @@ index 0000000..1d8a004
 +        releaseAll()
 +        config = DarkestHUDConfig()
 +        save()
++    }
++}
++
++/// A touch-generated click stays down long enough to be sampled by the game.
++final class DarkestTouchClick {
++    private var pendingRelease: DispatchWorkItem?
++    private var release: (() -> Void)?
++
++    func start(down: () -> Void, up: @escaping () -> Void) {
++        finish()
++        down()
++        release = up
++        let work = DispatchWorkItem { [weak self] in self?.finish() }
++        pendingRelease = work
++        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(55), execute: work)
++    }
++
++    func finish() {
++        pendingRelease?.cancel()
++        pendingRelease = nil
++        let up = release
++        release = nil
++        up?()
 +    }
 +}
 +
@@ -825,17 +947,20 @@ index 0000000..1d8a004
 +                    }
 +                }
 +                if hud.showsGear {
++                    let gear = hud.gearRect(in: bounds)
 +                    Button {
 +                        MetalBackedView.resetDarkestTouchMode()
 +                        hud.releaseAll()
 +                        hud.settings = true
 +                    } label: {
-+                        Image(systemName: "gearshape.fill").frame(width: 44, height: 44)
++                        Image(systemName: "gearshape.fill")
++                            .frame(width: gear.width, height: gear.height)
++                            .contentShape(Rectangle())
 +                    }
 +                    .accessibilityLabel("触控设置")
 +                    .buttonStyle(.plain)
 +                    .background(iron, in: RoundedRectangle(cornerRadius: 7))
-+                    .position(x: hud.gearRect(in: bounds).midX, y: hud.gearRect(in: bounds).midY)
++                    .position(x: gear.midX, y: gear.midY)
 +                }
 +                if hud.editing {
 +                    Button("保存布局") { hud.editing = false; hud.save(); hud.settings = true }
@@ -857,7 +982,11 @@ index 0000000..1d8a004
 +        .onAppear { hud.gameplayTap() }
 +        .onDisappear { hud.releaseAll(); hud.settings = false; hud.editing = false }
 +        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
++            MetalBackedView.resetDarkestTouchMode()
 +            hud.releaseAll()
++        }
++        .onChange(of: library.blocksGameplayTouch) { _, blocked in
++            if blocked { MetalBackedView.resetDarkestTouchMode() }
 +        }
 +    }
 +
@@ -1876,12 +2005,12 @@ index 0000000..8268735
 +     {
 diff --git a/tests/host/check-darkest-hud.py b/tests/host/check-darkest-hud.py
 new file mode 100644
-index 0000000..f97ad5d
+index 0000000..3e314b7
 --- /dev/null
 +++ b/tests/host/check-darkest-hud.py
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,102 @@
 +#!/usr/bin/env python3
-+"""Run the Darkest HUD state and hit testing without UIKit or a game session."""
++"""Run the Darkest HUD hit testing and click timing without UIKit or a game session."""
 +from pathlib import Path
 +import os
 +import subprocess
@@ -1948,6 +2077,8 @@ index 0000000..f97ad5d
 +hud.toggleControls()
 +precondition(hud.controlsHidden && pressed.isEmpty && hud.held.isEmpty)
 +precondition(!hud.hits(keyPoint, in: bounds) && hud.hits(gearPoint, in: bounds))
++precondition(hud.hits(CGPoint(x: gear.minX + 1, y: gear.minY + 1), in: bounds))
++precondition(!hud.hits(CGPoint(x: gear.minX - 1, y: gear.midY), in: bounds))
 +hud.press(.shift)
 +precondition(pressed.isEmpty)
 +let saved = try decoder.decode(DarkestHUDConfig.self, from: Data(contentsOf: file))
@@ -1959,6 +2090,21 @@ index 0000000..f97ad5d
 +hud.toggleControls()
 +precondition(!hud.controlsHidden && hud.hits(keyPoint, in: bounds) && hud.showsGear)
 +print("Darkest HUD legacy layout, visibility, hit testing and held-key release passed")
++
++let click = DarkestTouchClick()
++var events: [String] = []
++click.start(down: { events.append("left down") }, up: { events.append("left up") })
++precondition(events == ["left down"])
++click.start(down: { events.append("right down") }, up: { events.append("right up") })
++precondition(events == ["left down", "left up", "right down"])
++RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
++precondition(events == ["left down", "left up", "right down", "right up"])
++click.start(down: { events.append("next down") }, up: { events.append("next up") })
++click.finish()
++click.finish()
++RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
++precondition(events.suffix(2) == ["next down", "next up"] && events.count == 6)
++print("Darkest touch clicks preserve a press interval and release exactly once")
 +'''
 +
 +with tempfile.TemporaryDirectory(prefix="darkest-hud-") as directory:
