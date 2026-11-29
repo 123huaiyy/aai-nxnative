@@ -1376,15 +1376,15 @@ index d528ab5e69c978ff9b4f4865e6f4fa6536d87458..1ed81dece53948c9cd1b99aabc5912df
          /* madeira-bcd: the server's per-launch switches end with the session */
 diff --git a/build/fex-patches/0002-windows-keep-executable-path-alive.patch b/build/fex-patches/0002-windows-keep-executable-path-alive.patch
 new file mode 100644
-index 0000000000000000000000000000000000000000..7a5a3ea33be38bf82f2f8a9c6c3f91775fd0bc7c
+index 0000000000000000000000000000000000000000..0e2f0de44ad12368f9d24d342dfe9dc1a7cae24e
 --- /dev/null
 +++ b/build/fex-patches/0002-windows-keep-executable-path-alive.patch
-@@ -0,0 +1,78 @@
-+Keep the ARM64EC executable name valid during process startup
+@@ -0,0 +1,113 @@
++Keep ARM64EC startup paths valid and enable the iOS environment configuration
 +
-+On iOS, report startup stages before the translator logger is installed.
-+The executable basename is a string_view into the saved executable path.
-+Check ANSI conversion before using its output.
++Hold the executable path through config initialization and check ANSI conversion.
++Let the dedicated Darkest Dungeon launch use the existing FEX environment without
++probing file-based FEX profiles during Wine startup. Mark each startup stage.
 +
 +diff --git a/Source/Windows/Common/Module.h b/Source/Windows/Common/Module.h
 +--- a/Source/Windows/Common/Module.h
@@ -1427,7 +1427,7 @@ index 0000000000000000000000000000000000000000..7a5a3ea33be38bf82f2f8a9c6c3f9177
 + NTSTATUS ProcessInit() {
 +   /* iOS-Madeira: DualMap::WriteOffset (RX→RW alias distance) is set below,
 +    * after InitCRTProcess() populates the environment, and BEFORE InitCore().
-+@@ -982,12 +995,19 @@
++@@ -982,12 +995,36 @@
 +   }
 + #endif
 + 
@@ -1437,51 +1437,11 @@ index 0000000000000000000000000000000000000000..7a5a3ea33be38bf82f2f8a9c6c3f9177
 ++  ReportIosStartup("[fex-startup] init-crt\n");
 +   FEX::Windows::InitCRTProcess();
 +-  const auto ExecutableName = FEX::Windows::BaseName(FEX::Windows::GetExecutableFilePath());
++-  FEX::Config::LoadConfig(fextl::string {ExecutableName}, _environ, FEX::ReadPortabilityInformation());
++-  FEXCore::Config::ReloadMetaLayer();
 ++  ReportIosStartup("[fex-startup] resolve-executable\n");
 ++  const auto ExecutablePath = FEX::Windows::GetExecutableFilePath();
 ++  const auto ExecutableName = FEX::Windows::BaseName(ExecutablePath);
-++  ReportIosStartup("[fex-startup] load-config\n");
-+   FEX::Config::LoadConfig(fextl::string {ExecutableName}, _environ, FEX::ReadPortabilityInformation());
-++  ReportIosStartup("[fex-startup] reload-config\n");
-+   FEXCore::Config::ReloadMetaLayer();
-++  ReportIosStartup("[fex-startup] init-logging\n");
-+   FEX::Windows::Logging::Init();
-+ 
-+ #ifdef FEX_IOS_HOST
-+@@ -1200,7 +1220,9 @@
-+     LogMan::Msg::IFmt("FEX: callret-elide-v1 madeira-bcd enabled={}", IosCallRetStackElided != 0);
-+   }
-+ #endif
-++  ReportIosStartup("[fex-startup] init-core\n");
-+   CTX->InitCore();
-++  ReportIosStartup("[fex-startup] core-ready\n");
-+   Exception::HandlerConfig.emplace(*CTX);
-+ #ifdef FEX_IOS_HOST
-+   {
-diff --git a/build/fex-patches/0003-windows-ios-environment-only-bootstrap.patch b/build/fex-patches/0003-windows-ios-environment-only-bootstrap.patch
-new file mode 100644
-index 0000000000000000000000000000000000000000..8a04cc18ab04134e36f6b05e27f509b99cfe2cc8
---- /dev/null
-+++ b/build/fex-patches/0003-windows-ios-environment-only-bootstrap.patch
-@@ -0,0 +1,58 @@
-+Allow the iOS launcher to initialize ARM64EC from its environment
-+
-+The Darkest Dungeon launch reports STATUS_INVALID_CRUNTIME_PARAMETER while
-+loading FEX config files in the Wine context. The launcher provisions a
-+directory in the Wine prefix and requests a config layer from its existing
-+environment. Ordinary FEX launches still use their file-based config.
-+
-+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-+--- a/Source/Windows/ARM64EC/Module.cpp
-++++ b/Source/Windows/ARM64EC/Module.cpp
-+@@ -1003,10 +1003,27 @@
-+   ReportIosStartup("[fex-startup] resolve-executable\n");
-+   const auto ExecutablePath = FEX::Windows::GetExecutableFilePath();
-+   const auto ExecutableName = FEX::Windows::BaseName(ExecutablePath);
-+-  ReportIosStartup("[fex-startup] load-config\n");
-+-  FEX::Config::LoadConfig(fextl::string {ExecutableName}, _environ, FEX::ReadPortabilityInformation());
-+-  ReportIosStartup("[fex-startup] reload-config\n");
-+-  FEXCore::Config::ReloadMetaLayer();
 ++#ifdef FEX_IOS_HOST
 ++  const char* EnvStartupDirectory = getenv("MADEIRA_FEX_ENV_DIR");
 ++  if (EnvStartupDirectory && EnvStartupDirectory[0]) {
@@ -1503,10 +1463,11 @@ index 0000000000000000000000000000000000000000..8a04cc18ab04134e36f6b05e27f509b9
 ++    FEXCore::Config::ReloadMetaLayer();
 ++  }
 ++  ReportIosStartup("[fex-startup] config-ready\n");
-+   ReportIosStartup("[fex-startup] init-logging\n");
+++  ReportIosStartup("[fex-startup] init-logging\n");
 +   FEX::Windows::Logging::Init();
 + 
-+@@ -1115,12 +1132,15 @@
++ #ifdef FEX_IOS_HOST
++@@ -1095,12 +1132,15 @@
 +   const bool IsWine = !!GetProcAddress(NtDll, "wine_get_version");
 +   OvercommitTracker.emplace(IsWine);
 + 
@@ -1522,17 +1483,26 @@ index 0000000000000000000000000000000000000000..8a04cc18ab04134e36f6b05e27f509b9
 +     auto HostFeatures = FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Arm64ec);
 +     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
 + #ifdef FEX_IOS_HOST
++@@ -1200,7 +1240,9 @@
++     LogMan::Msg::IFmt("FEX: callret-elide-v1 madeira-bcd enabled={}", IosCallRetStackElided != 0);
++   }
++ #endif
+++  ReportIosStartup("[fex-startup] init-core\n");
++   CTX->InitCore();
+++  ReportIosStartup("[fex-startup] core-ready\n");
++   Exception::HandlerConfig.emplace(*CTX);
++ #ifdef FEX_IOS_HOST
++   {
 diff --git a/build/fex-patches/README.md b/build/fex-patches/README.md
-index f7e0fb28ffb37ecda081035912ee75212df582d3..f2f9a13d9d85ee1651d036a8eb94226291acdc75 100644
+index f7e0fb28ffb37ecda081035912ee75212df582d3..b6406af582aac70a6352a4ea5485659bf3733e5e 100644
 --- a/build/fex-patches/README.md
 +++ b/build/fex-patches/README.md
-@@ -12,6 +12,8 @@ These patches are for Madeira only and are not to be sent to FEX-Emu.
- | Patch | What it fixes |
+@@ -13,5 +13,7 @@ These patches are for Madeira only and are not to be sent to FEX-Emu.
  |---|---|
  | `0001-windows-ios-smc-traps-per-16k-host-page.patch` | Self-modifying-code write traps per 16 KB iOS host page, both modules (The Escapists 2, Project Zomboid) |
-+| `0002-windows-keep-executable-path-alive.patch` | Own the executable path through ARM64EC startup and log early iOS startup stages |
-+| `0003-windows-ios-environment-only-bootstrap.patch` | Initialize the dedicated Darkest Dungeon launch from its environment |
  
++| `0002-windows-keep-executable-path-alive.patch` | Own the executable path, support the dedicated launch environment, and log early iOS startup stages |
++
  A patch must apply on the current FEX pin. When the pin moves, rebase the
  patches onto it (or drop a patch the new pin already covers).
 diff --git a/tests/host/check-jit-method.py b/tests/host/check-jit-method.py
