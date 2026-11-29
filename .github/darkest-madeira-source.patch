@@ -1876,10 +1876,10 @@ index 0000000..8268735
 +     {
 diff --git a/tests/host/check-darkest-hud.py b/tests/host/check-darkest-hud.py
 new file mode 100644
-index 0000000..e6ae806
+index 0000000..f97ad5d
 --- /dev/null
 +++ b/tests/host/check-darkest-hud.py
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,85 @@
 +#!/usr/bin/env python3
 +"""Run the Darkest HUD state and hit testing without UIKit or a game session."""
 +from pathlib import Path
@@ -1895,6 +1895,9 @@ index 0000000..e6ae806
 +
 +harness = r'''
 +import Foundation
++#if canImport(CoreGraphics)
++import CoreGraphics
++#endif
 +
 +enum DarkestPort {
 +    static let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
