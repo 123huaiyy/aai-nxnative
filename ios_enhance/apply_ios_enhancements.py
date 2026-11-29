@@ -160,11 +160,24 @@ def patch_main_m(path: Path) -> None:
     s = path.read_text(encoding="utf-8")
     if "DM_BUILTIN_CHEATS_JSON" in s:
         return
-    # Remove MHRise-only conditional if present, and replace with universal cheats setup for ALL Switch games!
-    mhr_block = re.compile(
-        r"    if \(DM_GAME_PROGRAM_ID == 0x0100559011740000ULL\) \{\n[\s\S]*?    \}\n"
-    )
-    s = mhr_block.sub("", s)
+    # Remove MHRise-only conditional if present (brace-balanced so inner if { ... } doesn't truncate!)
+    marker = "    if (DM_GAME_PROGRAM_ID == 0x0100559011740000ULL) {"
+    pos = s.find(marker)
+    if pos != -1:
+        depth = 0
+        i = pos + len(marker) - 1
+        while i < len(s):
+            if s[i] == "{":
+                depth += 1
+            elif s[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    if end < len(s) and s[end] == "\n":
+                        end += 1
+                    s = s[:pos] + s[end:]
+                    break
+            i += 1
 
     universal = '''    {
         NSString *cheats = [doc stringByAppendingPathComponent:@"cheats"];

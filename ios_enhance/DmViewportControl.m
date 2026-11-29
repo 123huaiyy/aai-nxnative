@@ -294,60 +294,60 @@ static __weak DmViewportEditorView *g_vp_editor = nil;
 }
 
 - (void)tapMode:(UIButton *)sender {
-    if (self.currentCfg.locked) return;
-    self.currentCfg.mode = (int)sender.tag;
+    if (_currentCfg.locked) return;
+    _currentCfg.mode = (int)sender.tag;
     [self applyPreview];
 }
 - (void)tapPreset92 {
-    if (self.currentCfg.locked) return;
-    self.currentCfg.mode = 3;
-    self.currentCfg.scale = 0.92;
-    self.currentCfg.scaleX = 1.0;
-    self.currentCfg.scaleY = 1.0;
-    self.currentCfg.offsetX = 0.0;
-    self.currentCfg.offsetY = 0.0;
+    if (_currentCfg.locked) return;
+    _currentCfg.mode = 3;
+    _currentCfg.scale = 0.92;
+    _currentCfg.scaleX = 1.0;
+    _currentCfg.scaleY = 1.0;
+    _currentCfg.offsetX = 0.0;
+    _currentCfg.offsetY = 0.0;
     [self applyPreview];
 }
 - (void)tapReset {
-    if (self.currentCfg.locked) return;
+    if (_currentCfg.locked) return;
     DmViewportCfg c = vp_default_cfg();
     c.locked = NO;
-    self.currentCfg = c;
+    _currentCfg = c;
     [self applyPreview];
 }
-- (void)tapScaleDown { if (self.currentCfg.locked) return; self.currentCfg.scale = vp_clamp(self.currentCfg.scale - 0.04, 0.50, 1.40); if (self.currentCfg.mode == 0) self.currentCfg.mode = 3; [self applyPreview]; }
-- (void)tapScaleUp   { if (self.currentCfg.locked) return; self.currentCfg.scale = vp_clamp(self.currentCfg.scale + 0.04, 0.50, 1.40); if (self.currentCfg.mode == 0) self.currentCfg.mode = 3; [self applyPreview]; }
-- (void)tapWidthDown { if (self.currentCfg.locked) return; self.currentCfg.scaleX = vp_clamp(self.currentCfg.scaleX - 0.04, 0.70, 1.30); if (self.currentCfg.mode == 0) self.currentCfg.mode = 3; [self applyPreview]; }
-- (void)tapWidthUp   { if (self.currentCfg.locked) return; self.currentCfg.scaleX = vp_clamp(self.currentCfg.scaleX + 0.04, 0.70, 1.30); if (self.currentCfg.mode == 0) self.currentCfg.mode = 3; [self applyPreview]; }
-- (void)tapHeightDown{ if (self.currentCfg.locked) return; self.currentCfg.scaleY = vp_clamp(self.currentCfg.scaleY - 0.04, 0.70, 1.30); if (self.currentCfg.mode == 0) self.currentCfg.mode = 3; [self applyPreview]; }
-- (void)tapHeightUp  { if (self.currentCfg.locked) return; self.currentCfg.scaleY = vp_clamp(self.currentCfg.scaleY + 0.04, 0.70, 1.30); if (self.currentCfg.mode == 0) self.currentCfg.mode = 3; [self applyPreview]; }
+- (void)tapScaleDown { if (_currentCfg.locked) return; _currentCfg.scale = vp_clamp(_currentCfg.scale - 0.04, 0.50, 1.40); if (_currentCfg.mode == 0) _currentCfg.mode = 3; [self applyPreview]; }
+- (void)tapScaleUp   { if (_currentCfg.locked) return; _currentCfg.scale = vp_clamp(_currentCfg.scale + 0.04, 0.50, 1.40); if (_currentCfg.mode == 0) _currentCfg.mode = 3; [self applyPreview]; }
+- (void)tapWidthDown { if (_currentCfg.locked) return; _currentCfg.scaleX = vp_clamp(_currentCfg.scaleX - 0.04, 0.70, 1.30); if (_currentCfg.mode == 0) _currentCfg.mode = 3; [self applyPreview]; }
+- (void)tapWidthUp   { if (_currentCfg.locked) return; _currentCfg.scaleX = vp_clamp(_currentCfg.scaleX + 0.04, 0.70, 1.30); if (_currentCfg.mode == 0) _currentCfg.mode = 3; [self applyPreview]; }
+- (void)tapHeightDown{ if (_currentCfg.locked) return; _currentCfg.scaleY = vp_clamp(_currentCfg.scaleY - 0.04, 0.70, 1.30); if (_currentCfg.mode == 0) _currentCfg.mode = 3; [self applyPreview]; }
+- (void)tapHeightUp  { if (_currentCfg.locked) return; _currentCfg.scaleY = vp_clamp(_currentCfg.scaleY + 0.04, 0.70, 1.30); if (_currentCfg.mode == 0) _currentCfg.mode = 3; [self applyPreview]; }
 
 - (void)tapToggleLock {
-    self.currentCfg.locked = !self.currentCfg.locked;
+    _currentCfg.locked = !_currentCfg.locked;
     [self applyPreview];
 }
 
 - (void)handlePan:(UIPanGestureRecognizer *)pan {
-    if (self.currentCfg.locked) return;
+    if (_currentCfg.locked) return;
     if (pan.state == UIGestureRecognizerStateBegan) {
-        self.dragStartOffset = CGPointMake(self.currentCfg.offsetX, self.currentCfg.offsetY);
+        self.dragStartOffset = CGPointMake(_currentCfg.offsetX, _currentCfg.offsetY);
     }
     CGPoint t = [pan translationInView:self];
     CGFloat hw = MAX(g_vp_last_host.size.width, 1.0);
     CGFloat hh = MAX(g_vp_last_host.size.height, 1.0);
-    self.currentCfg.offsetX = vp_clamp(self.dragStartOffset.x + t.x / hw, -0.25, 0.25);
-    self.currentCfg.offsetY = vp_clamp(self.dragStartOffset.y + t.y / hh, -0.25, 0.25);
-    if (self.currentCfg.mode == 0) self.currentCfg.mode = 3;
+    _currentCfg.offsetX = vp_clamp(self.dragStartOffset.x + t.x / hw, -0.25, 0.25);
+    _currentCfg.offsetY = vp_clamp(self.dragStartOffset.y + t.y / hh, -0.25, 0.25);
+    if (_currentCfg.mode == 0) _currentCfg.mode = 3;
     [self applyPreview];
 }
 
 - (void)handlePinch:(UIPinchGestureRecognizer *)pinch {
-    if (self.currentCfg.locked) return;
+    if (_currentCfg.locked) return;
     if (pinch.state == UIGestureRecognizerStateBegan) {
-        self.pinchStartScale = self.currentCfg.scale;
+        self.pinchStartScale = _currentCfg.scale;
     }
-    self.currentCfg.scale = vp_clamp(self.pinchStartScale * pinch.scale, 0.50, 1.40);
-    if (self.currentCfg.mode == 0) self.currentCfg.mode = 3;
+    _currentCfg.scale = vp_clamp(self.pinchStartScale * pinch.scale, 0.50, 1.40);
+    if (_currentCfg.mode == 0) _currentCfg.mode = 3;
     [self applyPreview];
 }
 
