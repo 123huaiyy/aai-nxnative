@@ -895,10 +895,10 @@ index 0000000..bad5fa3
 +}
 diff --git a/app/Madeira/DarkestPort.swift b/app/Madeira/DarkestPort.swift
 new file mode 100644
-index 0000000..daf151d
+index 0000000..c406d85
 --- /dev/null
 +++ b/app/Madeira/DarkestPort.swift
-@@ -0,0 +1,278 @@
+@@ -0,0 +1,284 @@
 +import Foundation
 +import SwiftUI
 +import UIKit
@@ -1025,6 +1025,10 @@ index 0000000..daf151d
 +              (try? executable.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
 +            throw Failure("请选择游戏目录里的 Windows .exe 文件。")
 +        }
++        let saveTemplate = game.appendingPathComponent("scripts/starting_save/persist.game.json")
++        guard (try? saveTemplate.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
++            throw Failure("缺少 scripts/starting_save/persist.game.json。请把完整 PC 游戏目录的内容放进 DarkestDungeon/game，让 scripts 文件夹和 _windowsnosteam 或 _windows 文件夹同级。")
++        }
 +        let fm = FileManager.default
 +        let prefix = documents.appendingPathComponent("wine", isDirectory: true)
 +        madeira_seed_prefix_if_needed(prefix.path)
@@ -1065,6 +1069,8 @@ index 0000000..daf151d
 +            }
 +        }
 +        entry.title = "暗黑地牢"
++        // The PC executable lives two folders below the root that holds its relative assets.
++        entry.workingDirectory = "C:\\\(driveName)"
 +        entry.resolution = ResolutionChoices.defaultValue
 +        entry.display = DisplayMode.aspect.rawValue
 +        entry.fpsMode = 1
