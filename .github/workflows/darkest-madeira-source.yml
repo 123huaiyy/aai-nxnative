@@ -2,7 +2,7 @@ name: Darkest Dungeon Madeira source build
 
 on:
   push:
-    branches: [build/darkest-madeira-source-20261128-202717]
+    branches: [build/darkest-madeira-source-v10-shell32]
 
 permissions:
   contents: read

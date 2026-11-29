@@ -1,6 +1,6 @@
 diff --git a/.github/workflows/build-ipa.yml b/.github/workflows/build-ipa.yml
 new file mode 100644
-index 0000000000000000000000000000000000000000..d36b08c5132a2f6a7b38db9c97522c853a2f61fd
+index 0000000..d36b08c
 --- /dev/null
 +++ b/.github/workflows/build-ipa.yml
 @@ -0,0 +1,21 @@
@@ -26,7 +26,7 @@ index 0000000000000000000000000000000000000000..d36b08c5132a2f6a7b38db9c97522c85
 +    with:
 +      configuration: ${{ inputs.configuration || 'Release' }}
 diff --git a/.github/workflows/build.yml b/.github/workflows/build.yml
-index 71a79769ccd0065436b8f72f0f315a41dbc1e124..5c2dea64185049631df0c8cdf46cc240572d53b3 100644
+index 71a7976..5c2dea6 100644
 --- a/.github/workflows/build.yml
 +++ b/.github/workflows/build.yml
 @@ -1,14 +1,19 @@
@@ -100,7 +100,7 @@ index 71a79769ccd0065436b8f72f0f315a41dbc1e124..5c2dea64185049631df0c8cdf46cc240
            compression-level: 0
 diff --git a/PORT_AUDIT.md b/PORT_AUDIT.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..6c8fdb0b878cb77b9381b7a3115341fc66d6c357
+index 0000000..6c8fdb0
 --- /dev/null
 +++ b/PORT_AUDIT.md
 @@ -0,0 +1,36 @@
@@ -141,7 +141,7 @@ index 0000000000000000000000000000000000000000..6c8fdb0b878cb77b9381b7a3115341fc
 +
 +真机上用相同存档依次检查主菜单、进地牢、完整战斗、道具拖拽和保存重开。按住 A 或 D 时用另一根手指点击游戏，测试 Shift 锁定、双指轻点、长按阈值和自动隐藏齿轮。修改 HUD 后重开确认读取 `hud_config.json`。云端包使用 Wine 的 C++ 运行库。当游戏报告缺少微软运行库时，可按 [上游说明](tools/fetch-vcruntime.md) 准备用户本地的 VC++ 运行库。
 diff --git a/app/Madeira.xcodeproj/project.pbxproj b/app/Madeira.xcodeproj/project.pbxproj
-index cf86a5a9bb724b42d67993b3c1bec9e6628b21e2..2d4865e99e3c27b528fa51a57f2fd723adc1f455 100644
+index cf86a5a..2d4865e 100644
 --- a/app/Madeira.xcodeproj/project.pbxproj
 +++ b/app/Madeira.xcodeproj/project.pbxproj
 @@ -99,6 +99,8 @@
@@ -235,7 +235,7 @@ index cf86a5a9bb724b42d67993b3c1bec9e6628b21e2..2d4865e99e3c27b528fa51a57f2fd723
  				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(SRCROOT)/Frameworks/StikJIT.xcframework/ios-arm64";
  				GENERATE_INFOPLIST_FILE = NO;
 diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
-index 0c8531537d14f2b2b60cbd7c7d8a350eab377847..e3583d7f98f9dd5811d314d04cdaaf5d6a7f18cd 100644
+index 0c85315..e3583d7 100644
 --- a/app/Madeira/ContentView.swift
 +++ b/app/Madeira/ContentView.swift
 @@ -356,7 +356,9 @@ final class MetalBackedView: UIView {
@@ -550,7 +550,7 @@ index 0c8531537d14f2b2b60cbd7c7d8a350eab377847..e3583d7f98f9dd5811d314d04cdaaf5d
      /// The dismissal gesture must never take a control's drag on iOS 26.
 diff --git a/app/Madeira/DarkestHUD.swift b/app/Madeira/DarkestHUD.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..bad5fa3ee53435db57b608f912aa71f1f80e9b3e
+index 0000000..bad5fa3
 --- /dev/null
 +++ b/app/Madeira/DarkestHUD.swift
 @@ -0,0 +1,339 @@
@@ -895,7 +895,7 @@ index 0000000000000000000000000000000000000000..bad5fa3ee53435db57b608f912aa71f1
 +}
 diff --git a/app/Madeira/DarkestPort.swift b/app/Madeira/DarkestPort.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..daf151d874d3145f1140283ecdc86c03537926f0
+index 0000000..daf151d
 --- /dev/null
 +++ b/app/Madeira/DarkestPort.swift
 @@ -0,0 +1,278 @@
@@ -1178,7 +1178,7 @@ index 0000000000000000000000000000000000000000..daf151d874d3145f1140283ecdc86c03
 +    }
 +}
 diff --git a/app/Madeira/Info.plist b/app/Madeira/Info.plist
-index 15c078afbffc33a94d302e4353ca29835e4fb9af..346d10c418fbc803a124ccf105ab28f785a9f3d8 100644
+index 15c078a..346d10c 100644
 --- a/app/Madeira/Info.plist
 +++ b/app/Madeira/Info.plist
 @@ -16,7 +16,7 @@
@@ -1191,7 +1191,7 @@ index 15c078afbffc33a94d302e4353ca29835e4fb9af..346d10c418fbc803a124ccf105ab28f7
  	<array>
  		<dict>
 diff --git a/app/Madeira/JITBuiltInHost.swift b/app/Madeira/JITBuiltInHost.swift
-index 51bf93a4cdb197e73916679e205ffd51515367e3..d7bc9d91eab9ddd4fe8e0bd31402ba7ebd40a69b 100644
+index 51bf93a..d7bc9d9 100644
 --- a/app/Madeira/JITBuiltInHost.swift
 +++ b/app/Madeira/JITBuiltInHost.swift
 @@ -44,6 +44,8 @@ enum MadeiraBuiltInJIT {
@@ -1213,7 +1213,7 @@ index 51bf93a4cdb197e73916679e205ffd51515367e3..d7bc9d91eab9ddd4fe8e0bd31402ba7e
          }
          return nil
 diff --git a/app/Madeira/JITSetup.swift b/app/Madeira/JITSetup.swift
-index 9d6179b51978f2a9780ca8d5b28d6cc8de6da0ab..56ae231e3d46fd6205b9cf66843bcebb53e0abe9 100644
+index 9d6179b..56ae231 100644
 --- a/app/Madeira/JITSetup.swift
 +++ b/app/Madeira/JITSetup.swift
 @@ -197,6 +197,7 @@ final class JITCoordinator: ObservableObject {
@@ -1294,7 +1294,7 @@ index 9d6179b51978f2a9780ca8d5b28d6cc8de6da0ab..56ae231e3d46fd6205b9cf66843bcebb
                              Link("Install StikDebug",
                                   destination: URL(string: "https://github.com/StikDebug/StikDebug/releases/latest")!)
 diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
-index 651c0d2515ae55e350b459b38836b4e18ad19c5d..3a9c988bcc8d5681d9e63b8258ed877cff87f8db 100644
+index 651c0d2..3a9c988 100644
 --- a/app/Madeira/Library.swift
 +++ b/app/Madeira/Library.swift
 @@ -856,6 +856,7 @@ struct LibraryEntry: Codable, Identifiable {
@@ -1330,7 +1330,7 @@ index 651c0d2515ae55e350b459b38836b4e18ad19c5d..3a9c988bcc8d5681d9e63b8258ed877c
              if path == root.path { return "External/" + root.name }
              if path.hasPrefix(root.path + "/") {
 diff --git a/app/Madeira/LogStore.swift b/app/Madeira/LogStore.swift
-index db4248b662a397876d7890401f4f8c2069d2d892..b224c5a6f5dd02c9c5e81317817b5e3a74ce220d 100644
+index db4248b..b224c5a 100644
 --- a/app/Madeira/LogStore.swift
 +++ b/app/Madeira/LogStore.swift
 @@ -172,9 +172,9 @@ final class LogStore: ObservableObject {
@@ -1355,7 +1355,7 @@ index db4248b662a397876d7890401f4f8c2069d2d892..b224c5a6f5dd02c9c5e81317817b5e3a
                  let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                  let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
 diff --git a/app/Madeira/WineProcessBridge.m b/app/Madeira/WineProcessBridge.m
-index d528ab5e69c978ff9b4f4865e6f4fa6536d87458..1ed81dece53948c9cd1b99aabc5912dfa6215dd8 100644
+index d528ab5..1ed81de 100644
 --- a/app/Madeira/WineProcessBridge.m
 +++ b/app/Madeira/WineProcessBridge.m
 @@ -1943,6 +1943,7 @@ static void *wine_process_thread(void *arg) {
@@ -1376,7 +1376,7 @@ index d528ab5e69c978ff9b4f4865e6f4fa6536d87458..1ed81dece53948c9cd1b99aabc5912df
          /* madeira-bcd: the server's per-launch switches end with the session */
 diff --git a/build/fex-patches/0002-windows-keep-executable-path-alive.patch b/build/fex-patches/0002-windows-keep-executable-path-alive.patch
 new file mode 100644
-index 0000000000000000000000000000000000000000..8ace99ad0fcbad28403a867550380607c01b4bf9
+index 0000000..8ace99a
 --- /dev/null
 +++ b/build/fex-patches/0002-windows-keep-executable-path-alive.patch
 @@ -0,0 +1,317 @@
@@ -1698,7 +1698,7 @@ index 0000000000000000000000000000000000000000..8ace99ad0fcbad28403a867550380607
 + 
 + fextl::string RecoverGuestProgramFilename(fextl::string Program, bool ExecFDInterp, int ProgramFDFromEnv) {
 diff --git a/build/fex-patches/README.md b/build/fex-patches/README.md
-index f7e0fb28ffb37ecda081035912ee75212df582d3..b6406af582aac70a6352a4ea5485659bf3733e5e 100644
+index f7e0fb2..b6406af 100644
 --- a/build/fex-patches/README.md
 +++ b/build/fex-patches/README.md
 @@ -13,5 +13,7 @@ These patches are for Madeira only and are not to be sent to FEX-Emu.
@@ -1710,7 +1710,7 @@ index f7e0fb28ffb37ecda081035912ee75212df582d3..b6406af582aac70a6352a4ea5485659b
  A patch must apply on the current FEX pin. When the pin moves, rebase the
  patches onto it (or drop a patch the new pin already covers).
 diff --git a/build/ntdll-unix/env_ios.c b/build/ntdll-unix/env_ios.c
-index c2f88ad60762de11249461525515b2e5cad93339..65e6e7c2115b30c98e7ad9ecb549207585f9dbab 100644
+index c2f88ad..65e6e7c 100644
 --- a/build/ntdll-unix/env_ios.c
 +++ b/build/ntdll-unix/env_ios.c
 @@ -926,7 +926,7 @@ static WCHAR *get_initial_environment( SIZE_T *pos, SIZE_T *size )
@@ -1731,8 +1731,73 @@ index c2f88ad60762de11249461525515b2e5cad93339..65e6e7c2115b30c98e7ad9ecb5492075
              fprintf(stderr, "[iOS env] INCLUDED: %s\n", str);
      }
      *pos = ptr - env;
+diff --git a/build/windows-runtime/build.sh b/build/windows-runtime/build.sh
+index 1307e2e..8dc832a 100755
+--- a/build/windows-runtime/build.sh
++++ b/build/windows-runtime/build.sh
+@@ -6,6 +6,12 @@ R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ TC="$R/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin"
+ export PATH="$TC:$PATH"
+ export JOBS="${JOBS:-$(sysctl -n hw.ncpu)}"
++
++shell32_patch="$R/build/windows-runtime/shell32-path-prepare.patch"
++if ! git -C "$R/wine" apply --reverse --check "$shell32_patch" 2>/dev/null; then
++    git -C "$R/wine" apply "$shell32_patch"
++fi
++
+ bash "$R/tools/build/build-wine.sh"
+ modules=()
+ while IFS= read -r name; do
+diff --git a/build/windows-runtime/shell32-path-prepare.patch b/build/windows-runtime/shell32-path-prepare.patch
+new file mode 100644
+index 0000000..8268735
+--- /dev/null
++++ b/build/windows-runtime/shell32-path-prepare.patch
+@@ -0,0 +1,42 @@
++diff --git a/dlls/shell32/shlfileop.c b/dlls/shell32/shlfileop.c
++--- a/dlls/shell32/shlfileop.c
+++++ b/dlls/shell32/shlfileop.c
++@@ -1654,17 +1654,16 @@
++         realpath = path;
++     }
++
++-    /* try to create the directory if asked to */
++-    if (flags & (SHPPFW_DIRCREATE|SHPPFW_ASKDIRCREATE))
+++    /* An existing directory needs no creation, including a mounted save directory. */
+++    res = GetFileAttributesW(realpath);
+++    if (res == INVALID_FILE_ATTRIBUTES && (flags & (SHPPFW_DIRCREATE|SHPPFW_ASKDIRCREATE)))
++     {
++         if (flags & SHPPFW_ASKDIRCREATE)
++             FIXME("treating SHPPFW_ASKDIRCREATE as SHPPFW_DIRCREATE\n");
++
++         SHCreateDirectoryExW(0, realpath, NULL);
++-    }
++-
++-    /* check if we can access the directory */
++-    res = GetFileAttributesW(realpath);
+++        res = GetFileAttributesW(realpath);
+++    }
++
++     free(temppath);
++
++diff --git a/dlls/shell32/shfldr_fs.c b/dlls/shell32/shfldr_fs.c
++--- a/dlls/shell32/shfldr_fs.c
+++++ b/dlls/shell32/shfldr_fs.c
++@@ -307,6 +307,12 @@
++
++     if (pchEaten)
++         *pchEaten = 0; /* strange but like the original */
+++
+++    if (!This->sPathTarget)
+++    {
+++        *ppidl = NULL;
+++        return HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
+++    }
++
++     if (pbc)
++     {
 diff --git a/tests/host/check-jit-method.py b/tests/host/check-jit-method.py
-index 5184340435feb0d9b49ab0e80d24055a71d86ea4..89b5f28bf5b004abbfd8e20bdc03634e689adf64 100644
+index 5184340..89b5f28 100644
 --- a/tests/host/check-jit-method.py
 +++ b/tests/host/check-jit-method.py
 @@ -144,7 +144,7 @@ project = (root / "app/Madeira.xcodeproj/project.pbxproj").read_text()
@@ -1755,7 +1820,7 @@ index 5184340435feb0d9b49ab0e80d24055a71d86ea4..89b5f28bf5b004abbfd8e20bdc03634e
 +        "Darkest Dungeon opens JIT setup and lets StikDebug handle LiveContainer requests")
  print("check-jit-method: PASS")
 diff --git a/tools/build-ipa.sh b/tools/build-ipa.sh
-index 81a36b85d98f8d7916b6be06397848b90b0b4304..d59623ea60f1cb970d0f518ff70eac0675d25bed 100755
+index 81a36b8..d59623e 100755
 --- a/tools/build-ipa.sh
 +++ b/tools/build-ipa.sh
 @@ -52,7 +52,13 @@ log "Building Wine unix libraries"
@@ -1774,7 +1839,7 @@ index 81a36b85d98f8d7916b6be06397848b90b0b4304..d59623ea60f1cb970d0f518ff70eac06
  
  log "Building and verifying the bundled runtime components"
 diff --git a/tools/build/package-ipa.sh b/tools/build/package-ipa.sh
-index 65b000ca0eb84d3515377e1decf41003f2048625..34126b1e7ec5b8b65c19dfb58cb34c205e261130 100755
+index 65b000c..34126b1 100755
 --- a/tools/build/package-ipa.sh
 +++ b/tools/build/package-ipa.sh
 @@ -48,23 +48,32 @@ python3 "$ROOT/tools/build/runtime-components.py" bundle "$APP"
@@ -1819,7 +1884,7 @@ index 65b000ca0eb84d3515377e1decf41003f2048625..34126b1e7ec5b8b65c19dfb58cb34c20
  mkdir -p "$DIST/Payload"
  ditto "$APP" "$DIST/Payload/Madeira.app"
 diff --git a/tools/build/runtime-components.py b/tools/build/runtime-components.py
-index 579d0cb0d90f161c15662ee6f1f89b6b3f2b50db..6a20d3fc62744a5ccbe7aa298fa7cfb25d0ac97c 100755
+index 579d0cb..6a20d3f 100755
 --- a/tools/build/runtime-components.py
 +++ b/tools/build/runtime-components.py
 @@ -269,8 +269,16 @@ def validate_ipa(ipa, sdk):
