@@ -141,7 +141,7 @@ index 0000000000000000000000000000000000000000..6c8fdb0b878cb77b9381b7a3115341fc
 +
 +真机上用相同存档依次检查主菜单、进地牢、完整战斗、道具拖拽和保存重开。按住 A 或 D 时用另一根手指点击游戏，测试 Shift 锁定、双指轻点、长按阈值和自动隐藏齿轮。修改 HUD 后重开确认读取 `hud_config.json`。云端包使用 Wine 的 C++ 运行库。当游戏报告缺少微软运行库时，可按 [上游说明](tools/fetch-vcruntime.md) 准备用户本地的 VC++ 运行库。
 diff --git a/app/Madeira.xcodeproj/project.pbxproj b/app/Madeira.xcodeproj/project.pbxproj
-index cf86a5a9bb724b42d67993b3c1bec9e6628b21e2..411ba727db68a6e39fc848b67943337eaa263c45 100644
+index cf86a5a9bb724b42d67993b3c1bec9e6628b21e2..a4d3b9a9f6ebf3b256bb15f5eb492041e9ad45cc 100644
 --- a/app/Madeira.xcodeproj/project.pbxproj
 +++ b/app/Madeira.xcodeproj/project.pbxproj
 @@ -99,6 +99,8 @@
@@ -203,7 +203,7 @@ index cf86a5a9bb724b42d67993b3c1bec9e6628b21e2..411ba727db68a6e39fc848b67943337e
  				CODE_SIGN_IDENTITY = "Apple Development";
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 6;
++				CURRENT_PROJECT_VERSION = 7;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				GENERATE_INFOPLIST_FILE = NO;
  				HEADER_SEARCH_PATHS = (
@@ -212,7 +212,7 @@ index cf86a5a9bb724b42d67993b3c1bec9e6628b21e2..411ba727db68a6e39fc848b67943337e
  				CODE_SIGN_ENTITLEMENTS = Madeira/Madeira.entitlements;
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 6;
++				CURRENT_PROJECT_VERSION = 7;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				GENERATE_INFOPLIST_FILE = NO;
  				HEADER_SEARCH_PATHS = (
@@ -221,7 +221,7 @@ index cf86a5a9bb724b42d67993b3c1bec9e6628b21e2..411ba727db68a6e39fc848b67943337e
  				CODE_SIGN_IDENTITY = "Apple Development";
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 6;
++				CURRENT_PROJECT_VERSION = 7;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(SRCROOT)/Frameworks/StikJIT.xcframework/ios-arm64";
  				GENERATE_INFOPLIST_FILE = NO;
@@ -230,7 +230,7 @@ index cf86a5a9bb724b42d67993b3c1bec9e6628b21e2..411ba727db68a6e39fc848b67943337e
  				APPLICATION_EXTENSION_API_ONLY = YES;
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 6;
++				CURRENT_PROJECT_VERSION = 7;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(SRCROOT)/Frameworks/StikJIT.xcframework/ios-arm64";
  				GENERATE_INFOPLIST_FILE = NO;
@@ -1332,6 +1332,102 @@ index db4248b662a397876d7890401f4f8c2069d2d892..b224c5a6f5dd02c9c5e81317817b5e3a
              .sorted {
                  let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                  let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+diff --git a/build/fex-patches/0002-windows-keep-executable-path-alive.patch b/build/fex-patches/0002-windows-keep-executable-path-alive.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a5a3ea33be38bf82f2f8a9c6c3f91775fd0bc7c
+--- /dev/null
++++ b/build/fex-patches/0002-windows-keep-executable-path-alive.patch
+@@ -0,0 +1,78 @@
++Keep the ARM64EC executable name valid during process startup
++
++On iOS, report startup stages before the translator logger is installed.
++The executable basename is a string_view into the saved executable path.
++Check ANSI conversion before using its output.
++
++diff --git a/Source/Windows/Common/Module.h b/Source/Windows/Common/Module.h
++--- a/Source/Windows/Common/Module.h
+++++ b/Source/Windows/Common/Module.h
++@@ -14,9 +14,11 @@
++     return {};
++   }
++ 
++-  STRING PathA;
++-  RtlUnicodeStringToAnsiString(&PathA, &PathW, TRUE);
++-  fextl::string Path(PathA.Buffer);
+++  STRING PathA {};
+++  if (RtlUnicodeStringToAnsiString(&PathA, &PathW, TRUE)) {
+++    return {};
+++  }
+++  fextl::string Path(PathA.Buffer, PathA.Length);
++   RtlFreeAnsiString(&PathA);
++ 
++   return Path;
++diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
++--- a/Source/Windows/ARM64EC/Module.cpp
+++++ b/Source/Windows/ARM64EC/Module.cpp
++@@ -943,6 +943,19 @@
++ };
++ #endif
++ 
+++#ifdef FEX_IOS_HOST
+++static void ReportIosStartup(const char* Message) {
+++  const auto NtDll = GetModuleHandle("ntdll.dll");
+++  const auto DebugOutput = reinterpret_cast<int (*)(const char*)>(
+++    GetProcAddress(NtDll, "__wine_dbg_output"));
+++  if (DebugOutput) {
+++    DebugOutput(Message);
+++  }
+++}
+++#else
+++static void ReportIosStartup(const char*) {}
+++#endif
+++
++ NTSTATUS ProcessInit() {
++   /* iOS-Madeira: DualMap::WriteOffset (RX→RW alias distance) is set below,
++    * after InitCRTProcess() populates the environment, and BEFORE InitCore().
++@@ -982,12 +995,19 @@
++   }
++ #endif
++ 
+++  ReportIosStartup("[fex-startup] init-syscalls\n");
++   InitSyscalls();
++ 
+++  ReportIosStartup("[fex-startup] init-crt\n");
++   FEX::Windows::InitCRTProcess();
++-  const auto ExecutableName = FEX::Windows::BaseName(FEX::Windows::GetExecutableFilePath());
+++  ReportIosStartup("[fex-startup] resolve-executable\n");
+++  const auto ExecutablePath = FEX::Windows::GetExecutableFilePath();
+++  const auto ExecutableName = FEX::Windows::BaseName(ExecutablePath);
+++  ReportIosStartup("[fex-startup] load-config\n");
++   FEX::Config::LoadConfig(fextl::string {ExecutableName}, _environ, FEX::ReadPortabilityInformation());
+++  ReportIosStartup("[fex-startup] reload-config\n");
++   FEXCore::Config::ReloadMetaLayer();
+++  ReportIosStartup("[fex-startup] init-logging\n");
++   FEX::Windows::Logging::Init();
++ 
++ #ifdef FEX_IOS_HOST
++@@ -1200,7 +1220,9 @@
++     LogMan::Msg::IFmt("FEX: callret-elide-v1 madeira-bcd enabled={}", IosCallRetStackElided != 0);
++   }
++ #endif
+++  ReportIosStartup("[fex-startup] init-core\n");
++   CTX->InitCore();
+++  ReportIosStartup("[fex-startup] core-ready\n");
++   Exception::HandlerConfig.emplace(*CTX);
++ #ifdef FEX_IOS_HOST
++   {
+diff --git a/build/fex-patches/README.md b/build/fex-patches/README.md
+index f7e0fb28ffb37ecda081035912ee75212df582d3..d33be093822e7886283c134600f6b02e655f960c 100644
+--- a/build/fex-patches/README.md
++++ b/build/fex-patches/README.md
+@@ -12,6 +12,7 @@ These patches are for Madeira only and are not to be sent to FEX-Emu.
+ | Patch | What it fixes |
+ |---|---|
+ | `0001-windows-ios-smc-traps-per-16k-host-page.patch` | Self-modifying-code write traps per 16 KB iOS host page, both modules (The Escapists 2, Project Zomboid) |
++| `0002-windows-keep-executable-path-alive.patch` | Own the executable path through ARM64EC startup and log early iOS startup stages |
+ 
+ A patch must apply on the current FEX pin. When the pin moves, rebase the
+ patches onto it (or drop a patch the new pin already covers).
 diff --git a/tests/host/check-jit-method.py b/tests/host/check-jit-method.py
 index 5184340435feb0d9b49ab0e80d24055a71d86ea4..89b5f28bf5b004abbfd8e20bdc03634e689adf64 100644
 --- a/tests/host/check-jit-method.py
