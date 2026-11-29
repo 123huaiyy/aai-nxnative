@@ -141,7 +141,7 @@ index 0000000000000000000000000000000000000000..6c8fdb0b878cb77b9381b7a3115341fc
 +
 +真机上用相同存档依次检查主菜单、进地牢、完整战斗、道具拖拽和保存重开。按住 A 或 D 时用另一根手指点击游戏，测试 Shift 锁定、双指轻点、长按阈值和自动隐藏齿轮。修改 HUD 后重开确认读取 `hud_config.json`。云端包使用 Wine 的 C++ 运行库。当游戏报告缺少微软运行库时，可按 [上游说明](tools/fetch-vcruntime.md) 准备用户本地的 VC++ 运行库。
 diff --git a/app/Madeira.xcodeproj/project.pbxproj b/app/Madeira.xcodeproj/project.pbxproj
-index cf86a5a9bb724b42d67993b3c1bec9e6628b21e2..a4d3b9a9f6ebf3b256bb15f5eb492041e9ad45cc 100644
+index cf86a5a9bb724b42d67993b3c1bec9e6628b21e2..74b3b4de7072f0d8a8aa06a0c41484b4df01d17c 100644
 --- a/app/Madeira.xcodeproj/project.pbxproj
 +++ b/app/Madeira.xcodeproj/project.pbxproj
 @@ -99,6 +99,8 @@
@@ -203,7 +203,7 @@ index cf86a5a9bb724b42d67993b3c1bec9e6628b21e2..a4d3b9a9f6ebf3b256bb15f5eb492041
  				CODE_SIGN_IDENTITY = "Apple Development";
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 7;
++				CURRENT_PROJECT_VERSION = 8;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				GENERATE_INFOPLIST_FILE = NO;
  				HEADER_SEARCH_PATHS = (
@@ -212,7 +212,7 @@ index cf86a5a9bb724b42d67993b3c1bec9e6628b21e2..a4d3b9a9f6ebf3b256bb15f5eb492041
  				CODE_SIGN_ENTITLEMENTS = Madeira/Madeira.entitlements;
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 7;
++				CURRENT_PROJECT_VERSION = 8;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				GENERATE_INFOPLIST_FILE = NO;
  				HEADER_SEARCH_PATHS = (
@@ -221,7 +221,7 @@ index cf86a5a9bb724b42d67993b3c1bec9e6628b21e2..a4d3b9a9f6ebf3b256bb15f5eb492041
  				CODE_SIGN_IDENTITY = "Apple Development";
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 7;
++				CURRENT_PROJECT_VERSION = 8;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(SRCROOT)/Frameworks/StikJIT.xcframework/ios-arm64";
  				GENERATE_INFOPLIST_FILE = NO;
@@ -230,7 +230,7 @@ index cf86a5a9bb724b42d67993b3c1bec9e6628b21e2..a4d3b9a9f6ebf3b256bb15f5eb492041
  				APPLICATION_EXTENSION_API_ONLY = YES;
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 7;
++				CURRENT_PROJECT_VERSION = 8;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(SRCROOT)/Frameworks/StikJIT.xcframework/ios-arm64";
  				GENERATE_INFOPLIST_FILE = NO;
@@ -895,10 +895,10 @@ index 0000000000000000000000000000000000000000..bad5fa3ee53435db57b608f912aa71f1
 +}
 diff --git a/app/Madeira/DarkestPort.swift b/app/Madeira/DarkestPort.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..eaec556eca68ffd11cc290b7af3eed72343e7c76
+index 0000000000000000000000000000000000000000..daf151d874d3145f1140283ecdc86c03537926f0
 --- /dev/null
 +++ b/app/Madeira/DarkestPort.swift
-@@ -0,0 +1,275 @@
+@@ -0,0 +1,278 @@
 +import Foundation
 +import SwiftUI
 +import UIKit
@@ -914,6 +914,8 @@ index 0000000000000000000000000000000000000000..eaec556eca68ffd11cc290b7af3eed72
 +    static var saves: URL { root.appendingPathComponent("saves", isDirectory: true) }
 +    static var logs: URL { root.appendingPathComponent("logs", isDirectory: true) }
 +    static let driveName = "DarkestDungeon"
++    private static let fexDirectoryName = "fex-darkest"
++    static let fexGuestDirectory = "C:/\(fexDirectoryName)/"
 +    private static let candidates = [
 +        "_windowsnosteam/win64/Darkest.exe", "_windows/win64/Darkest.exe",
 +    ]
@@ -1030,6 +1032,7 @@ index 0000000000000000000000000000000000000000..eaec556eca68ffd11cc290b7af3eed72
 +        guard fm.fileExists(atPath: prefix.appendingPathComponent("system.reg").path) else {
 +            throw Failure("Wine 首次初始化失败，请查看日志。")
 +        }
++        try fm.createDirectory(at: drive.appendingPathComponent(fexDirectoryName), withIntermediateDirectories: true)
 +        try mount(drive.appendingPathComponent(driveName), to: game, migrate: false)
 +        var entry = try LibraryModel.inspect(executable)
 +        guard entry.relativePath == driveName + "/" + relative else {
@@ -1291,10 +1294,29 @@ index 9d6179b51978f2a9780ca8d5b28d6cc8de6da0ab..56ae231e3d46fd6205b9cf66843bcebb
                              Link("Install StikDebug",
                                   destination: URL(string: "https://github.com/StikDebug/StikDebug/releases/latest")!)
 diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
-index 651c0d2515ae55e350b459b38836b4e18ad19c5d..b734dd819511e6f7fe597c06e68794d8215c400c 100644
+index 651c0d2515ae55e350b459b38836b4e18ad19c5d..3a9c988bcc8d5681d9e63b8258ed877cff87f8db 100644
 --- a/app/Madeira/Library.swift
 +++ b/app/Madeira/Library.swift
-@@ -1532,6 +1532,12 @@ final class LibraryModel: ObservableObject {
+@@ -856,6 +856,7 @@ struct LibraryEntry: Codable, Identifiable {
+         // "The game"'s identity and the launch's working folder, for this launch only
+         // (the bridge reads and clears them); every other launch starts without them.
+         unsetenv("MADEIRA_STEAM_APPID"); unsetenv("MADEIRA_STEAM_APPPATH"); unsetenv("MADEIRA_WORKDIR"); unsetenv("MADEIRA_NO_STEAM_IDENTITY")
++        unsetenv("MADEIRA_FEX_ENV_DIR")
+         if steamAppID != nil {
+             // A Steam game through Madeira Dock: Dock has set what starts (ContentView.startDock);
+             // the virtual monitor follows this entry's Resolution, as below. "The game" starts
+@@ -883,6 +884,10 @@ struct LibraryEntry: Codable, Identifiable {
+         // ml2310: a game from another store is not a Steam game. With the bridge's fixed Steam
+         // identity its launcher took its Steam path and failed; env.MADEIRA_STORE_STEAM_IDENTITY=1
+         // publishes it as before.
++        if DarkestPort.uses(self) {
++            setenv("MADEIRA_FEX_ENV_DIR", DarkestPort.fexGuestDirectory, 1)
++            if steamAppID == nil { setenv("MADEIRA_NO_STEAM_IDENTITY", "1", 1) }
++        }
+         if epicAppName != nil, MadeiraConfig.get("env.MADEIRA_STORE_STEAM_IDENTITY") != "1" {
+             setenv("MADEIRA_NO_STEAM_IDENTITY", "1", 1)
+         }
+@@ -1532,6 +1537,12 @@ final class LibraryModel: ObservableObject {
      static func relativeToDrive(_ url: URL) -> String? {
          let path = url.resolvingSymlinksInPath().standardizedFileURL.path
          if path.hasPrefix(drive.path + "/") { return String(path.dropFirst(drive.path.count + 1)) }
@@ -1332,6 +1354,26 @@ index db4248b662a397876d7890401f4f8c2069d2d892..b224c5a6f5dd02c9c5e81317817b5e3a
              .sorted {
                  let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                  let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+diff --git a/app/Madeira/WineProcessBridge.m b/app/Madeira/WineProcessBridge.m
+index d528ab5e69c978ff9b4f4865e6f4fa6536d87458..1ed81dece53948c9cd1b99aabc5912dfa6215dd8 100644
+--- a/app/Madeira/WineProcessBridge.m
++++ b/app/Madeira/WineProcessBridge.m
+@@ -1943,6 +1943,7 @@ static void *wine_process_thread(void *arg) {
+                     "FEX_X87REDUCEDPRECISION",   /* ml1184: the game's "Reduced-precision x87" */
+                     "MADEIRA_DINPUT_PAD",        /* ml1240: the game's "XInput and DirectInput" */
+                     "MADEIRA_FEX_AVX",           /* ml1184: the game's "AVX and AVX2" */
++                    "MADEIRA_FEX_ENV_DIR",       /* the dedicated launcher's FEX startup mode */
+                     "MADEIRA_FRAMEGEN",          /* ml1184: the game's "Frame generation" */
+                     "DXMT_ENABLE_NVEXT", "DXMT_WSI_MONITOR_IDENTITY", "DXMT_WSI_MODE_TABLE",   /* the game's "Report an NVIDIA GPU" */
+                     "MADEIRA_GPU_VENDOR", "MADEIRA_GPU_DEVICE", "MADEIRA_GPU_NAME",   /* the game's "Graphics card the game sees" */
+@@ -2765,6 +2766,7 @@ static void *wine_process_thread(void *arg) {
+         unsetenv("MADEIRA_SRV_FGETPATH");
+         g_madeira_srv_fgetpath = 0;
+         unsetenv("MADEIRA_FEX_AVX"); unsetenv("MADEIRA_FRAMEGEN");   /* ml1184 */
++        unsetenv("MADEIRA_FEX_ENV_DIR");
+         unsetenv("DXMT_ENABLE_NVEXT"); unsetenv("DXMT_WSI_MONITOR_IDENTITY"); unsetenv("DXMT_WSI_MODE_TABLE");
+         unsetenv("MADEIRA_GPU_VENDOR"); unsetenv("MADEIRA_GPU_DEVICE"); unsetenv("MADEIRA_GPU_NAME");
+         /* madeira-bcd: the server's per-launch switches end with the session */
 diff --git a/build/fex-patches/0002-windows-keep-executable-path-alive.patch b/build/fex-patches/0002-windows-keep-executable-path-alive.patch
 new file mode 100644
 index 0000000000000000000000000000000000000000..7a5a3ea33be38bf82f2f8a9c6c3f91775fd0bc7c
@@ -1416,15 +1458,80 @@ index 0000000000000000000000000000000000000000..7a5a3ea33be38bf82f2f8a9c6c3f9177
 +   Exception::HandlerConfig.emplace(*CTX);
 + #ifdef FEX_IOS_HOST
 +   {
+diff --git a/build/fex-patches/0003-windows-ios-environment-only-bootstrap.patch b/build/fex-patches/0003-windows-ios-environment-only-bootstrap.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a04cc18ab04134e36f6b05e27f509b99cfe2cc8
+--- /dev/null
++++ b/build/fex-patches/0003-windows-ios-environment-only-bootstrap.patch
+@@ -0,0 +1,58 @@
++Allow the iOS launcher to initialize ARM64EC from its environment
++
++The Darkest Dungeon launch reports STATUS_INVALID_CRUNTIME_PARAMETER while
++loading FEX config files in the Wine context. The launcher provisions a
++directory in the Wine prefix and requests a config layer from its existing
++environment. Ordinary FEX launches still use their file-based config.
++
++diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
++--- a/Source/Windows/ARM64EC/Module.cpp
+++++ b/Source/Windows/ARM64EC/Module.cpp
++@@ -1003,10 +1003,27 @@
++   ReportIosStartup("[fex-startup] resolve-executable\n");
++   const auto ExecutablePath = FEX::Windows::GetExecutableFilePath();
++   const auto ExecutableName = FEX::Windows::BaseName(ExecutablePath);
++-  ReportIosStartup("[fex-startup] load-config\n");
++-  FEX::Config::LoadConfig(fextl::string {ExecutableName}, _environ, FEX::ReadPortabilityInformation());
++-  ReportIosStartup("[fex-startup] reload-config\n");
++-  FEXCore::Config::ReloadMetaLayer();
+++#ifdef FEX_IOS_HOST
+++  const char* EnvStartupDirectory = getenv("MADEIRA_FEX_ENV_DIR");
+++  if (EnvStartupDirectory && EnvStartupDirectory[0]) {
+++    // The launcher already created this directory in the Wine drive.
+++    // Load() merges the environment into the top layer without probing files.
+++    ReportIosStartup("[fex-startup] initialize-env-config\n");
+++    FEXCore::Config::SetDataDirectory(EnvStartupDirectory, false);
+++    FEXCore::Config::SetConfigDirectory(EnvStartupDirectory, false);
+++    FEXCore::Config::Initialize();
+++    FEXCore::Config::AddLayer(FEX::Config::CreateEnvironmentLayer(_environ));
+++    ReportIosStartup("[fex-startup] load-env-config\n");
+++    FEXCore::Config::Load();
+++  } else
+++#endif
+++  {
+++    ReportIosStartup("[fex-startup] load-config\n");
+++    FEX::Config::LoadConfig(fextl::string {ExecutableName}, _environ, FEX::ReadPortabilityInformation());
+++    ReportIosStartup("[fex-startup] reload-config\n");
+++    FEXCore::Config::ReloadMetaLayer();
+++  }
+++  ReportIosStartup("[fex-startup] config-ready\n");
++   ReportIosStartup("[fex-startup] init-logging\n");
++   FEX::Windows::Logging::Init();
++ 
++@@ -1115,12 +1132,15 @@
++   const bool IsWine = !!GetProcAddress(NtDll, "wine_get_version");
++   OvercommitTracker.emplace(IsWine);
++ 
+++  ReportIosStartup("[fex-startup] export-guest-environment\n");
++   FEX::Windows::SetupEnvironmentVariableValues(NtDll);
++ 
+++  ReportIosStartup("[fex-startup] attach-allocator\n");
++   FEX::Windows::Allocator::SetupHooks(NtDll);
++   FEX::Windows::UnixLib::Init(NtDll);
++ 
++   {
+++    ReportIosStartup("[fex-startup] create-context\n");
++     auto HostFeatures = FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Arm64ec);
++     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
++ #ifdef FEX_IOS_HOST
 diff --git a/build/fex-patches/README.md b/build/fex-patches/README.md
-index f7e0fb28ffb37ecda081035912ee75212df582d3..d33be093822e7886283c134600f6b02e655f960c 100644
+index f7e0fb28ffb37ecda081035912ee75212df582d3..f2f9a13d9d85ee1651d036a8eb94226291acdc75 100644
 --- a/build/fex-patches/README.md
 +++ b/build/fex-patches/README.md
-@@ -12,6 +12,7 @@ These patches are for Madeira only and are not to be sent to FEX-Emu.
+@@ -12,6 +12,8 @@ These patches are for Madeira only and are not to be sent to FEX-Emu.
  | Patch | What it fixes |
  |---|---|
  | `0001-windows-ios-smc-traps-per-16k-host-page.patch` | Self-modifying-code write traps per 16 KB iOS host page, both modules (The Escapists 2, Project Zomboid) |
 +| `0002-windows-keep-executable-path-alive.patch` | Own the executable path through ARM64EC startup and log early iOS startup stages |
++| `0003-windows-ios-environment-only-bootstrap.patch` | Initialize the dedicated Darkest Dungeon launch from its environment |
  
  A patch must apply on the current FEX pin. When the pin moves, rebase the
  patches onto it (or drop a patch the new pin already covers).
