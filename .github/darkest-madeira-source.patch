@@ -141,7 +141,7 @@ index 0000000000000000000000000000000000000000..6c8fdb0b878cb77b9381b7a3115341fc
 +
 +真机上用相同存档依次检查主菜单、进地牢、完整战斗、道具拖拽和保存重开。按住 A 或 D 时用另一根手指点击游戏，测试 Shift 锁定、双指轻点、长按阈值和自动隐藏齿轮。修改 HUD 后重开确认读取 `hud_config.json`。云端包使用 Wine 的 C++ 运行库。当游戏报告缺少微软运行库时，可按 [上游说明](tools/fetch-vcruntime.md) 准备用户本地的 VC++ 运行库。
 diff --git a/app/Madeira.xcodeproj/project.pbxproj b/app/Madeira.xcodeproj/project.pbxproj
-index cf86a5a9bb724b42d67993b3c1bec9e6628b21e2..74b3b4de7072f0d8a8aa06a0c41484b4df01d17c 100644
+index cf86a5a9bb724b42d67993b3c1bec9e6628b21e2..2d4865e99e3c27b528fa51a57f2fd723adc1f455 100644
 --- a/app/Madeira.xcodeproj/project.pbxproj
 +++ b/app/Madeira.xcodeproj/project.pbxproj
 @@ -99,6 +99,8 @@
@@ -203,7 +203,7 @@ index cf86a5a9bb724b42d67993b3c1bec9e6628b21e2..74b3b4de7072f0d8a8aa06a0c41484b4
  				CODE_SIGN_IDENTITY = "Apple Development";
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 8;
++				CURRENT_PROJECT_VERSION = 9;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				GENERATE_INFOPLIST_FILE = NO;
  				HEADER_SEARCH_PATHS = (
@@ -212,7 +212,7 @@ index cf86a5a9bb724b42d67993b3c1bec9e6628b21e2..74b3b4de7072f0d8a8aa06a0c41484b4
  				CODE_SIGN_ENTITLEMENTS = Madeira/Madeira.entitlements;
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 8;
++				CURRENT_PROJECT_VERSION = 9;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				GENERATE_INFOPLIST_FILE = NO;
  				HEADER_SEARCH_PATHS = (
@@ -221,7 +221,7 @@ index cf86a5a9bb724b42d67993b3c1bec9e6628b21e2..74b3b4de7072f0d8a8aa06a0c41484b4
  				CODE_SIGN_IDENTITY = "Apple Development";
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 8;
++				CURRENT_PROJECT_VERSION = 9;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(SRCROOT)/Frameworks/StikJIT.xcframework/ios-arm64";
  				GENERATE_INFOPLIST_FILE = NO;
@@ -230,7 +230,7 @@ index cf86a5a9bb724b42d67993b3c1bec9e6628b21e2..74b3b4de7072f0d8a8aa06a0c41484b4
  				APPLICATION_EXTENSION_API_ONLY = YES;
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 8;
++				CURRENT_PROJECT_VERSION = 9;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(SRCROOT)/Frameworks/StikJIT.xcframework/ios-arm64";
  				GENERATE_INFOPLIST_FILE = NO;
@@ -1376,15 +1376,14 @@ index d528ab5e69c978ff9b4f4865e6f4fa6536d87458..1ed81dece53948c9cd1b99aabc5912df
          /* madeira-bcd: the server's per-launch switches end with the session */
 diff --git a/build/fex-patches/0002-windows-keep-executable-path-alive.patch b/build/fex-patches/0002-windows-keep-executable-path-alive.patch
 new file mode 100644
-index 0000000000000000000000000000000000000000..0e2f0de44ad12368f9d24d342dfe9dc1a7cae24e
+index 0000000000000000000000000000000000000000..8ace99ad0fcbad28403a867550380607c01b4bf9
 --- /dev/null
 +++ b/build/fex-patches/0002-windows-keep-executable-path-alive.patch
-@@ -0,0 +1,113 @@
-+Keep ARM64EC startup paths valid and enable the iOS environment configuration
+@@ -0,0 +1,317 @@
++Keep ARM64EC startup paths valid and read the dedicated Wine guest configuration
 +
-+Hold the executable path through config initialization and check ANSI conversion.
-+Let the dedicated Darkest Dungeon launch use the existing FEX environment without
-+probing file-based FEX profiles during Wine startup. Mark each startup stage.
++Use the Wine process parameters during Darkest Dungeon ARM64EC startup.
++Avoid the CRT environment copy and optional config file probes during early startup.
 +
 +diff --git a/Source/Windows/Common/Module.h b/Source/Windows/Common/Module.h
 +--- a/Source/Windows/Common/Module.h
@@ -1407,11 +1406,119 @@ index 0000000000000000000000000000000000000000..0e2f0de44ad12368f9d24d342dfe9dc1
 +diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
 +--- a/Source/Windows/ARM64EC/Module.cpp
 ++++ b/Source/Windows/ARM64EC/Module.cpp
-+@@ -943,6 +943,19 @@
++@@ -943,6 +943,127 @@
 + };
 + #endif
 + 
 ++#ifdef FEX_IOS_HOST
+++static const RTL_USER_PROCESS_PARAMETERS64* IosProcessParameters() {
+++  const auto Teb = reinterpret_cast<const __TEB*>(IOSLoadTEB());
+++  return Teb && Teb->Peb
+++           ? reinterpret_cast<const RTL_USER_PROCESS_PARAMETERS64*>(Teb->Peb->ProcessParameters)
+++           : nullptr;
+++}
+++
+++static std::wstring_view IosProcessEnvironment() {
+++  const auto* Params = IosProcessParameters();
+++  if (!Params || !Params->Environment || !Params->EnvironmentSize) {
+++    return {};
+++  }
+++  return {reinterpret_cast<const wchar_t*>(Params->Environment), Params->EnvironmentSize / sizeof(wchar_t)};
+++}
+++
+++static std::wstring_view IosEnvironmentValue(std::wstring_view Name) {
+++  auto Environment = IosProcessEnvironment();
+++  while (!Environment.empty() && Environment.front()) {
+++    const auto End = Environment.find(L'\0');
+++    if (End == std::wstring_view::npos) {
+++      break;
+++    }
+++    const auto Line = Environment.substr(0, End);
+++    const auto Equals = Line.find(L'=');
+++    if (Equals == Name.size() && Line.substr(0, Equals) == Name) {
+++      return Line.substr(Equals + 1);
+++    }
+++    Environment.remove_prefix(End + 1);
+++  }
+++  return {};
+++}
+++
+++static bool IosDarkestExecutable() {
+++  const auto* Params = IosProcessParameters();
+++  if (!Params || !Params->ImagePathName.Buffer || !Params->ImagePathName.Length) {
+++    return false;
+++  }
+++  const std::wstring_view Path {reinterpret_cast<const wchar_t*>(Params->ImagePathName.Buffer),
+++                                Params->ImagePathName.Length / sizeof(wchar_t)};
+++  const auto Name = Path.substr(Path.find_last_of(L"\\/") + 1);
+++  constexpr std::wstring_view Expected = L"darkest.exe";
+++  if (Name.size() != Expected.size()) {
+++    return false;
+++  }
+++  for (size_t i = 0; i < Name.size(); ++i) {
+++    const wchar_t Ch = Name[i];
+++    const wchar_t Lower = Ch >= L'A' && Ch <= L'Z' ? Ch + (L'a' - L'A') : Ch;
+++    if (Lower != Expected[i]) {
+++      return false;
+++    }
+++  }
+++  return true;
+++}
+++
+++static void LoadIosEnvironmentConfig() {
+++  constexpr std::string_view Directory = "C:/fex-darkest/";
+++  FEXCore::Config::SetDataDirectory(Directory, false);
+++  FEXCore::Config::SetConfigDirectory(Directory, false);
+++  FEXCore::Config::Initialize();
+++
+++  fextl::vector<fextl::string> Variables;
+++  auto Environment = IosProcessEnvironment();
+++  while (!Environment.empty() && Environment.front()) {
+++    const auto End = Environment.find(L'\0');
+++    if (End == std::wstring_view::npos) {
+++      break;
+++    }
+++    const auto Line = Environment.substr(0, End);
+++    if (Line.starts_with(L"FEX_") && Line.size() < UINT16_MAX / sizeof(wchar_t)) {
+++      const auto Length = static_cast<USHORT>(Line.size() * sizeof(wchar_t));
+++      UNICODE_STRING Input {Length, Length, const_cast<wchar_t*>(Line.data())};
+++      STRING Output {};
+++      if (!RtlUnicodeStringToAnsiString(&Output, &Input, TRUE)) {
+++        Variables.emplace_back(Output.Buffer, Output.Length);
+++        RtlFreeAnsiString(&Output);
+++      }
+++    }
+++    Environment.remove_prefix(End + 1);
+++  }
+++  fextl::vector<char*> Args;
+++  for (auto& Variable : Variables) {
+++    Args.push_back(Variable.data());
+++  }
+++  Args.push_back(nullptr);
+++  FEXCore::Config::AddLayer(FEX::Config::CreateEnvironmentLayer(Args.data(), false));
+++  FEXCore::Config::Load();
+++}
+++
+++static uint64_t IosHexEnvironmentValue(std::wstring_view Name) {
+++  const auto Text = IosEnvironmentValue(Name);
+++  if (Text.empty() || Text.size() > 16) {
+++    return 0;
+++  }
+++  uint64_t Value = 0;
+++  for (const auto Ch : Text) {
+++    if (Ch >= L'0' && Ch <= L'9') {
+++      Value = Value * 16 + (Ch - L'0');
+++    } else if (Ch >= L'a' && Ch <= L'f') {
+++      Value = Value * 16 + (Ch - L'a' + 10);
+++    } else if (Ch >= L'A' && Ch <= L'F') {
+++      Value = Value * 16 + (Ch - L'A' + 10);
+++    } else {
+++      return 0;
+++    }
+++  }
+++  return Value;
+++}
+++
 ++static void ReportIosStartup(const char* Message) {
 ++  const auto NtDll = GetModuleHandle("ntdll.dll");
 ++  const auto DebugOutput = reinterpret_cast<int (*)(const char*)>(
@@ -1427,7 +1534,7 @@ index 0000000000000000000000000000000000000000..0e2f0de44ad12368f9d24d342dfe9dc1
 + NTSTATUS ProcessInit() {
 +   /* iOS-Madeira: DualMap::WriteOffset (RX→RW alias distance) is set below,
 +    * after InitCRTProcess() populates the environment, and BEFORE InitCore().
-+@@ -982,12 +995,36 @@
++@@ -982,12 +1103,30 @@
 +   }
 + #endif
 + 
@@ -1443,17 +1550,11 @@ index 0000000000000000000000000000000000000000..0e2f0de44ad12368f9d24d342dfe9dc1
 ++  const auto ExecutablePath = FEX::Windows::GetExecutableFilePath();
 ++  const auto ExecutableName = FEX::Windows::BaseName(ExecutablePath);
 ++#ifdef FEX_IOS_HOST
-++  const char* EnvStartupDirectory = getenv("MADEIRA_FEX_ENV_DIR");
-++  if (EnvStartupDirectory && EnvStartupDirectory[0]) {
-++    // The launcher already created this directory in the Wine drive.
-++    // Load() merges the environment into the top layer without probing files.
-++    ReportIosStartup("[fex-startup] initialize-env-config\n");
-++    FEXCore::Config::SetDataDirectory(EnvStartupDirectory, false);
-++    FEXCore::Config::SetConfigDirectory(EnvStartupDirectory, false);
-++    FEXCore::Config::Initialize();
-++    FEXCore::Config::AddLayer(FEX::Config::CreateEnvironmentLayer(_environ));
-++    ReportIosStartup("[fex-startup] load-env-config\n");
-++    FEXCore::Config::Load();
+++  const bool DarkestLaunch = IosDarkestExecutable() ||
+++                             IosEnvironmentValue(L"MADEIRA_FEX_ENV_DIR") == L"C:/fex-darkest/";
+++  if (DarkestLaunch) {
+++    ReportIosStartup("[fex-startup] load-peb-config\n");
+++    LoadIosEnvironmentConfig();
 ++  } else
 ++#endif
 ++  {
@@ -1467,7 +1568,7 @@ index 0000000000000000000000000000000000000000..0e2f0de44ad12368f9d24d342dfe9dc1
 +   FEX::Windows::Logging::Init();
 + 
 + #ifdef FEX_IOS_HOST
-+@@ -1095,12 +1132,15 @@
++@@ -1095,12 +1234,15 @@
 +   const bool IsWine = !!GetProcAddress(NtDll, "wine_get_version");
 +   OvercommitTracker.emplace(IsWine);
 + 
@@ -1483,7 +1584,28 @@ index 0000000000000000000000000000000000000000..0e2f0de44ad12368f9d24d342dfe9dc1
 +     auto HostFeatures = FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Arm64ec);
 +     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
 + #ifdef FEX_IOS_HOST
-+@@ -1200,7 +1240,9 @@
++@@ -1155,10 +1297,16 @@
++    * StikJITHelper, not FEXBridge) and always came back null. Fail LOUD if
++    * the vars are missing — a wrong/zero offset corrupts the JIT pool. */
++   {
++-    const char *rw_env = getenv("WINE_IOS_JIT_RW");
++-    const char *rx_env = getenv("WINE_IOS_JIT_RX");
++-    uint64_t rw = rw_env ? strtoull(rw_env, nullptr, 16) : 0;
++-    uint64_t rx = rx_env ? strtoull(rx_env, nullptr, 16) : 0;
+++    const char *rw_env = DarkestLaunch ? nullptr : getenv("WINE_IOS_JIT_RW");
+++    const char *rx_env = DarkestLaunch ? nullptr : getenv("WINE_IOS_JIT_RX");
+++    uint64_t rw = DarkestLaunch ? IosHexEnvironmentValue(L"WINE_IOS_JIT_RW")
+++                                : rw_env ? strtoull(rw_env, nullptr, 16) : 0;
+++    uint64_t rx = DarkestLaunch ? IosHexEnvironmentValue(L"WINE_IOS_JIT_RX")
+++                                : rx_env ? strtoull(rx_env, nullptr, 16) : 0;
+++    if (DarkestLaunch && (!rw || !rx || rw == rx)) {
+++      ReportIosStartup("[fex-startup] invalid-jit-alias\n");
+++      return STATUS_UNSUCCESSFUL;
+++    }
++     int64_t off = (rw && rx) ? (int64_t)(rw - rx) : 0;
++     HANDLE stderr_h = NtCurrentTeb()->ProcessEnvironmentBlock->ProcessParameters
++         ? reinterpret_cast<HANDLE>(reinterpret_cast<RTL_USER_PROCESS_PARAMETERS64*>(
++@@ -1200,7 +1348,9 @@
 +     LogMan::Msg::IFmt("FEX: callret-elide-v1 madeira-bcd enabled={}", IosCallRetStackElided != 0);
 +   }
 + #endif
@@ -1493,6 +1615,88 @@ index 0000000000000000000000000000000000000000..0e2f0de44ad12368f9d24d342dfe9dc1
 +   Exception::HandlerConfig.emplace(*CTX);
 + #ifdef FEX_IOS_HOST
 +   {
++diff --git a/Source/Common/Config.h b/Source/Common/Config.h
++--- a/Source/Common/Config.h
+++++ b/Source/Common/Config.h
++@@ -101,5 +101,5 @@
++  *
++  * @return unique_ptr for that layer
++  */
++-fextl::unique_ptr<FEXCore::Config::Layer> CreateEnvironmentLayer(char* const _envp[]);
+++fextl::unique_ptr<FEXCore::Config::Layer> CreateEnvironmentLayer(char* const _envp[], bool UseCRTEnvironment = true);
++ } // namespace FEX::Config
++diff --git a/Source/Common/Config.cpp b/Source/Common/Config.cpp
++--- a/Source/Common/Config.cpp
+++++ b/Source/Common/Config.cpp
++@@ -206,11 +206,14 @@
++ 
++ class EnvLoader final : public FEXCore::Config::Layer {
++ public:
++-  explicit EnvLoader(char* const _envp[]);
+++  explicit EnvLoader(char* const _envp[], bool UseCRTEnvironment);
++   void Load() override;
++ 
++ private:
++   char* const* envp;
+++  bool UseCRTEnvironment;
+++  fextl::vector<fextl::string> OwnedEnvironment;
+++  fextl::vector<char*> OwnedPointers;
++ };
++ 
++ OptionMapper::OptionMapper(FEXCore::Config::LayerType Layer)
++@@ -274,9 +277,22 @@
++   JSON::LoadJSonConfig(Config, AppName, [this](const char* Name, const char* ConfigString) { MapNameToOption(Name, ConfigString); });
++ }
++ 
++-EnvLoader::EnvLoader(char* const _envp[])
+++EnvLoader::EnvLoader(char* const _envp[], bool UseCRTEnvironment)
++   : FEXCore::Config::Layer(FEXCore::Config::LayerType::LAYER_ENVIRONMENT)
++-  , envp {_envp} {}
+++  , envp {_envp}
+++  , UseCRTEnvironment {UseCRTEnvironment} {
+++  if (UseCRTEnvironment || !_envp) {
+++    return;
+++  }
+++  for (const char* const* Entry = _envp; *Entry; ++Entry) {
+++    OwnedEnvironment.emplace_back(*Entry);
+++  }
+++  for (auto& Variable : OwnedEnvironment) {
+++    OwnedPointers.push_back(Variable.data());
+++  }
+++  OwnedPointers.push_back(nullptr);
+++  envp = OwnedPointers.data();
+++}
++ 
++ void EnvLoader::Load() {
++   using EnvMapType = fextl::unordered_map<std::string_view, fextl::string>;
++@@ -309,14 +325,14 @@
++     }
++   }
++ 
++-  auto GetVar = [](const EnvMapType& EnvMap, std::string_view id) -> std::optional<std::string_view> {
+++  auto GetVar = [this](const EnvMapType& EnvMap, std::string_view id) -> std::optional<std::string_view> {
++     const auto EnvEntry = EnvMap.find(id);
++     if (EnvEntry != EnvMap.end()) {
++       return EnvEntry->second;
++     }
++ 
++     // If envp[] was empty, search using std::getenv()
++-    const char* vs = std::getenv(id.data());
+++    const char* vs = UseCRTEnvironment ? std::getenv(id.data()) : nullptr;
++     if (vs) {
++       return vs;
++     } else {
++@@ -357,8 +373,8 @@
++   return fextl::make_unique<AppLoader>(Filename, Type);
++ }
++ 
++-fextl::unique_ptr<FEXCore::Config::Layer> CreateEnvironmentLayer(char* const _envp[]) {
++-  return fextl::make_unique<EnvLoader>(_envp);
+++fextl::unique_ptr<FEXCore::Config::Layer> CreateEnvironmentLayer(char* const _envp[], bool UseCRTEnvironment) {
+++  return fextl::make_unique<EnvLoader>(_envp, UseCRTEnvironment);
++ }
++ 
++ fextl::string RecoverGuestProgramFilename(fextl::string Program, bool ExecFDInterp, int ProgramFDFromEnv) {
 diff --git a/build/fex-patches/README.md b/build/fex-patches/README.md
 index f7e0fb28ffb37ecda081035912ee75212df582d3..b6406af582aac70a6352a4ea5485659bf3733e5e 100644
 --- a/build/fex-patches/README.md
@@ -1505,6 +1709,28 @@ index f7e0fb28ffb37ecda081035912ee75212df582d3..b6406af582aac70a6352a4ea5485659b
 +
  A patch must apply on the current FEX pin. When the pin moves, rebase the
  patches onto it (or drop a patch the new pin already covers).
+diff --git a/build/ntdll-unix/env_ios.c b/build/ntdll-unix/env_ios.c
+index c2f88ad60762de11249461525515b2e5cad93339..65e6e7c2115b30c98e7ad9ecb549207585f9dbab 100644
+--- a/build/ntdll-unix/env_ios.c
++++ b/build/ntdll-unix/env_ios.c
+@@ -926,7 +926,7 @@ static WCHAR *get_initial_environment( SIZE_T *pos, SIZE_T *size )
+         if (STARTS_WITH(str, "Steam") || STARTS_WITH(str, "SteamAppPath") ||
+             STARTS_WITH(str, "SteamGameId") || STARTS_WITH(str, "SteamAppId") ||
+             STARTS_WITH(str, "FNA3D_") || STARTS_WITH(str, "MONO_") || STARTS_WITH(str, "LOVE_") ||
+-            STARTS_WITH(str, "MADEIRA_JIT_WRITE_OFFSET"))
++            STARTS_WITH(str, "MADEIRA_JIT_WRITE_OFFSET") || STARTS_WITH(str, "MADEIRA_FEX_ENV_DIR="))
+             fprintf(stderr, "[iOS env] processing: %s\n", str);
+ 
+         /* skip Unix special variables and use the Wine variants instead */
+@@ -958,7 +958,7 @@ static WCHAR *get_initial_environment( SIZE_T *pos, SIZE_T *size )
+ 
+         ptr += ntdll_umbstowcs( str, strlen(str) + 1, ptr, end - ptr );
+         if (STARTS_WITH(str, "Steam") || STARTS_WITH(str, "FNA3D_") || STARTS_WITH(str, "MONO_") ||
+-            STARTS_WITH(str, "LOVE_") || STARTS_WITH(str, "MADEIRA_JIT_WRITE_OFFSET"))
++            STARTS_WITH(str, "LOVE_") || STARTS_WITH(str, "MADEIRA_JIT_WRITE_OFFSET") || STARTS_WITH(str, "MADEIRA_FEX_ENV_DIR="))
+             fprintf(stderr, "[iOS env] INCLUDED: %s\n", str);
+     }
+     *pos = ptr - env;
 diff --git a/tests/host/check-jit-method.py b/tests/host/check-jit-method.py
 index 5184340435feb0d9b49ab0e80d24055a71d86ea4..89b5f28bf5b004abbfd8e20bdc03634e689adf64 100644
 --- a/tests/host/check-jit-method.py
