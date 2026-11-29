@@ -1,0 +1,106 @@
+name: Enhance Port 1 (MHGURecomp 2 IPAs)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: adaptive
+            ci_ref: 8a67a04a50504deef53fe42c59aa86c8970d5744
+            ci_dir: mhgu-adaptive
+          - variant: oldchip
+            ci_ref: 066a240449fec8fe288130a152c2fbf4e81ceaa0
+            ci_dir: mhgu-legacy
+    name: p1-mhgu-${{ matrix.variant }}
+    runs-on: xcode-27
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - name: Checkout base variant files
+        uses: actions/checkout@v4
+        with:
+          path: ci
+          ref: ${{ matrix.ci_ref }}
+          persist-credentials: false
+      - name: Checkout enhancements
+        uses: actions/checkout@v4
+        with:
+          path: enhance
+          persist-credentials: false
+      - name: Checkout MHGU public source
+        uses: actions/checkout@v4
+        with:
+          repository: WiseManChris/MHGURecomp-iOS
+          ref: fc034a0a9f53ac21165f0db032329b3272e01caf
+          path: engine
+          submodules: recursive
+      - name: Apply variant patches and unified MHGU enhancements
+        run: |
+          git apply "$GITHUB_WORKSPACE/ci/${{ matrix.ci_dir }}/changes.patch"
+          cp -R "$GITHUB_WORKSPACE/ci/${{ matrix.ci_dir }}/files/." .
+          git apply "$GITHUB_WORKSPACE/enhance/patches/mhgu-layout-autogear.patch"
+          python3 "$GITHUB_WORKSPACE/enhance/mhgu_enhance/apply_mhgu_enhancements.py" .
+      - name: Cache prebuilt iOS dependencies
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: deps
+          key: ios-deps-macos-14-deps-v2
+      - name: Setup iOS Dependencies (MoltenVK, SDL3, Shaderc)
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p deps/lib deps/include
+          NCPU=$(sysctl -n hw.ncpu)
+          curl -fL -o MoltenVK-ios.tar https://github.com/KhronosGroup/MoltenVK/releases/download/v1.3.0/MoltenVK-ios.tar
+          tar -xf MoltenVK-ios.tar
+          cp MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a deps/lib/libMoltenVK.a
+          cp -r MoltenVK/MoltenVK/include/* deps/include/
+          rm -rf MoltenVK MoltenVK-ios.tar
+          git clone --depth 1 --branch release-3.4.18 https://github.com/libsdl-org/SDL.git sdl3-src
+          cmake -S sdl3-src -B sdl3-build -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_INSTALL_PREFIX=$PWD/sdl3-install -DSDL_STATIC=ON -DSDL_SHARED=OFF -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF
+          cmake --build sdl3-build --target install --config Release -j$NCPU
+          cp sdl3-install/lib/libSDL3.a deps/lib/libSDL3.a
+          cp -r sdl3-install/include/* deps/include/
+          rm -rf sdl3-src sdl3-build sdl3-install
+          git clone --depth 1 https://github.com/google/shaderc.git shaderc-src
+          cd shaderc-src && python3 utils/git-sync-deps
+          cmake -B build -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_BUILD_TYPE=Release -DSHADERC_SKIP_TESTS=ON -DSHADERC_SKIP_EXAMPLES=ON -DSHADERC_SKIP_COPYRIGHT_CHECK=ON
+          cmake --build build --target shaderc_combined --config Release -j$NCPU
+          find build -name "libshaderc_combined.a" -exec cp {} ../deps/lib/libshaderc_combined.a \;
+          cp -r libshaderc/include/* ../deps/include/
+          cd .. && rm -rf shaderc-src
+      - name: Build MHGURecomp iOS Binary
+        run: |
+          NCPU=$(sysctl -n hw.ncpu)
+          make -j$NCPU DEPS=deps PLATFORM=darwin STATIC_GAMELIB=1 FFMPEG=none GENARCH=""
+          file build/MHGURecomp
+      - name: Package .app and .ipa Bundle
+        run: |
+          APP_DIR="Payload/MHGURecomp.app"
+          mkdir -p "$APP_DIR/cheats"
+          cp build/MHGURecomp "$APP_DIR/MHGURecomp"
+          cp ios/Info.plist "$APP_DIR/Info.plist"
+          cp ios/Entitlements.plist "$APP_DIR/Entitlements.plist"
+          cp ios/Icon.png "$APP_DIR/Icon.png"
+          cp ios/hunter-glyphs-atlas.png "$APP_DIR/hunter-glyphs-atlas.png"
+          cp ios/Icon.png "$APP_DIR/AppIcon60x60@2x.png"
+          cp ios/Icon.png "$APP_DIR/AppIcon76x76@2x~ipad.png"
+          cp "$GITHUB_WORKSPACE/enhance/mhgu_enhance/launcher_bg.jpg" "$APP_DIR/launcher_bg.jpg"
+          cp "$GITHUB_WORKSPACE/enhance/mhgu_enhance/FB08F1D20FD1204F.txt" "$APP_DIR/cheats/FB08F1D20FD1204F.txt"
+          xcrun strip -S "$APP_DIR/MHGURecomp"
+          xattr -cr "$APP_DIR" 2>/dev/null || true
+          codesign --force --sign - --entitlements ios/Entitlements.plist "$APP_DIR/MHGURecomp"
+          rm -rf "$APP_DIR/_CodeSignature"
+          zip -r9 MHGURecomp.ipa Payload
+          ls -lh MHGURecomp.ipa
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: enhanced-p1-mhgu-${{ matrix.variant }}
+          path: engine/MHGURecomp.ipa
+          retention-days: 14
