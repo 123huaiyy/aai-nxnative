@@ -42,7 +42,9 @@ jobs:
           python3 tests/host/check-app-link-inputs.py
           python3 tests/host/check-runtime-components.py
       - name: Check touch control layouts and editor
-        run: python3 tests/host/check-control-presets.py
+        run: |
+          python3 tests/host/check-control-presets.py
+          python3 tests/host/check-darkest-hud.py
       - name: Check Darkest Dungeon inputs and app configuration
         run: |
           test "$CONFIGURATION" = Release || test "$CONFIGURATION" = Debug
