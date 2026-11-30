@@ -39877,7 +39877,7 @@ index 4dd6b07..4a75a8e 100644
      static var workshopEnabled: Bool { enabled && SteamSignIn.flag("MADEIRA_STEAM_WORKSHOP", default: true) }
      /// Workshop calls use the app's own connection: signed in, and no game
 diff --git a/app/Madeira/SteamWorkshop.swift b/app/Madeira/SteamWorkshop.swift
-index f23fbd1..b3916bb 100644
+index f23fbd1..f17ff00 100644
 --- a/app/Madeira/SteamWorkshop.swift
 +++ b/app/Madeira/SteamWorkshop.swift
 @@ -12,6 +12,7 @@
@@ -40095,7 +40095,40 @@ index f23fbd1..b3916bb 100644
              let accountID = steam.workshopAccountID
              try await Task.detached(priority: .userInitiated) {
                  var record = SteamWorkshopRecord.read(appID: appID, steamApps: steamApps)
-@@ -437,7 +514,11 @@ struct SteamWorkshopSections: View {
+@@ -340,7 +417,6 @@ private func workshopBytes(_ bytes: UInt64) -> String {
+ struct SteamWorkshopItemRow: View {
+     let item: SteamWorkshopItem
+     let appID: UInt32
+-    @ObservedObject private var model = SteamWorkshopModel.shared
+ 
+     var body: some View {
+         HStack(alignment: .top, spacing: 12) {
+@@ -355,7 +431,7 @@ struct SteamWorkshopItemRow: View {
+             .accessibilityHidden(true)
+             VStack(alignment: .leading, spacing: 4) {
+                 Text(item.title).font(.body).lineLimit(2)
+-                status
++                SteamWorkshopItemStatus(item: item, appID: appID)
+                 if !item.summary.isEmpty {
+                     Text(item.summary).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                 }
+@@ -363,8 +439,14 @@ struct SteamWorkshopItemRow: View {
+         }
+         .padding(.vertical, 2)
+     }
++}
+ 
+-    @ViewBuilder private var status: some View {
++private struct SteamWorkshopItemStatus: View {
++    let item: SteamWorkshopItem
++    let appID: UInt32
++    @ObservedObject private var model = SteamWorkshopModel.shared
++
++    var body: some View {
+         switch model.jobs[item.id] {
+         case .queued:
+             Text("Waiting to download…").font(.caption).foregroundStyle(.secondary)
+@@ -437,7 +519,11 @@ struct SteamWorkshopSections: View {
                  Link(destination: url) { Label("Open the Workshop in Safari", systemImage: "safari") }
              }
          } footer: {
@@ -40108,7 +40141,7 @@ index f23fbd1..b3916bb 100644
          }
          .task(id: "\(appID) \(steam.workshopReady) \(installed)") { await model.refresh(appID) }
          .alert("Steam Workshop", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
-@@ -471,7 +552,11 @@ struct SteamWorkshopSections: View {
+@@ -471,7 +557,11 @@ struct SteamWorkshopSections: View {
      @ViewBuilder private func row(_ item: SteamWorkshopItem, subscribed: Bool) -> some View {
          let onDisk = model.isOnDisk(item, appID: appID)
          let job = model.jobs[item.id]
@@ -40121,7 +40154,7 @@ index f23fbd1..b3916bb 100644
              .contextMenu { actions(item, subscribed: subscribed, onDisk: onDisk, job: job) }
              .swipeActions(edge: .trailing) {
                  if subscribed {
-@@ -532,6 +617,7 @@ struct SteamWorkshopBrowseView: View {
+@@ -532,6 +622,7 @@ struct SteamWorkshopBrowseView: View {
      let appID: UInt32
      let title: String
      @ObservedObject private var model = SteamWorkshopModel.shared
@@ -40129,7 +40162,7 @@ index f23fbd1..b3916bb 100644
      @State private var order: SteamWorkshopRequests.Order = .trend
      @State private var search = ""
      @State private var items: [SteamWorkshopItem] = []
-@@ -539,47 +625,137 @@ struct SteamWorkshopBrowseView: View {
+@@ -539,47 +630,137 @@ struct SteamWorkshopBrowseView: View {
      @State private var page: UInt32 = 0
      @State private var loading = false
      @State private var failure: String?
@@ -40191,7 +40224,7 @@ index f23fbd1..b3916bb 100644
 +                    }
 +                    .pickerStyle(.segmented)
 +                    .frame(maxWidth: 170)
-                 }
++                }
 +                LazyVGrid(columns: grid, spacing: 10) {
 +                    ForEach(items) { item in
 +                        NavigationLink {
@@ -40215,7 +40248,7 @@ index f23fbd1..b3916bb 100644
 +                        }
 +                        .buttonStyle(.plain)
 +                    }
-+                }
+                 }
 +                status
 +                if total > 0 { Text("\(items.count) / \(total)").font(.caption).foregroundStyle(.secondary) }
              }
@@ -40291,7 +40324,7 @@ index f23fbd1..b3916bb 100644
      }
  
      @ViewBuilder private func subscribeButton(_ item: SteamWorkshopItem) -> some View {
-@@ -595,21 +771,278 @@ struct SteamWorkshopBrowseView: View {
+@@ -595,21 +776,279 @@ struct SteamWorkshopBrowseView: View {
      }
  
      private func load(reset: Bool) async {
@@ -40431,7 +40464,7 @@ index f23fbd1..b3916bb 100644
 +                    }
 +                    .disabled(!steam.workshopReady)
 +                } else {
-+                    SteamWorkshopItemRow(item: current, appID: appID)
++                    SteamWorkshopItemStatus(item: current, appID: appID)
 +                    if case .failed = model.jobs[current.id] {
 +                        Button("重试下载") { model.download(current, appID: appID) }.disabled(!steam.workshopReady)
 +                    } else if model.jobs[current.id] == nil && (!model.isOnDisk(current, appID: appID) || model.record(appID).needsUpdate(current)) {
@@ -40439,7 +40472,8 @@ index f23fbd1..b3916bb 100644
 +                    }
 +                }
 +            }
-+            let description = current.description.flatMap { $0.isEmpty ? nil : $0 } ?? current.summary
++            let description = current.description.flatMap { $0.isEmpty ? nil : $0 }
++                ?? (current.summary.isEmpty ? item.summary : current.summary)
 +            if !description.isEmpty { Text(description).textSelection(.enabled) }
 +            if loading { ProgressView("正在读取详情…") }
 +            if let failure {
