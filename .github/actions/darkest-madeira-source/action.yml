@@ -14,7 +14,7 @@ runs:
         git fetch --depth=1 https://github.com/willfaust/Madeira.git fbad430410b4075192166172447c859714726de9
         git checkout --detach FETCH_HEAD
         git apply --index "$RUNNER_TEMP/darkest-madeira-source.patch"
-        [ "$(git write-tree)" = "584ff29fa6d42691ad2d4e116acbe270c0a0f08f" ]
+        [ "$(git write-tree)" = "f6f6963268482ba88895f8ec2bcccc02a9f06cae" ]
         git -c user.name='Madeira CI' -c user.email='ci@users.noreply.github.com' commit -m 'Materialize verified Darkest Dungeon port'
         if [ "${{ inputs.submodules }}" = recursive ]; then
           git submodule update --init --recursive

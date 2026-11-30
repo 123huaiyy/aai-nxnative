@@ -38870,10 +38870,10 @@ index 0000000..9e9ecf3
 +}
 diff --git a/app/Madeira/DarkestPort.swift b/app/Madeira/DarkestPort.swift
 new file mode 100644
-index 0000000..da34a64
+index 0000000..33899a9
 --- /dev/null
 +++ b/app/Madeira/DarkestPort.swift
-@@ -0,0 +1,707 @@
+@@ -0,0 +1,711 @@
 +import Foundation
 +import SwiftUI
 +import UIKit
@@ -39228,6 +39228,7 @@ index 0000000..da34a64
 +    @State private var executable: URL?
 +    @State private var showFiles = false
 +    @State private var showMemory = false
++    @State private var showWorkshop = false
 +
 +    private func scan() {
 +        do {
@@ -39300,6 +39301,10 @@ index 0000000..da34a64
 +            else { steam.disconnectDarkestWorkshop() }
 +        }
 +        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in scan() }
++        .fullScreenCover(isPresented: $showWorkshop) {
++            DarkestWorkshopNavigationRoot(close: { showWorkshop = false }) { DarkestWorkshopView() }
++                .background(DarkestLandscapeRequest().frame(width: 0, height: 0).allowsHitTesting(false))
++        }
 +        .alert("需要 Memory+", isPresented: $showMemory) {
 +            Button("继续尝试启动") { if let executable { play(executable, arguments) } }
 +            Button("返回", role: .cancel) {}
@@ -39364,8 +39369,8 @@ index 0000000..da34a64
 +                .font(.caption)
 +                .foregroundStyle(DarkestLauncherTheme.ivory.opacity(0.70))
 +            if useWorkshop {
-+                NavigationLink {
-+                    DarkestLauncherDestination(title: "Steam 创意工坊") { DarkestWorkshopView() }
++                Button {
++                    showWorkshop = true
 +                } label: { Label("打开创意工坊", systemImage: "square.stack.3d.up") }
 +                    .buttonStyle(DarkestLauncherButtonStyle())
 +            }
@@ -39563,7 +39568,6 @@ index 0000000..da34a64
 +                SteamWorkshopSections(appID: DarkestWorkshop.appID, title: "暗黑地牢")
 +            }
 +        }
-+        .navigationTitle("Steam 创意工坊")
 +        .task(id: SteamSignIn.accountName) {
 +            problem = nil
 +            if steam.signedIn { await verify() }
@@ -39877,7 +39881,7 @@ index 4dd6b07..4a75a8e 100644
      static var workshopEnabled: Bool { enabled && SteamSignIn.flag("MADEIRA_STEAM_WORKSHOP", default: true) }
      /// Workshop calls use the app's own connection: signed in, and no game
 diff --git a/app/Madeira/SteamWorkshop.swift b/app/Madeira/SteamWorkshop.swift
-index f23fbd1..f17ff00 100644
+index f23fbd1..cb307b2 100644
 --- a/app/Madeira/SteamWorkshop.swift
 +++ b/app/Madeira/SteamWorkshop.swift
 @@ -12,6 +12,7 @@
@@ -40128,7 +40132,41 @@ index f23fbd1..f17ff00 100644
          switch model.jobs[item.id] {
          case .queued:
              Text("Waiting to download…").font(.caption).foregroundStyle(.secondary)
-@@ -437,7 +519,11 @@ struct SteamWorkshopSections: View {
+@@ -407,6 +489,7 @@ struct SteamWorkshopSections: View {
+     let title: String
+     @ObservedObject private var model = SteamWorkshopModel.shared
+     @ObservedObject private var steam = SteamOwnedLibrary.shared
++    @Environment(\.darkestWorkshopRoutes) private var darkestWorkshopRoutes
+ 
+     var body: some View {
+         let installed = model.steamApps(appID) != nil
+@@ -421,11 +504,20 @@ struct SteamWorkshopSections: View {
+                 Text("Not available while a game runs. Steam gives your account to the game until it ends.")
+                     .foregroundStyle(.secondary)
+             }
+-            NavigationLink {
+-                SteamWorkshopBrowseView(appID: appID, title: title)
+-            } label: {
+-                Label("Browse the Workshop", systemImage: "magnifyingglass")
+-            }.disabled(!steam.workshopReady || !installed)
++            Group {
++                if darkestWorkshopRoutes {
++                    NavigationLink(value: DarkestWorkshopRoute.browse) {
++                        Label("浏览创意工坊", systemImage: "magnifyingglass")
++                    }
++                } else {
++                    NavigationLink {
++                        SteamWorkshopBrowseView(appID: appID, title: title)
++                    } label: {
++                        Label("Browse the Workshop", systemImage: "magnifyingglass")
++                    }
++                }
++            }
++            .disabled(!steam.workshopReady || !installed)
+             if !pending.isEmpty {
+                 Button {
+                     model.downloadAll(appID)
+@@ -437,7 +529,11 @@ struct SteamWorkshopSections: View {
                  Link(destination: url) { Label("Open the Workshop in Safari", systemImage: "safari") }
              }
          } footer: {
@@ -40141,20 +40179,18 @@ index f23fbd1..f17ff00 100644
          }
          .task(id: "\(appID) \(steam.workshopReady) \(installed)") { await model.refresh(appID) }
          .alert("Steam Workshop", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
-@@ -471,7 +557,11 @@ struct SteamWorkshopSections: View {
+@@ -471,7 +567,9 @@ struct SteamWorkshopSections: View {
      @ViewBuilder private func row(_ item: SteamWorkshopItem, subscribed: Bool) -> some View {
          let onDisk = model.isOnDisk(item, appID: appID)
          let job = model.jobs[item.id]
 -        SteamWorkshopItemRow(item: item, appID: appID)
-+        NavigationLink {
-+            SteamWorkshopDetailsView(item: item, appID: appID)
-+        } label: {
++        SteamWorkshopItemLink(item: item, appID: appID) {
 +            SteamWorkshopItemRow(item: item, appID: appID)
 +        }
              .contextMenu { actions(item, subscribed: subscribed, onDisk: onDisk, job: job) }
              .swipeActions(edge: .trailing) {
                  if subscribed {
-@@ -532,6 +622,7 @@ struct SteamWorkshopBrowseView: View {
+@@ -532,6 +630,7 @@ struct SteamWorkshopBrowseView: View {
      let appID: UInt32
      let title: String
      @ObservedObject private var model = SteamWorkshopModel.shared
@@ -40162,13 +40198,14 @@ index f23fbd1..f17ff00 100644
      @State private var order: SteamWorkshopRequests.Order = .trend
      @State private var search = ""
      @State private var items: [SteamWorkshopItem] = []
-@@ -539,47 +630,137 @@ struct SteamWorkshopBrowseView: View {
+@@ -539,47 +638,143 @@ struct SteamWorkshopBrowseView: View {
      @State private var page: UInt32 = 0
      @State private var loading = false
      @State private var failure: String?
 +    @State private var browsed: BrowseQuery?
 +    @State private var submittedSearch = ""
 +    @State private var requestID = UUID()
++    @FocusState private var searchFocused: Bool
 +
 +    private struct BrowseQuery: Equatable {
 +        let order: SteamWorkshopRequests.Order
@@ -40188,20 +40225,16 @@ index f23fbd1..f17ff00 100644
 -                    ForEach(SteamWorkshopRequests.Order.allCases.filter { $0 != .search }) { Text($0.label).tag($0) }
 -                    if order == .search { Text("Search results").tag(SteamWorkshopRequests.Order.search) }
 +        Group {
-+            if isDarkest { gridBrowser } else { listBrowser }
-+        }
-+        .navigationTitle(isDarkest ? "浏览创意工坊" : "\(title) Workshop")
-+        .navigationBarTitleDisplayMode(.inline)
-+        .modifier(SteamWorkshopNavigation(appID: appID))
-+        .searchable(text: $search, prompt: isDarkest ? "搜索模组" : "Search the Workshop")
-+        .onSubmit(of: .search) {
-+            let text = search.trimmingCharacters(in: .whitespacesAndNewlines)
-+            guard !text.isEmpty else { return }
-+            if order == .search && submittedSearch == text {
-+                Task { await load(reset: true) }
++            if isDarkest {
++                gridBrowser
++                    .navigationTitle("浏览创意工坊")
++                    .navigationBarTitleDisplayMode(.inline)
 +            } else {
-+                submittedSearch = text
-+                order = .search
++                listBrowser
++                    .navigationTitle("\(title) Workshop")
++                    .navigationBarTitleDisplayMode(.inline)
++                    .searchable(text: $search, prompt: "Search the Workshop")
++                    .onSubmit(of: .search, submitSearch)
 +            }
 +        }
 +        .onChange(of: search) { _, text in
@@ -40216,6 +40249,16 @@ index f23fbd1..f17ff00 100644
 +        ScrollView {
 +            VStack(alignment: .leading, spacing: 14) {
 +                HStack {
++                    TextField("搜索模组", text: $search)
++                        .textFieldStyle(.roundedBorder)
++                        .focused($searchFocused)
++                        .submitLabel(.search)
++                        .onSubmit(submitSearch)
++                    Button("搜索", action: submitSearch)
++                        .buttonStyle(.bordered)
++                        .disabled(search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
++                }
++                HStack {
 +                    sortPicker
 +                    Spacer(minLength: 8)
 +                    Picker("排列", selection: $columns) {
@@ -40224,12 +40267,10 @@ index f23fbd1..f17ff00 100644
 +                    }
 +                    .pickerStyle(.segmented)
 +                    .frame(maxWidth: 170)
-+                }
+                 }
 +                LazyVGrid(columns: grid, spacing: 10) {
 +                    ForEach(items) { item in
-+                        NavigationLink {
-+                            SteamWorkshopDetailsView(item: item, appID: appID)
-+                        } label: {
++                        SteamWorkshopItemLink(item: item, appID: appID) {
 +                            VStack(alignment: .leading, spacing: 6) {
 +                                SteamWorkshopCover(item: item, aspectRatio: 16.0 / 9.0)
 +                                Text(item.title).font(.subheadline.weight(.semibold)).lineLimit(2, reservesSpace: true)
@@ -40248,12 +40289,13 @@ index f23fbd1..f17ff00 100644
 +                        }
 +                        .buttonStyle(.plain)
 +                    }
-                 }
++                }
 +                status
 +                if total > 0 { Text("\(items.count) / \(total)").font(.caption).foregroundStyle(.secondary) }
              }
 +            .padding()
 +        }
++        .scrollDismissesKeyboard(.interactively)
 +    }
 +
 +    private var listBrowser: some View {
@@ -40324,9 +40366,22 @@ index f23fbd1..f17ff00 100644
      }
  
      @ViewBuilder private func subscribeButton(_ item: SteamWorkshopItem) -> some View {
-@@ -595,21 +776,279 @@ struct SteamWorkshopBrowseView: View {
+@@ -594,22 +789,357 @@ struct SteamWorkshopBrowseView: View {
+         }
      }
  
++    private func submitSearch() {
++        let text = search.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !text.isEmpty else { return }
++        if isDarkest { searchFocused = false }
++        if order == .search && submittedSearch == text {
++            Task { await load(reset: true) }
++        } else {
++            submittedSearch = text
++            order = .search
++        }
++    }
++
      private func load(reset: Bool) async {
 -        if order == .search && search.trimmingCharacters(in: .whitespaces).isEmpty { return }
 +        let query = query
@@ -40386,22 +40441,90 @@ index f23fbd1..f17ff00 100644
 +    }
 +}
 +
-+private struct SteamWorkshopNavigation: ViewModifier {
-+    let appID: UInt32
-+    @Environment(\.dismiss) private var dismiss
++private enum DarkestWorkshopRoute: Hashable {
++    case browse
++    case details(SteamWorkshopItem)
++}
 +
-+    func body(content: Content) -> some View {
-+        let isDarkest = appID == DarkestWorkshop.appID
-+        content
-+            .toolbar(isDarkest ? .visible : .automatic, for: .navigationBar)
-+            .navigationBarBackButtonHidden(isDarkest)
-+            .toolbar {
-+                if isDarkest {
-+                    ToolbarItem(placement: .topBarLeading) {
-+                        Button { dismiss() } label: { Label("返回", systemImage: "chevron.left") }
++private struct DarkestWorkshopRoutesKey: EnvironmentKey {
++    static let defaultValue = false
++}
++
++private extension EnvironmentValues {
++    var darkestWorkshopRoutes: Bool {
++        get { self[DarkestWorkshopRoutesKey.self] }
++        set { self[DarkestWorkshopRoutesKey.self] = newValue }
++    }
++}
++
++/// The launcher's navigation and its hidden bar are outside this stack.
++struct DarkestWorkshopNavigationRoot<Root: View>: View {
++    let close: () -> Void
++    @ViewBuilder let root: () -> Root
++    @State private var path: [DarkestWorkshopRoute] = []
++
++    var body: some View {
++        NavigationStack(path: $path) {
++            page("Steam 创意工坊", content: root)
++                .navigationDestination(for: DarkestWorkshopRoute.self) { route in
++                    switch route {
++                    case .browse:
++                        page("浏览创意工坊") {
++                            SteamWorkshopBrowseView(appID: DarkestWorkshop.appID, title: "暗黑地牢")
++                        }
++                    case .details(let item):
++                        page("模组详情") {
++                            SteamWorkshopDetailsView(item: item, appID: DarkestWorkshop.appID)
++                        }
 +                    }
 +                }
++        }
++        .environment(\.darkestWorkshopRoutes, true)
++        .statusBarHidden(true)
++    }
++
++    private func page<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
++        VStack(spacing: 0) {
++            HStack(spacing: 12) {
++                Button(action: goBack) {
++                    Label("返回", systemImage: "chevron.left")
++                        .padding(.horizontal, 12)
++                        .frame(minHeight: 44)
++                        .contentShape(Rectangle())
++                }
++                .buttonStyle(.plain)
++                .accessibilityHint(path.isEmpty ? "回到游戏启动界面" : "回到工坊上一页")
++                Text(title).font(.headline).accessibilityAddTraits(.isHeader)
++                Spacer()
 +            }
++            .padding(.horizontal, 6)
++            .background(.bar)
++            content()
++        }
++        .toolbar(.hidden, for: .navigationBar)
++    }
++
++    private func goBack() {
++        if path.isEmpty { close() } else { path.removeLast() }
++    }
++}
++
++private struct SteamWorkshopItemLink<LabelContent: View>: View {
++    let item: SteamWorkshopItem
++    let appID: UInt32
++    @ViewBuilder let label: () -> LabelContent
++    @Environment(\.darkestWorkshopRoutes) private var darkestWorkshopRoutes
++
++    var body: some View {
++        if darkestWorkshopRoutes {
++            NavigationLink(value: DarkestWorkshopRoute.details(item), label: label)
++        } else {
++            NavigationLink {
++                SteamWorkshopDetailsView(item: item, appID: appID)
++            } label: {
++                label()
++            }
++        }
 +    }
 +}
 +
@@ -40437,11 +40560,10 @@ index f23fbd1..f17ff00 100644
 +        }
 +        .navigationTitle("模组详情")
 +        .navigationBarTitleDisplayMode(.inline)
-+        .modifier(SteamWorkshopNavigation(appID: appID))
 +        .task(id: reload) { await load() }
 +        .sheet(isPresented: $showComments) {
 +            if let url = current.commentsURL {
-+                SteamWorkshopCommentsView(url: url)
++                SteamWorkshopCommentsView(url: url, close: { showComments = false })
 +            }
 +        }
 +        .alert("Steam 创意工坊", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
@@ -40487,9 +40609,7 @@ index f23fbd1..f17ff00 100644
 +        Section(current.isCollection ? "合集内容" : "需要的前置模组") {
 +            ForEach(details?.childIDs ?? [], id: \.self) { id in
 +                if let dependency = dependencies[id] {
-+                    NavigationLink {
-+                        SteamWorkshopDetailsView(item: dependency, appID: appID)
-+                    } label: {
++                    SteamWorkshopItemLink(item: dependency, appID: appID) {
 +                        Text(dependency.title)
 +                    }
 +                } else if let url = SteamWorkshopItem(id: id).storeURL {
@@ -40548,14 +40668,14 @@ index f23fbd1..f17ff00 100644
 +
 +private struct SteamWorkshopCommentsView: View {
 +    let url: URL
-+    @Environment(\.dismiss) private var dismiss
++    let close: () -> Void
 +    @State private var failed = false
 +    @State private var attempt = 0
 +
 +    var body: some View {
 +        VStack(spacing: 0) {
 +            HStack {
-+                Button { dismiss() } label: {
++                Button(action: close) {
 +                    Label("返回详情", systemImage: "chevron.left")
 +                        .frame(minHeight: 44)
 +                        .contentShape(Rectangle())
@@ -41525,10 +41645,33 @@ index 5184340..89b5f28 100644
 +        "Darkest Dungeon opens JIT setup and lets StikDebug handle LiveContainer requests")
  print("check-jit-method: PASS")
 diff --git a/tests/host/check-steam-workshop.py b/tests/host/check-steam-workshop.py
-index 67cb7f0..6cc43af 100644
+index 67cb7f0..5370a5e 100644
 --- a/tests/host/check-steam-workshop.py
 +++ b/tests/host/check-steam-workshop.py
-@@ -132,6 +132,35 @@ func fields(_ data: Data) throws -> [UInt32: [ProtoWireType]] {
+@@ -27,6 +27,7 @@ def check(condition, label):
+ 
+ files = (app / 'SteamWorkshopFiles.swift').read_text(encoding='utf-8')
+ model = (app / 'SteamWorkshop.swift').read_text(encoding='utf-8')
++darkest = (app / 'DarkestPort.swift').read_text(encoding='utf-8')
+ owned = (app / 'SteamOwnedLibrary.swift').read_text(encoding='utf-8')
+ games = (app / 'SteamGames.swift').read_text(encoding='utf-8')
+ library = (app / 'Library.swift').read_text(encoding='utf-8')
+@@ -71,6 +72,14 @@ check('SteamWorkshopRecord.itemFolder(' in model and 'try record.write(steamApps
+ check('[steam-workshop] subscribed' in model and '[steam-workshop] unsubscribed' in model and '[steam-workshop] installed' in model,
+       'subscriptions and installs are logged')
+ check('MADEIRA_STEAM_WORKSHOP' in doc and 'appworkshop_' in doc, 'docs/STEAM_WORKSHOP.md describes the switch and the record')
++check('.fullScreenCover(isPresented: $showWorkshop)' in darkest and 'DarkestWorkshopNavigationRoot(close: { showWorkshop = false })' in darkest
++      and 'NavigationStack(path: $path)' in model and 'if path.isEmpty { close() } else { path.removeLast() }' in model,
++      'Darkest Workshop back pops its own stack or closes the Workshop at the root')
++check('NavigationLink(value: DarkestWorkshopRoute.browse)' in model
++      and 'NavigationLink(value: DarkestWorkshopRoute.details(item), label: label)' in model
++      and 'SteamWorkshopItemLink(item: dependency, appID: appID)' in model
++      and 'SteamWorkshopCommentsView(url: url, close: { showComments = false })' in model,
++      'browsing and dependency links use the same stack; closing comments keeps the item detail open')
+ 
+ checks = r'''
+ import Foundation
+@@ -132,6 +141,35 @@ func fields(_ data: Data) throws -> [UInt32: [ProtoWireType]] {
          require(SteamWorkshopRecord.legacyFileName(SteamWorkshopItem(id: 10, fileName: "..")) == "10_legacy.bin", "an unusable name falls back to the item ID")
          require((try? SteamWorkshopItem.parse(Data([0x0a, 0xff]))) == nil, "a truncated item throws instead of reading past the end")
  
@@ -41564,7 +41707,7 @@ index 67cb7f0..6cc43af 100644
          // Pages: GetUserFiles puts items at 3, QueryFiles at 2, GetDetails at 1.
          var response = ProtobufEncoder()
          response.writeUInt32(fieldNumber: 1, value: 2)
-@@ -154,7 +183,16 @@ func fields(_ data: Data) throws -> [UInt32: [ProtoWireType]] {
+@@ -154,7 +192,16 @@ func fields(_ data: Data) throws -> [UInt32: [ProtoWireType]] {
          let sub = try fields(SteamWorkshopRequests.subscription(itemID: 104_479_831, appID: 4000))
          require(sub[1] == [.varint] && sub[2] == [.varint] && sub[3] == [.varint] && sub[4] == [.varint], "Subscribe: item, list, app, notify the client")
          let many = try fields(SteamWorkshopRequests.details(appID: 4000, ids: Array(1...150)))
