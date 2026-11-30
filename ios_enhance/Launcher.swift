@@ -271,107 +271,120 @@ private struct LauncherView: View {
     }
 
     var body: some View {
-        GeometryReader { geometry in
-            let w = geometry.size.width
-            let h = geometry.size.height
-            let wide = w >= h
-
-            ZStack {
-                // 1. Full-bleed unobstructed ChatGPT key art
-                if let bg = bgImage {
-                    Image(uiImage: bg)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: w, height: h)
-                        .clipped()
-                } else {
-                    LinearGradient(colors: [accent.opacity(0.32), Color(red: 0.06, green: 0.07, blue: 0.12), Color.black],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)
-                }
-
-                // 2. Subtle directional scrim: keeps left artwork crisp & vivid, darkens right/bottom for Play panel
-                if wide {
-                    LinearGradient(
-                        stops: [
-                            .init(color: Color.black.opacity(0.02), location: 0.00),
-                            .init(color: Color.black.opacity(0.08), location: 0.46),
-                            .init(color: Color.black.opacity(0.58), location: 0.72),
-                            .init(color: Color.black.opacity(0.84), location: 1.00),
-                        ],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                } else {
-                    LinearGradient(
-                        stops: [
-                            .init(color: Color.black.opacity(0.18), location: 0.00),
-                            .init(color: Color.black.opacity(0.05), location: 0.32),
-                            .init(color: Color.black.opacity(0.62), location: 0.68),
-                            .init(color: Color.black.opacity(0.90), location: 1.00),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                }
-
-                // 3. Main Content: Left clear for art, Right (or Bottom in portrait) holds Title + Play
-                if wide {
-                    HStack(spacing: 0) {
-                        Spacer(minLength: w * 0.48)
-                        rightPlayPanel(compact: false)
-                            .frame(width: min(max(w * 0.42, 290), 420))
-                            .padding(.trailing, max(geometry.safeAreaInsets.trailing, 24))
+        ZStack {
+            // 1. True 100% edge-to-edge full-screen backdrop (ignores ALL safe areas: Dynamic Island, edges, Home Bar)
+            GeometryReader { fullGeo in
+                let fw = fullGeo.size.width
+                let fh = fullGeo.size.height
+                let wide = fw >= fh
+                ZStack {
+                    Color.black
+                    if let bg = bgImage {
+                        Image(uiImage: bg)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: fw, height: fh)
+                            .clipped()
+                    } else {
+                        LinearGradient(colors: [accent.opacity(0.32), Color(red: 0.06, green: 0.07, blue: 0.12), Color.black],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing)
                     }
-                    .frame(width: w, height: h)
-                } else {
-                    VStack(spacing: 0) {
-                        Spacer()
-                        rightPlayPanel(compact: true)
-                            .frame(maxWidth: 460)
-                            .padding(.horizontal, 22)
-                            .padding(.bottom, max(geometry.safeAreaInsets.bottom, 26))
-                    }
-                    .frame(width: w, height: h)
-                }
 
-                // 4. Top-Right Floating Glass "设置汇总" Button
-                VStack {
-                    HStack {
-                        Spacer()
-                        Button {
-                            showSettings = true
-                        } label: {
-                            HStack(spacing: 7) {
-                                Image(systemName: "gearshape.fill")
-                                    .font(.system(size: 14, weight: .semibold))
-                                Text("设置汇总")
-                                    .font(.system(size: 14, weight: .semibold))
-                                if m.changed {
-                                    Circle()
-                                        .fill(accent)
-                                        .frame(width: 7, height: 7)
-                                }
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .background(.ultraThinMaterial.opacity(0.88))
-                            .background(Color.black.opacity(0.36))
-                            .clipShape(Capsule())
-                            .overlay(
-                                Capsule().stroke(Color.white.opacity(0.24), lineWidth: 1)
-                            )
-                            .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.top, max(geometry.safeAreaInsets.top + 12, 18))
-                        .padding(.trailing, max(geometry.safeAreaInsets.trailing + 14, 20))
+                    // Subtle directional scrim: keeps left artwork crisp & vivid, darkens right/bottom for Play panel
+                    if wide {
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color.black.opacity(0.02), location: 0.00),
+                                .init(color: Color.black.opacity(0.08), location: 0.46),
+                                .init(color: Color.black.opacity(0.58), location: 0.72),
+                                .init(color: Color.black.opacity(0.84), location: 1.00),
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    } else {
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color.black.opacity(0.18), location: 0.00),
+                                .init(color: Color.black.opacity(0.05), location: 0.32),
+                                .init(color: Color.black.opacity(0.62), location: 0.68),
+                                .init(color: Color.black.opacity(0.90), location: 1.00),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
                     }
-                    Spacer()
                 }
+                .frame(width: fw, height: fh)
             }
             .ignoresSafeArea()
+
+            // 2. Interactive HUD constrained neatly inside Safe Area so buttons never collide with Dynamic Island / Home Bar
+            GeometryReader { safeGeo in
+                let w = safeGeo.size.width
+                let h = safeGeo.size.height
+                let wide = w >= h
+
+                ZStack {
+                    if wide {
+                        HStack(spacing: 0) {
+                            Spacer(minLength: w * 0.48)
+                            rightPlayPanel(compact: false)
+                                .frame(width: min(max(w * 0.42, 290), 420))
+                                .padding(.trailing, 18)
+                        }
+                        .frame(width: w, height: h)
+                    } else {
+                        VStack(spacing: 0) {
+                            Spacer()
+                            rightPlayPanel(compact: true)
+                                .frame(maxWidth: 460)
+                                .padding(.horizontal, 20)
+                                .padding(.bottom, 18)
+                        }
+                        .frame(width: w, height: h)
+                    }
+
+                    // Top-Right Floating Glass "设置汇总" Button
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Button {
+                                showSettings = true
+                            } label: {
+                                HStack(spacing: 7) {
+                                    Image(systemName: "gearshape.fill")
+                                        .font(.system(size: 14, weight: .semibold))
+                                    Text("设置汇总")
+                                        .font(.system(size: 14, weight: .semibold))
+                                    if m.changed {
+                                        Circle()
+                                            .fill(accent)
+                                            .frame(width: 7, height: 7)
+                                    }
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 9)
+                                .background(.ultraThinMaterial.opacity(0.88))
+                                .background(Color.black.opacity(0.36))
+                                .clipShape(Capsule())
+                                .overlay(
+                                    Capsule().stroke(Color.white.opacity(0.24), lineWidth: 1)
+                                )
+                                .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.top, 10)
+                            .padding(.trailing, 16)
+                        }
+                        Spacer()
+                    }
+                }
+                .frame(width: w, height: h)
+            }
         }
+        .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .tint(accent)
         .sheet(isPresented: $showSettings) {
@@ -513,7 +526,9 @@ public func dmShowLauncher(_ viewController: UnsafeMutableRawPointer, _ done: @c
         h.dismiss(animated: false) { done() }
     }, theme: loadLauncherTheme(), bgImage: loadLauncherBackground())
     let h = DmHostingController(rootView: view)
+    h.view.backgroundColor = .black
     h.modalPresentationStyle = .fullScreen
+    h.modalPresentationCapturesStatusBarAppearance = true
     host = h
     parent.present(h, animated: false)
     fputs("launcher: \(file.settings.count) settings shown (AAA title layout zh-CN)\n", stderr)

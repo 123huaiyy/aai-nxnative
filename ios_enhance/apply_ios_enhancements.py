@@ -158,7 +158,33 @@ def patch_front_ios_m(path: Path) -> None:
 
 def patch_main_m(path: Path) -> None:
     s = path.read_text(encoding="utf-8")
+    # Ensure -DDM_EXPERIMENT_BC_SOFT=1 automatically enables software BC1-BC7 texture decoding
+    # on A15/A16 iPhones (iOS 26 / Metal 4) out-of-the-box without requiring Documents/env.txt.
+    bc_anchor = "    if (gpu.supportsBCTextureCompression) return NULL;"
+    if bc_anchor in s and "DM_EXPERIMENT_BC_SOFT_AUTO" not in s:
+        auto_before = (
+            "    /* DM_EXPERIMENT_BC_SOFT_AUTO */\n"
+            "#ifdef DM_EXPERIMENT_BC_SOFT\n"
+            '    if (!getenv("DM_EXPERIMENT_BC_SOFT")) setenv("DM_EXPERIMENT_BC_SOFT", "1", 0);\n'
+            "#endif\n"
+        )
+        auto_after = ""
+        if "const char *experimental_bc = getenv(\"DM_EXPERIMENT_BC_SOFT\");" not in s:
+            auto_after = (
+                "\n#ifdef DM_EXPERIMENT_BC_SOFT\n"
+                "    {\n"
+                '        const char *experimental_bc = getenv("DM_EXPERIMENT_BC_SOFT");\n'
+                "        if (gpu && experimental_bc && atoi(experimental_bc) && [gpu supportsFamily:MTLGPUFamilyMetal4]) {\n"
+                '            fprintf(stderr, "[RED] boot: experimental BC software decode enabled on %s\\n", gpu.name.UTF8String);\n'
+                "            return NULL;\n"
+                "        }\n"
+                "    }\n"
+                "#endif"
+            )
+        s = replace_once(s, bc_anchor, auto_before + bc_anchor + auto_after, "main.m:bc_soft_auto")
+
     if "DM_BUILTIN_CHEATS_JSON" in s:
+        path.write_text(s, encoding="utf-8", newline="\n")
         return
     # Remove MHRise-only conditional if present (brace-balanced so inner if { ... } doesn't truncate!)
     marker = "    if (DM_GAME_PROGRAM_ID == 0x0100559011740000ULL) {"
@@ -199,6 +225,9 @@ def patch_main_m(path: Path) -> None:
         if (!getenv("DM_CHEATS")) setenv("DM_CHEATS", cheats.fileSystemRepresentation, 1);
         if (!getenv("DM_CHEATS_ANY_BUILD")) setenv("DM_CHEATS_ANY_BUILD", "0", 1);
         if (!getenv("DM_CHEATS_START_OFF")) setenv("DM_CHEATS_START_OFF", "1", 1);
+#ifdef DM_EXPERIMENT_BC_SOFT
+        if (!getenv("DM_EXPERIMENT_BC_SOFT")) setenv("DM_EXPERIMENT_BC_SOFT", "1", 0);
+#endif
     }
     front_hud_env();'''
     s = replace_once(
