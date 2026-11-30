@@ -1,5 +1,8 @@
-// Stylized Chinese Launcher (Play entry screen) with responsive iPhone / iPad / iPhone Duo layout
-// and per-game background art (dm/launcher_bg.jpg) + theme metadata (dm/launcher_theme.json).
+// Stylized Chinese AAA Title-Screen Launcher:
+// - Full-bleed ChatGPT key-art backdrop with unobstructed left side for character/monster art
+// - Right-aligned hero panel (theme badge, Chinese title, subtitle, glowing "开始游戏" Play button)
+// - Top-right glass "设置" button opening a full "设置汇总" modal sheet with "返回主界面"
+// - Responsive for iPhone, iPad, and iPhone Duo (landscape & portrait)
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -31,6 +34,7 @@ enum LauncherI18n {
         "Console mode": "主机运行模式",
         "Upscaling": "画面超分缩放",
         "Game language": "游戏内语言",
+        "Menu language": "启动菜单语言",
         "Picture": "画面适配方式",
         "Picture shape": "画面纵横比",
         "Frame-rate counter": "显示帧率计数",
@@ -46,6 +50,9 @@ enum LauncherI18n {
         "Controller layout": "虚拟按键布局",
         "Sharpness": "画面锐化",
         "MetalFX detail": "MetalFX 细节强度",
+        "Texture saver": "纹理省内存优化",
+        "Low memory mode": "低内存兼容模式",
+        "Frame generation": "帧生成补帧",
         "V-Sync": "垂直同步",
     ]
     static let options: [String: String] = [
@@ -73,10 +80,11 @@ enum LauncherI18n {
         "Portuguese": "葡萄牙语",
         "Off": "关闭",
         "On": "开启",
+        "System": "跟随系统",
     ]
     static let notes: [String: String] = [
         "Uses more GPU time and can increase heat.": "会增加 GPU 负载与机身发热，高帧率模式下按需开启。",
-        "Fill crops the game's 16:9 picture to cover the screen. Health bars, subtitles or maps near the edges can be cut off. A full-screen picture without cropping needs a patch for each game.": "铺满模式会裁切边缘以消除黑边；进入游戏后也可在顶部齿轮「画面尺寸与锁定」中手动微调并锁定大小。",
+        "Fill crops the game's 16:9 picture to cover the screen. Health bars, subtitles or maps near the edges can be cut off. A full-screen picture without cropping needs a patch for each game.": "铺满模式会裁切边缘以消除黑边；进入游戏后也可在顶部齿轮「画面适配与锁定」中手动微调并锁定大小。",
     ]
 
     static func section(_ raw: String) -> String { sections[raw] ?? raw }
@@ -196,29 +204,80 @@ private struct DocumentPicker: UIViewControllerRepresentable {
     }
 }
 
+private struct SettingsSummarySheet: View {
+    @ObservedObject var m: LauncherModel
+    let memory: Int
+    let accent: Color
+    let onClose: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(m.sections, id: \.self) { section in
+                    let rows = m.rows(in: section)
+                    if !rows.isEmpty {
+                        Section(LauncherI18n.section(section)) {
+                            ForEach(rows) { SettingRow(s: $0, m: m) }
+                        }
+                    }
+                }
+                Section {
+                    Button("恢复默认推荐设置") { m.reset() }
+                        .disabled(!m.changed)
+                } footer: {
+                    Text("将以上全部选项恢复为此移植版实测推荐的默认值。")
+                }
+
+                CloudSavesSection()
+
+                Section("设备状态") {
+                    HStack {
+                        Text("当前可用内存")
+                        Spacer()
+                        Text(ByteCountFormatter.string(fromByteCount: Int64(memory), countStyle: .memory))
+                            .monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("设置汇总")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("返回主界面", action: onClose)
+                        .fontWeight(.semibold)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .tint(accent)
+    }
+}
+
 private struct LauncherView: View {
     @ObservedObject var m: LauncherModel
     let play: () -> Void
     let theme: LauncherThemeMeta?
     let bgImage: UIImage?
     @State private var memory = os_proc_available_memory()
+    @State private var showSettings = false
 
     private var accent: Color { hexColor(theme?.accent, fallback: Color(red: 0.35, green: 0.56, blue: 0.98)) }
     private var accent2: Color { hexColor(theme?.accent2, fallback: Color(red: 0.62, green: 0.42, blue: 0.96)) }
     private var titleText: String { theme?.title ?? (info("CFBundleDisplayName") as? String) ?? "Switch 移植游戏" }
     private var versionText: String {
         let v = (info("CFBundleShortVersionString") as? String) ?? ""
-        return v.isEmpty ? "iOS 移植版" : "版本 \(v)"
+        return v.isEmpty ? "iOS 移植增强版" : "版本 \(v)"
     }
 
     var body: some View {
         GeometryReader { geometry in
             let w = geometry.size.width
             let h = geometry.size.height
-            let wide = w >= h * 1.1 && w >= 580
+            let wide = w >= h
 
             ZStack {
-                // Full-bleed game-stylized backdrop
+                // 1. Full-bleed unobstructed ChatGPT key art
                 if let bg = bgImage {
                     Image(uiImage: bg)
                         .resizable()
@@ -230,35 +289,96 @@ private struct LauncherView: View {
                                    startPoint: .topLeading, endPoint: .bottomTrailing)
                 }
 
-                // Atmospheric readability scrim
-                LinearGradient(
-                    colors: wide
-                        ? [Color.black.opacity(0.32), Color.black.opacity(0.62), Color.black.opacity(0.84)]
-                        : [Color.black.opacity(0.28), Color.black.opacity(0.72), Color.black.opacity(0.90)],
-                    startPoint: wide ? .leading : .top,
-                    endPoint: wide ? .trailing : .bottom
-                )
+                // 2. Subtle directional scrim: keeps left artwork crisp & vivid, darkens right/bottom for Play panel
+                if wide {
+                    LinearGradient(
+                        stops: [
+                            .init(color: Color.black.opacity(0.02), location: 0.00),
+                            .init(color: Color.black.opacity(0.08), location: 0.46),
+                            .init(color: Color.black.opacity(0.58), location: 0.72),
+                            .init(color: Color.black.opacity(0.84), location: 1.00),
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                } else {
+                    LinearGradient(
+                        stops: [
+                            .init(color: Color.black.opacity(0.18), location: 0.00),
+                            .init(color: Color.black.opacity(0.05), location: 0.32),
+                            .init(color: Color.black.opacity(0.62), location: 0.68),
+                            .init(color: Color.black.opacity(0.90), location: 1.00),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
 
+                // 3. Main Content: Left clear for art, Right (or Bottom in portrait) holds Title + Play
                 if wide {
                     HStack(spacing: 0) {
-                        heroColumn(compact: false)
-                            .frame(width: max(260, min(w * 0.40, 420)), height: h)
-                        settingsList
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        Spacer(minLength: w * 0.48)
+                        rightPlayPanel(compact: false)
+                            .frame(width: min(max(w * 0.42, 290), 420))
+                            .padding(.trailing, max(geometry.safeAreaInsets.trailing, 24))
                     }
+                    .frame(width: w, height: h)
                 } else {
                     VStack(spacing: 0) {
-                        heroColumn(compact: true)
-                            .frame(maxWidth: .infinity)
-                        settingsList
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        Spacer()
+                        rightPlayPanel(compact: true)
+                            .frame(maxWidth: 460)
+                            .padding(.horizontal, 22)
+                            .padding(.bottom, max(geometry.safeAreaInsets.bottom, 26))
                     }
+                    .frame(width: w, height: h)
+                }
+
+                // 4. Top-Right Floating Glass "设置汇总" Button
+                VStack {
+                    HStack {
+                        Spacer()
+                        Button {
+                            showSettings = true
+                        } label: {
+                            HStack(spacing: 7) {
+                                Image(systemName: "gearshape.fill")
+                                    .font(.system(size: 14, weight: .semibold))
+                                Text("设置汇总")
+                                    .font(.system(size: 14, weight: .semibold))
+                                if m.changed {
+                                    Circle()
+                                        .fill(accent)
+                                        .frame(width: 7, height: 7)
+                                }
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(.ultraThinMaterial.opacity(0.88))
+                            .background(Color.black.opacity(0.36))
+                            .clipShape(Capsule())
+                            .overlay(
+                                Capsule().stroke(Color.white.opacity(0.24), lineWidth: 1)
+                            )
+                            .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, max(geometry.safeAreaInsets.top + 12, 18))
+                        .padding(.trailing, max(geometry.safeAreaInsets.trailing + 14, 20))
+                    }
+                    Spacer()
                 }
             }
             .ignoresSafeArea()
         }
         .preferredColorScheme(.dark)
         .tint(accent)
+        .sheet(isPresented: $showSettings) {
+            SettingsSummarySheet(m: m, memory: memory, accent: accent) {
+                showSettings = false
+            }
+        }
         .task {
             while !Task.isCancelled {
                 memory = os_proc_available_memory()
@@ -268,122 +388,96 @@ private struct LauncherView: View {
     }
 
     @ViewBuilder
-    private func heroColumn(compact: Bool) -> some View {
-        VStack(spacing: compact ? 10 : 16) {
-            if !compact { Spacer(minLength: 16) }
-
+    private func rightPlayPanel(compact: Bool) -> some View {
+        VStack(alignment: compact ? .center : .trailing, spacing: compact ? 10 : 14) {
             if let badge = theme?.badge, !badge.isEmpty {
                 Text(badge)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.92))
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white.opacity(0.95))
                     .padding(.horizontal, 12)
                     .padding(.vertical, 5)
-                    .background(Capsule().fill(accent.opacity(0.30)).overlay(Capsule().stroke(accent.opacity(0.75), lineWidth: 1)))
-            }
-
-            if let icon = appIcon() {
-                let sz: CGFloat = compact ? 74 : 104
-                Image(uiImage: icon)
-                    .resizable()
-                    .frame(width: sz, height: sz)
-                    .clipShape(RoundedRectangle(cornerRadius: compact ? 18 : 24, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: compact ? 18 : 24, style: .continuous)
-                            .stroke(LinearGradient(colors: [accent, accent2], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 2)
+                    .background(
+                        Capsule()
+                            .fill(accent.opacity(0.34))
+                            .overlay(Capsule().stroke(accent.opacity(0.82), lineWidth: 1))
                     )
-                    .shadow(color: accent.opacity(0.45), radius: 14, y: 6)
-                    .accessibilityHidden(true)
             }
 
-            Text(titleText)
-                .font(compact ? .title2.weight(.bold) : .title.weight(.bold))
-                .foregroundStyle(.white)
-                .multilineTextAlignment(.center)
-                .shadow(color: .black.opacity(0.75), radius: 6, y: 2)
+            HStack(spacing: 12) {
+                if !compact, let icon = appIcon() {
+                    Image(uiImage: icon)
+                        .resizable()
+                        .frame(width: 56, height: 56)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(LinearGradient(colors: [accent, accent2], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1.5)
+                        )
+                        .shadow(color: accent.opacity(0.45), radius: 10, y: 4)
+                }
+                VStack(alignment: compact ? .center : .trailing, spacing: 4) {
+                    Text(titleText)
+                        .font(compact ? .title2.weight(.heavy) : .system(size: 30, weight: .heavy))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(compact ? .center : .trailing)
+                        .shadow(color: .black.opacity(0.85), radius: 10, y: 3)
+                    Text(versionText)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+            }
 
             if let sub = theme?.subtitle, !sub.isEmpty {
                 Text(sub)
                     .font(.footnote.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.80))
-                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.white.opacity(0.86))
+                    .multilineTextAlignment(compact ? .center : .trailing)
+                    .shadow(color: .black.opacity(0.80), radius: 6, y: 2)
             }
-
-            Text(versionText)
-                .font(.caption)
-                .foregroundStyle(.white.opacity(0.65))
 
             playButton
-                .padding(.top, compact ? 4 : 8)
+                .padding(.top, compact ? 4 : 10)
 
-            Text("游戏内点顶部齿轮可调整按键、画面尺寸锁定与金手指")
+            Text("右上角可展开全部设置 · 游戏内齿轮可调画面锁定与金手指")
                 .font(.caption2)
-                .foregroundStyle(.white.opacity(0.62))
-                .multilineTextAlignment(.center)
-
-            if !compact { Spacer(minLength: 16) }
+                .foregroundStyle(.white.opacity(0.68))
+                .multilineTextAlignment(compact ? .center : .trailing)
+                .shadow(color: .black.opacity(0.8), radius: 4, y: 1)
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, compact ? 18 : 24)
-    }
-
-    @ViewBuilder
-    private var settingsList: some View {
-        List {
-            ForEach(m.sections, id: \.self) { section in
-                let rows = m.rows(in: section)
-                if !rows.isEmpty {
-                    Section(LauncherI18n.section(section)) {
-                        ForEach(rows) { SettingRow(s: $0, m: m) }
-                    }
-                    .listRowBackground(Color(white: 0.10, opacity: 0.72))
-                }
-            }
-            Section {
-                Button("恢复默认推荐设置") { m.reset() }
-                    .disabled(!m.changed)
-            } footer: {
-                Text("将以上全部选项恢复为此移植版实测推荐的默认值。")
-            }
-            .listRowBackground(Color(white: 0.10, opacity: 0.72))
-
-            CloudSavesSection()
-                .listRowBackground(Color(white: 0.10, opacity: 0.72))
-
-            Section {
-                HStack {
-                    Text("当前可用内存")
-                    Spacer()
-                    Text(ByteCountFormatter.string(fromByteCount: Int64(memory), countStyle: .memory))
-                        .monospacedDigit().foregroundStyle(.secondary)
-                }
-            }
-            .listRowBackground(Color(white: 0.10, opacity: 0.72))
-        }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .contentMargins(.horizontal, 14, for: .scrollContent)
-        .padding(.top, 10)
+        .padding(.vertical, compact ? 16 : 24)
+        .padding(.horizontal, compact ? 18 : 12)
+        .background(
+            compact
+                ? AnyView(
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .fill(Color.black.opacity(0.55))
+                        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(Color.white.opacity(0.16), lineWidth: 1))
+                )
+                : AnyView(Color.clear)
+        )
     }
 
     @ViewBuilder var playButton: some View {
         Button(action: play) {
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 Image(systemName: "play.fill")
+                    .font(.system(size: 17, weight: .bold))
                 Text("开始游戏")
+                    .font(.title3.weight(.heavy))
             }
-            .font(.title3.weight(.bold))
             .foregroundStyle(.white)
-            .frame(maxWidth: 240)
-            .padding(.vertical, 13)
+            .frame(minWidth: 210, maxWidth: 260)
+            .padding(.vertical, 15)
+            .padding(.horizontal, 22)
             .background(
                 LinearGradient(colors: [accent, accent2], startPoint: .leading, endPoint: .trailing)
             )
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(.white.opacity(0.28), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(.white.opacity(0.36), lineWidth: 1.2)
             )
-            .shadow(color: accent.opacity(0.50), radius: 12, y: 5)
+            .shadow(color: accent.opacity(0.55), radius: 16, y: 6)
         }
         .buttonStyle(.plain)
     }
@@ -422,6 +516,6 @@ public func dmShowLauncher(_ viewController: UnsafeMutableRawPointer, _ done: @c
     h.modalPresentationStyle = .fullScreen
     host = h
     parent.present(h, animated: false)
-    fputs("launcher: \(file.settings.count) settings shown (stylized zh-CN)\n", stderr)
+    fputs("launcher: \(file.settings.count) settings shown (AAA title layout zh-CN)\n", stderr)
     return true
 }

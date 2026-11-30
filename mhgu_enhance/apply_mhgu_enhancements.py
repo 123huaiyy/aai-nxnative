@@ -567,14 +567,16 @@ static NSString *mhguPostureLabel(NSString *posture) {
 }
 @end
 
-// ---- Stylized Simplified Chinese Launch / Play Overlay
+// ---- Stylized Simplified Chinese AAA Title-Screen Launch Overlay (Left clear art, Right Play, Top-Right Settings)
 @interface MHGULaunchOverlay : UIView
 @property(nonatomic, weak) UIWindow *hostWindow;
 @property(nonatomic, copy) void (^onOpenCheats)(void);
 @end
 
 @implementation MHGULaunchOverlay {
+    CAGradientLayer *_scrimLayer;
     UILabel *_postureBadge;
+    UIView *_settingsModal;
 }
 
 - (instancetype)initWithWindow:(UIWindow *)window onOpenCheats:(void (^)(void))onOpenCheats {
@@ -594,98 +596,122 @@ static NSString *mhguPostureLabel(NSString *posture) {
             [self addSubview:bg];
         }
 
-        UIView *scrim = [[UIView alloc] initWithFrame:self.bounds];
-        scrim.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        scrim.backgroundColor = [UIColor colorWithRed:0.03 green:0.03 blue:0.05 alpha:0.62];
-        [self addSubview:scrim];
+        _scrimLayer = [CAGradientLayer layer];
+        _scrimLayer.frame = self.bounds;
+        _scrimLayer.colors = @[
+            (id)[UIColor colorWithWhite:0 alpha:0.03].CGColor,
+            (id)[UIColor colorWithWhite:0 alpha:0.10].CGColor,
+            (id)[UIColor colorWithWhite:0 alpha:0.62].CGColor,
+            (id)[UIColor colorWithWhite:0 alpha:0.86].CGColor,
+        ];
+        _scrimLayer.locations = @[@0.0, @0.46, @0.72, @1.0];
+        _scrimLayer.startPoint = CGPointMake(0.0, 0.5);
+        _scrimLayer.endPoint = CGPointMake(1.0, 0.5);
+        [self.layer addSublayer:_scrimLayer];
 
-        UIView *card = [UIView new];
-        card.translatesAutoresizingMaskIntoConstraints = NO;
-        card.backgroundColor = [UIColor colorWithRed:0.08 green:0.07 blue:0.07 alpha:0.86];
-        card.layer.cornerRadius = 22;
-        card.layer.borderWidth = 1.2;
-        card.layer.borderColor = [UIColor colorWithRed:0.93 green:0.75 blue:0.34 alpha:0.55].CGColor;
-        [self addSubview:card];
+        // Top-right floating glass "设置汇总" button
+        UIButton *settingsBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        settingsBtn.translatesAutoresizingMaskIntoConstraints = NO;
+        [settingsBtn setTitle:@"  设置汇总" forState:UIControlStateNormal];
+        [settingsBtn setImage:[UIImage systemImageNamed:@"gearshape.fill"] forState:UIControlStateNormal];
+        settingsBtn.tintColor = UIColor.whiteColor;
+        [settingsBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        settingsBtn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+        settingsBtn.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.72];
+        settingsBtn.layer.cornerRadius = 18;
+        settingsBtn.layer.borderWidth = 1.0;
+        settingsBtn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.24].CGColor;
+        settingsBtn.contentEdgeInsets = UIEdgeInsetsMake(8, 14, 8, 16);
+        [settingsBtn addTarget:self action:@selector(openSettingsSummary) forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:settingsBtn];
+
+        // Right-aligned hero title + Play column (keeps left side 100% unobstructed for art!)
+        UIView *rightPanel = [UIView new];
+        rightPanel.translatesAutoresizingMaskIntoConstraints = NO;
+        [self addSubview:rightPanel];
 
         UILabel *badge = [UILabel new];
-        badge.text = @"  SWITCH 移植增强版 · 1.4.0  ";
+        badge.text = @"  经典狩猎 · 1.4.0 增强版  ";
         badge.textColor = [UIColor colorWithRed:0.98 green:0.84 blue:0.46 alpha:1];
         badge.font = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
-        badge.backgroundColor = [UIColor colorWithRed:0.88 green:0.65 blue:0.18 alpha:0.22];
-        badge.layer.cornerRadius = 8;
+        badge.backgroundColor = [UIColor colorWithRed:0.88 green:0.65 blue:0.18 alpha:0.28];
+        badge.layer.cornerRadius = 10;
+        badge.layer.borderWidth = 1.0;
+        badge.layer.borderColor = [UIColor colorWithRed:0.95 green:0.78 blue:0.35 alpha:0.75].CGColor;
         badge.clipsToBounds = YES;
         badge.textAlignment = NSTextAlignmentCenter;
 
         UILabel *title = [UILabel new];
         title.text = @"怪物猎人 XX / GU";
         title.textColor = UIColor.whiteColor;
-        title.font = [UIFont systemFontOfSize:28 weight:UIFontWeightHeavy];
-        title.textAlignment = NSTextAlignmentCenter;
+        title.font = [UIFont systemFontOfSize:30 weight:UIFontWeightHeavy];
+        title.textAlignment = NSTextAlignmentRight;
+        title.layer.shadowColor = UIColor.blackColor.CGColor;
+        title.layer.shadowOpacity = 0.85;
+        title.layer.shadowRadius = 8;
+        title.layer.shadowOffset = CGSizeMake(0, 2);
 
         UILabel *sub = [UILabel new];
-        sub.text = @"Monster Hunter Generations Ultimate · iPad & iPhone Duo 适配";
-        sub.textColor = [UIColor colorWithWhite:0.78 alpha:1];
+        sub.text = @"iPad & iPhone Duo 适配 · 画面锁定 · 内置金手指";
+        sub.textColor = [UIColor colorWithWhite:0.86 alpha:1];
         sub.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
-        sub.textAlignment = NSTextAlignmentCenter;
+        sub.textAlignment = NSTextAlignmentRight;
         sub.numberOfLines = 2;
 
         _postureBadge = [UILabel new];
         _postureBadge.text = [NSString stringWithFormat:@"当前屏幕：%@", [[MHGUViewportController shared] currentPostureDescription]];
-        _postureBadge.textColor = [UIColor colorWithRed:0.76 green:0.90 blue:0.80 alpha:1];
+        _postureBadge.textColor = [UIColor colorWithRed:0.76 green:0.92 blue:0.82 alpha:1];
         _postureBadge.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
-        _postureBadge.textAlignment = NSTextAlignmentCenter;
+        _postureBadge.textAlignment = NSTextAlignmentRight;
 
         UIButton *playBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-        [playBtn setTitle:@"开始狩猎" forState:UIControlStateNormal];
+        [playBtn setTitle:@"  开始狩猎" forState:UIControlStateNormal];
+        [playBtn setImage:[UIImage systemImageNamed:@"play.fill"] forState:UIControlStateNormal];
+        playBtn.tintColor = [UIColor colorWithRed:0.08 green:0.06 blue:0.02 alpha:1];
         [playBtn setTitleColor:[UIColor colorWithRed:0.08 green:0.06 blue:0.02 alpha:1] forState:UIControlStateNormal];
-        playBtn.titleLabel.font = [UIFont systemFontOfSize:18 weight:UIFontWeightHeavy];
+        playBtn.titleLabel.font = [UIFont systemFontOfSize:19 weight:UIFontWeightHeavy];
         playBtn.backgroundColor = [UIColor colorWithRed:0.95 green:0.76 blue:0.30 alpha:1];
-        playBtn.layer.cornerRadius = 14;
-        [playBtn.heightAnchor constraintEqualToConstant:50].active = YES;
+        playBtn.layer.cornerRadius = 16;
+        playBtn.layer.borderWidth = 1.2;
+        playBtn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.38].CGColor;
+        [playBtn.heightAnchor constraintEqualToConstant:54].active = YES;
+        [playBtn.widthAnchor constraintEqualToConstant:230].active = YES;
         [playBtn addTarget:self action:@selector(startGame) forControlEvents:UIControlEventTouchUpInside];
 
-        UIButton *vpBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-        [vpBtn setTitle:@"画面适配与锁定" forState:UIControlStateNormal];
-        [vpBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        vpBtn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
-        vpBtn.backgroundColor = [UIColor colorWithWhite:0.20 alpha:0.90];
-        vpBtn.layer.cornerRadius = 12;
-        [vpBtn.heightAnchor constraintEqualToConstant:42].active = YES;
-        [vpBtn addTarget:self action:@selector(openViewport) forControlEvents:UIControlEventTouchUpInside];
+        UILabel *hint = [UILabel new];
+        hint.text = @"右上角打开设置汇总 · 游戏内顶部齿轮可随时开关金手指";
+        hint.textColor = [UIColor colorWithWhite:0.70 alpha:1];
+        hint.font = [UIFont systemFontOfSize:11];
+        hint.textAlignment = NSTextAlignmentRight;
 
-        UIButton *chBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-        [chBtn setTitle:@"单机金手指" forState:UIControlStateNormal];
-        [chBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        chBtn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
-        chBtn.backgroundColor = [UIColor colorWithWhite:0.20 alpha:0.90];
-        chBtn.layer.cornerRadius = 12;
-        [chBtn.heightAnchor constraintEqualToConstant:42].active = YES;
-        [chBtn addTarget:self action:@selector(openCheats) forControlEvents:UIControlEventTouchUpInside];
-
-        UIStackView *auxRow = [[UIStackView alloc] initWithArrangedSubviews:@[vpBtn, chBtn]];
-        auxRow.axis = UILayoutConstraintAxisHorizontal;
-        auxRow.spacing = 10;
-        auxRow.distribution = UIStackViewDistributionFillEqually;
-
-        UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[badge, title, sub, _postureBadge, playBtn, auxRow]];
+        UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[badge, title, sub, _postureBadge, playBtn, hint]];
         stack.translatesAutoresizingMaskIntoConstraints = NO;
         stack.axis = UILayoutConstraintAxisVertical;
+        stack.alignment = UIStackViewAlignmentTrailing;
         stack.spacing = 11;
-        [card addSubview:stack];
+        [rightPanel addSubview:stack];
 
         [NSLayoutConstraint activateConstraints:@[
-            [card.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
-            [card.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
-            [card.widthAnchor constraintLessThanOrEqualToAnchor:self.widthAnchor constant:-32],
-            [card.widthAnchor constraintGreaterThanOrEqualToConstant:300],
-            [card.widthAnchor constraintLessThanOrEqualToConstant:440],
-            [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:22],
-            [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-22],
-            [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:22],
-            [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-22],
+            [settingsBtn.topAnchor constraintEqualToAnchor:self.safeAreaLayoutGuide.topAnchor constant:14],
+            [settingsBtn.trailingAnchor constraintEqualToAnchor:self.safeAreaLayoutGuide.trailingAnchor constant:-18],
+            [rightPanel.trailingAnchor constraintEqualToAnchor:self.safeAreaLayoutGuide.trailingAnchor constant:-26],
+            [rightPanel.centerYAnchor constraintEqualToAnchor:self.centerYAnchor constant:12],
+            [rightPanel.widthAnchor constraintLessThanOrEqualToConstant:380],
+            [stack.topAnchor constraintEqualToAnchor:rightPanel.topAnchor],
+            [stack.bottomAnchor constraintEqualToAnchor:rightPanel.bottomAnchor],
+            [stack.leadingAnchor constraintEqualToAnchor:rightPanel.leadingAnchor],
+            [stack.trailingAnchor constraintEqualToAnchor:rightPanel.trailingAnchor],
         ]];
     }
     return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    _scrimLayer.frame = self.bounds;
+    BOOL wide = self.bounds.size.width >= self.bounds.size.height;
+    _scrimLayer.startPoint = wide ? CGPointMake(0.0, 0.5) : CGPointMake(0.5, 0.0);
+    _scrimLayer.endPoint   = wide ? CGPointMake(1.0, 0.5) : CGPointMake(0.5, 1.0);
 }
 
 - (void)startGame {
@@ -695,7 +721,83 @@ static NSString *mhguPostureLabel(NSString *posture) {
     }];
 }
 
-- (void)openViewport {
+- (void)openSettingsSummary {
+    if (_settingsModal) return;
+    UIView *backdrop = [[UIView alloc] initWithFrame:self.bounds];
+    backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    backdrop.backgroundColor = [UIColor colorWithWhite:0 alpha:0.65];
+
+    UIView *card = [UIView new];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.backgroundColor = [UIColor colorWithRed:0.10 green:0.10 blue:0.12 alpha:0.96];
+    card.layer.cornerRadius = 20;
+    card.layer.borderWidth = 1;
+    card.layer.borderColor = [UIColor colorWithRed:0.95 green:0.76 blue:0.30 alpha:0.45].CGColor;
+    [backdrop addSubview:card];
+
+    UILabel *hdr = [UILabel new];
+    hdr.text = @"设置汇总 · 怪物猎人GU";
+    hdr.textColor = UIColor.whiteColor;
+    hdr.font = [UIFont systemFontOfSize:18 weight:UIFontWeightBold];
+    hdr.textAlignment = NSTextAlignmentCenter;
+
+    UIButton *vpBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [vpBtn setTitle:@"  画面适配与锁定（iPad / iPhone Duo）" forState:UIControlStateNormal];
+    [vpBtn setImage:[UIImage systemImageNamed:@"aspectratio"] forState:UIControlStateNormal];
+    vpBtn.tintColor = UIColor.whiteColor;
+    [vpBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    vpBtn.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    vpBtn.backgroundColor = [UIColor colorWithWhite:0.20 alpha:0.95];
+    vpBtn.layer.cornerRadius = 12;
+    [vpBtn.heightAnchor constraintEqualToConstant:48].active = YES;
+    [vpBtn addTarget:self action:@selector(openViewportFromModal) forControlEvents:UIControlEventTouchUpInside];
+
+    UIButton *chBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [chBtn setTitle:@"  单机金手指（18 项可自由开关）" forState:UIControlStateNormal];
+    [chBtn setImage:[UIImage systemImageNamed:@"wand.and.stars"] forState:UIControlStateNormal];
+    chBtn.tintColor = UIColor.whiteColor;
+    [chBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    chBtn.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    chBtn.backgroundColor = [UIColor colorWithWhite:0.20 alpha:0.95];
+    chBtn.layer.cornerRadius = 12;
+    [chBtn.heightAnchor constraintEqualToConstant:48].active = YES;
+    [chBtn addTarget:self action:@selector(openCheatsFromModal) forControlEvents:UIControlEventTouchUpInside];
+
+    UIButton *backBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [backBtn setTitle:@"返回主界面" forState:UIControlStateNormal];
+    [backBtn setTitleColor:[UIColor colorWithRed:0.08 green:0.06 blue:0.02 alpha:1] forState:UIControlStateNormal];
+    backBtn.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
+    backBtn.backgroundColor = [UIColor colorWithRed:0.95 green:0.76 blue:0.30 alpha:1];
+    backBtn.layer.cornerRadius = 12;
+    [backBtn.heightAnchor constraintEqualToConstant:44].active = YES;
+    [backBtn addTarget:self action:@selector(closeSettingsSummary) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *st = [[UIStackView alloc] initWithArrangedSubviews:@[hdr, vpBtn, chBtn, backBtn]];
+    st.translatesAutoresizingMaskIntoConstraints = NO;
+    st.axis = UILayoutConstraintAxisVertical;
+    st.spacing = 12;
+    [card addSubview:st];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [card.centerXAnchor constraintEqualToAnchor:backdrop.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:backdrop.centerYAnchor],
+        [card.widthAnchor constraintEqualToConstant:360],
+        [st.topAnchor constraintEqualToAnchor:card.topAnchor constant:20],
+        [st.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-20],
+        [st.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:20],
+        [st.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-20],
+    ]];
+    [self addSubview:backdrop];
+    _settingsModal = backdrop;
+}
+
+- (void)closeSettingsSummary {
+    [_settingsModal removeFromSuperview];
+    _settingsModal = nil;
+}
+
+- (void)openViewportFromModal {
+    [self closeSettingsSummary];
     self.hidden = YES;
     __weak MHGULaunchOverlay *ws = self;
     [[MHGUViewportController shared] presentEditorInWindow:_hostWindow onDone:^{
@@ -706,7 +808,8 @@ static NSString *mhguPostureLabel(NSString *posture) {
     }];
 }
 
-- (void)openCheats {
+- (void)openCheatsFromModal {
+    [self closeSettingsSummary];
     if (_onOpenCheats) _onOpenCheats();
 }
 @end
