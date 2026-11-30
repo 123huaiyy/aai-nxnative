@@ -45,6 +45,7 @@ jobs:
         run: |
           python3 tests/host/check-control-presets.py
           python3 tests/host/check-darkest-hud.py
+          python3 tests/host/check-steam-workshop.py
       - name: Check Darkest Dungeon inputs and app configuration
         run: |
           test "$CONFIGURATION" = Release || test "$CONFIGURATION" = Debug

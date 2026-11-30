@@ -39877,10 +39877,18 @@ index 4dd6b07..4a75a8e 100644
      static var workshopEnabled: Bool { enabled && SteamSignIn.flag("MADEIRA_STEAM_WORKSHOP", default: true) }
      /// Workshop calls use the app's own connection: signed in, and no game
 diff --git a/app/Madeira/SteamWorkshop.swift b/app/Madeira/SteamWorkshop.swift
-index f23fbd1..14c5051 100644
+index f23fbd1..b3916bb 100644
 --- a/app/Madeira/SteamWorkshop.swift
 +++ b/app/Madeira/SteamWorkshop.swift
-@@ -41,18 +41,44 @@ final class SteamWorkshopModel: ObservableObject {
+@@ -12,6 +12,7 @@
+ //
+ 
+ import SwiftUI
++import WebKit
+ 
+ @MainActor
+ final class SteamWorkshopModel: ObservableObject {
+@@ -41,18 +42,44 @@ final class SteamWorkshopModel: ObservableObject {
  
      /// The Steam library folder the game is installed in: its items go beside it.
      func steamApps(_ appID: UInt32) -> URL? {
@@ -39926,7 +39934,7 @@ index f23fbd1..14c5051 100644
      }
  
      func isOnDisk(_ item: SteamWorkshopItem, appID: UInt32) -> Bool {
-@@ -72,6 +98,8 @@ final class SteamWorkshopModel: ObservableObject {
+@@ -72,6 +99,8 @@ final class SteamWorkshopModel: ObservableObject {
      func refresh(_ appID: UInt32) async {
          await reloadRecord(appID)
          guard steam.workshopReady, !loading.contains(appID) else { return }
@@ -39935,7 +39943,7 @@ index f23fbd1..14c5051 100644
          loading.insert(appID)
          defer { loading.remove(appID) }
          do {
-@@ -88,6 +116,7 @@ final class SteamWorkshopModel: ObservableObject {
+@@ -88,6 +117,7 @@ final class SteamWorkshopModel: ObservableObject {
                  if result.items.count < Int(SteamWorkshopRequests.subscribedPageSize) || items.count >= result.total { break }
                  page += 1
              }
@@ -39943,7 +39951,7 @@ index f23fbd1..14c5051 100644
              subscribed[appID] = items
              let subscribedIDs = Set(items.map(\.id))
              let others = record(appID).installed.keys.filter { !subscribedIDs.contains($0) }.sorted()
-@@ -98,6 +127,7 @@ final class SteamWorkshopModel: ObservableObject {
+@@ -98,6 +128,7 @@ final class SteamWorkshopModel: ObservableObject {
                      SteamWorkshopRequests.details(appID: appID, ids: Array(others))
                  }
                  let found = (try? SteamWorkshopRequests.page(response.body, itemsField: 1, totalField: nil).items) ?? []
@@ -39951,7 +39959,7 @@ index f23fbd1..14c5051 100644
                  unsubscribedInstalled[appID] = others.map { id in found.first { $0.id == id } ?? SteamWorkshopItem(id: id, appID: appID, title: "Item \(id)") }
              }
              SteamLog.event("[steam-workshop] app=\(appID) subscribed=\(items.count) installed=\(record(appID).installed.count) pending=\(pending(appID).count)")
-@@ -108,6 +138,7 @@ final class SteamWorkshopModel: ObservableObject {
+@@ -108,6 +139,7 @@ final class SteamWorkshopModel: ObservableObject {
  
      /// One page of the game's Workshop.
      func browse(_ appID: UInt32, order: SteamWorkshopRequests.Order, text: String, page: UInt32) async throws -> SteamWorkshopPage {
@@ -39959,7 +39967,32 @@ index f23fbd1..14c5051 100644
          let response = try await steam.workshopCall(.workshopQueryFiles) { _ in
              SteamWorkshopRequests.query(appID: appID, order: order, text: text, page: page)
          }
-@@ -124,14 +155,18 @@ final class SteamWorkshopModel: ObservableObject {
+@@ -117,6 +149,24 @@ final class SteamWorkshopModel: ObservableObject {
+         return result
+     }
+ 
++    func details(_ appID: UInt32, ids: [UInt64], full: Bool = false) async throws -> [SteamWorkshopItem] {
++        try checkDarkestAccount(appID)
++        let location = steamApps(appID)
++        var items: [SteamWorkshopItem] = []
++        for start in stride(from: 0, to: ids.count, by: 100) {
++            try Task.checkCancellation()
++            let batch = Array(ids[start...].prefix(100))
++            let response = try await steam.workshopCall(.workshopGetDetails) { _ in
++                SteamWorkshopRequests.details(appID: appID, ids: batch, full: full)
++            }
++            try Self.check(response.eresult)
++            if appID == DarkestWorkshop.appID, steamApps(appID) != location { throw CancellationError() }
++            let result = try SteamWorkshopRequests.page(response.body, itemsField: 1, totalField: nil)
++            items += result.items.filter { $0.result == 1 && !$0.banned && $0.appID == appID && batch.contains($0.id) }
++        }
++        return items
++    }
++
+     func isSubscribed(_ item: SteamWorkshopItem, appID: UInt32) -> Bool {
+         subscribed[appID]?.contains { $0.id == item.id } ?? false
+     }
+@@ -124,14 +174,18 @@ final class SteamWorkshopModel: ObservableObject {
      /// Subscribes on Steam (as the Workshop's Subscribe button does) and
      /// downloads the item.
      func subscribe(_ item: SteamWorkshopItem, appID: UInt32) async {
@@ -39978,7 +40011,7 @@ index f23fbd1..14c5051 100644
              SteamLog.event("[steam-workshop] subscribed app=\(appID) item=\(item.id)")
              if !isSubscribed(item, appID: appID) { subscribed[appID, default: []].insert(item, at: 0) }
              unsubscribedInstalled[appID]?.removeAll { $0.id == item.id }
-@@ -147,10 +182,13 @@ final class SteamWorkshopModel: ObservableObject {
+@@ -147,10 +201,13 @@ final class SteamWorkshopModel: ObservableObject {
          changing.insert(item.id)
          defer { changing.remove(item.id) }
          do {
@@ -39992,7 +40025,7 @@ index f23fbd1..14c5051 100644
              SteamLog.event("[steam-workshop] unsubscribed app=\(appID) item=\(item.id) remove=\(remove ? 1 : 0)")
              subscribed[appID]?.removeAll { $0.id == item.id }
              if remove {
-@@ -168,9 +206,16 @@ final class SteamWorkshopModel: ObservableObject {
+@@ -168,9 +225,16 @@ final class SteamWorkshopModel: ObservableObject {
          guard let steamApps = steamApps(appID) else { return }
          cancel(item.id)
          do {
@@ -40011,7 +40044,7 @@ index f23fbd1..14c5051 100644
                  var record = SteamWorkshopRecord.read(appID: appID, steamApps: steamApps)
                  guard record.entries[item.id] != nil else { return }
                  record.entries[item.id] = nil
-@@ -188,6 +233,7 @@ final class SteamWorkshopModel: ObservableObject {
+@@ -188,6 +252,7 @@ final class SteamWorkshopModel: ObservableObject {
  
      func download(_ item: SteamWorkshopItem, appID: UInt32) {
          guard item.downloadable, steamApps(appID) != nil else { return }
@@ -40019,7 +40052,7 @@ index f23fbd1..14c5051 100644
          if case .active = jobs[item.id] { return }
          if jobs[item.id] == .queued { return }
          var item = item
-@@ -238,25 +284,37 @@ final class SteamWorkshopModel: ObservableObject {
+@@ -238,25 +303,37 @@ final class SteamWorkshopModel: ObservableObject {
          guard let steamApps = steamApps(appID) else { jobs[item.id] = nil; return }
          jobs[item.id] = .active(SteamDownloadProgress())
          let folder = SteamWorkshopRecord.itemFolder(appID: appID, itemID: item.id, steamApps: steamApps)
@@ -40062,7 +40095,7 @@ index f23fbd1..14c5051 100644
              let accountID = steam.workshopAccountID
              try await Task.detached(priority: .userInitiated) {
                  var record = SteamWorkshopRecord.read(appID: appID, steamApps: steamApps)
-@@ -437,7 +495,11 @@ struct SteamWorkshopSections: View {
+@@ -437,7 +514,11 @@ struct SteamWorkshopSections: View {
                  Link(destination: url) { Label("Open the Workshop in Safari", systemImage: "safari") }
              }
          } footer: {
@@ -40075,30 +40108,601 @@ index f23fbd1..14c5051 100644
          }
          .task(id: "\(appID) \(steam.workshopReady) \(installed)") { await model.refresh(appID) }
          .alert("Steam Workshop", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
-@@ -532,6 +594,7 @@ struct SteamWorkshopBrowseView: View {
+@@ -471,7 +552,11 @@ struct SteamWorkshopSections: View {
+     @ViewBuilder private func row(_ item: SteamWorkshopItem, subscribed: Bool) -> some View {
+         let onDisk = model.isOnDisk(item, appID: appID)
+         let job = model.jobs[item.id]
+-        SteamWorkshopItemRow(item: item, appID: appID)
++        NavigationLink {
++            SteamWorkshopDetailsView(item: item, appID: appID)
++        } label: {
++            SteamWorkshopItemRow(item: item, appID: appID)
++        }
+             .contextMenu { actions(item, subscribed: subscribed, onDisk: onDisk, job: job) }
+             .swipeActions(edge: .trailing) {
+                 if subscribed {
+@@ -532,6 +617,7 @@ struct SteamWorkshopBrowseView: View {
      let appID: UInt32
      let title: String
      @ObservedObject private var model = SteamWorkshopModel.shared
-+    @Environment(\.dismiss) private var dismiss
++    @AppStorage("ddWorkshopColumns") private var columns = 2
      @State private var order: SteamWorkshopRequests.Order = .trend
      @State private var search = ""
      @State private var items: [SteamWorkshopItem] = []
-@@ -571,6 +634,15 @@ struct SteamWorkshopBrowseView: View {
+@@ -539,47 +625,137 @@ struct SteamWorkshopBrowseView: View {
+     @State private var page: UInt32 = 0
+     @State private var loading = false
+     @State private var failure: String?
++    @State private var browsed: BrowseQuery?
++    @State private var submittedSearch = ""
++    @State private var requestID = UUID()
++
++    private struct BrowseQuery: Equatable {
++        let order: SteamWorkshopRequests.Order
++        let text: String
++    }
++
++    private var query: BrowseQuery { BrowseQuery(order: order, text: order == .search ? submittedSearch : "") }
++    private var isDarkest: Bool { appID == DarkestWorkshop.appID }
++    private var grid: [GridItem] {
++        Array(repeating: GridItem(.flexible(minimum: 0), spacing: 10, alignment: .top), count: columns == 3 ? 3 : 2)
++    }
+ 
+     var body: some View {
+-        List {
+-            Section {
+-                Picker("Show", selection: $order) {
+-                    ForEach(SteamWorkshopRequests.Order.allCases.filter { $0 != .search }) { Text($0.label).tag($0) }
+-                    if order == .search { Text("Search results").tag(SteamWorkshopRequests.Order.search) }
++        Group {
++            if isDarkest { gridBrowser } else { listBrowser }
++        }
++        .navigationTitle(isDarkest ? "浏览创意工坊" : "\(title) Workshop")
++        .navigationBarTitleDisplayMode(.inline)
++        .modifier(SteamWorkshopNavigation(appID: appID))
++        .searchable(text: $search, prompt: isDarkest ? "搜索模组" : "Search the Workshop")
++        .onSubmit(of: .search) {
++            let text = search.trimmingCharacters(in: .whitespacesAndNewlines)
++            guard !text.isEmpty else { return }
++            if order == .search && submittedSearch == text {
++                Task { await load(reset: true) }
++            } else {
++                submittedSearch = text
++                order = .search
++            }
++        }
++        .onChange(of: search) { _, text in
++            if text.isEmpty && order == .search { order = .trend }
++        }
++        .task(id: query) {
++            if browsed != query { await load(reset: true) }
++        }
++    }
++
++    private var gridBrowser: some View {
++        ScrollView {
++            VStack(alignment: .leading, spacing: 14) {
++                HStack {
++                    sortPicker
++                    Spacer(minLength: 8)
++                    Picker("排列", selection: $columns) {
++                        Text("双列").tag(2)
++                        Text("三列").tag(3)
++                    }
++                    .pickerStyle(.segmented)
++                    .frame(maxWidth: 170)
+                 }
++                LazyVGrid(columns: grid, spacing: 10) {
++                    ForEach(items) { item in
++                        NavigationLink {
++                            SteamWorkshopDetailsView(item: item, appID: appID)
++                        } label: {
++                            VStack(alignment: .leading, spacing: 6) {
++                                SteamWorkshopCover(item: item, aspectRatio: 16.0 / 9.0)
++                                Text(item.title).font(.subheadline.weight(.semibold)).lineLimit(2, reservesSpace: true)
++                                if model.isSubscribed(item, appID: appID) {
++                                    Label("已订阅", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
++                                } else {
++                                    Label(item.isCollection ? "合集" : "查看详情", systemImage: item.isCollection ? "square.stack" : "chevron.right")
++                                        .foregroundStyle(.secondary)
++                                }
++                            }
++                            .font(.caption)
++                            .padding(8)
++                            .frame(maxWidth: .infinity, alignment: .leading)
++                            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10))
++                            .contentShape(Rectangle())
++                        }
++                        .buttonStyle(.plain)
++                    }
++                }
++                status
++                if total > 0 { Text("\(items.count) / \(total)").font(.caption).foregroundStyle(.secondary) }
+             }
++            .padding()
++        }
++    }
++
++    private var listBrowser: some View {
++        List {
++            Section { sortPicker }
+             Section {
+                 ForEach(items) { item in
+                     HStack {
+-                        SteamWorkshopItemRow(item: item, appID: appID)
++                        NavigationLink {
++                            SteamWorkshopDetailsView(item: item, appID: appID)
++                        } label: {
++                            SteamWorkshopItemRow(item: item, appID: appID)
++                        }
+                         Spacer(minLength: 8)
+                         subscribeButton(item)
+                     }
+                 }
+-                if let failure {
+-                    Text(failure).font(.footnote).foregroundStyle(.orange)
+-                }
+-                if loading {
+-                    HStack { Spacer(); ProgressView(); Spacer() }
+-                } else if items.count < total, failure == nil {
+-                    Button("Load more") { Task { await load(reset: false) } }
+-                } else if items.isEmpty, failure == nil, page > 0 {
+-                    Text(order == .search ? "Nothing found." : "This game's Workshop has no items to show.").foregroundStyle(.secondary)
+-                }
++                status
+             } footer: {
+                 if total > 0 { Text("\(items.count) of \(total)") }
              }
          }
-         .navigationTitle("\(title) Workshop").navigationBarTitleDisplayMode(.inline)
-+        .toolbar(appID == DarkestWorkshop.appID ? .visible : .automatic, for: .navigationBar)
-+        .navigationBarBackButtonHidden(appID == DarkestWorkshop.appID)
-+        .toolbar {
-+            if appID == DarkestWorkshop.appID {
-+                ToolbarItem(placement: .topBarLeading) {
-+                    Button { dismiss() } label: { Label("返回", systemImage: "chevron.left") }
+-        .navigationTitle("\(title) Workshop").navigationBarTitleDisplayMode(.inline)
+-        .searchable(text: $search, prompt: "Search the Workshop")
+-        .onSubmit(of: .search) {
+-            // A new order loads through .task(id:); a new search in Search loads here.
+-            if order == .search { Task { await load(reset: true) } } else { order = .search }
++    }
++
++    private var sortPicker: some View {
++        Picker(isDarkest ? "排序" : "Show", selection: $order) {
++            if isDarkest {
++                Text("本周热门").tag(SteamWorkshopRequests.Order.trend)
++                Text("订阅最多").tag(SteamWorkshopRequests.Order.subscribed)
++                Text("最新发布").tag(SteamWorkshopRequests.Order.recent)
++            } else {
++                ForEach(SteamWorkshopRequests.Order.allCases.filter { $0 != .search }) { Text($0.label).tag($0) }
++            }
++            if order == .search { Text(isDarkest ? "搜索结果" : "Search results").tag(SteamWorkshopRequests.Order.search) }
+         }
+-        .onChange(of: search) { _, text in
+-            if text.isEmpty && order == .search { order = .trend }
++    }
++
++    @ViewBuilder private var status: some View {
++        if loading {
++            ProgressView().frame(maxWidth: .infinity)
++        } else if let failure {
++            Text(failure).font(.footnote).foregroundStyle(.orange)
++            Button(isDarkest ? "重试" : "Retry") { Task { await load(reset: page == 0) } }
++        } else if items.count < total {
++            Button(isDarkest ? "加载更多" : "Load more") { Task { await load(reset: false) } }
++        } else if items.isEmpty, page > 0 {
++            Text(isDarkest ? "没有找到模组" : "No Workshop items found.").foregroundStyle(.secondary)
+         }
+-        .task(id: order) { await load(reset: true) }
+     }
+ 
+     @ViewBuilder private func subscribeButton(_ item: SteamWorkshopItem) -> some View {
+@@ -595,21 +771,278 @@ struct SteamWorkshopBrowseView: View {
+     }
+ 
+     private func load(reset: Bool) async {
+-        if order == .search && search.trimmingCharacters(in: .whitespaces).isEmpty { return }
++        let query = query
++        if query.order == .search && query.text.isEmpty { return }
++        guard reset || !loading else { return }
++        let request = UUID()
++        requestID = request
+         if reset { items = []; total = 0; page = 0 }
+         loading = true
+         failure = nil
+-        defer { loading = false }
++        defer { if requestID == request { loading = false } }
+         do {
+             let next = page + 1
+-            let result = try await model.browse(appID, order: order, text: search, page: next)
+-            let known = Set(items.map(\.id))
+-            items += result.items.filter { !known.contains($0.id) }
++            let result = try await model.browse(appID, order: query.order, text: query.text, page: next)
++            try Task.checkCancellation()
++            guard requestID == request else { return }
++            var known = Set(items.map(\.id))
++            items += result.items.filter { known.insert($0.id).inserted }
+             total = result.items.isEmpty ? items.count : result.total
+             page = next
++            browsed = query
++        } catch is CancellationError {
+         } catch {
++            guard !Task.isCancelled, requestID == request else { return }
+             failure = (error as? SteamWorkshopModel.Refused)?.errorDescription ?? SteamSignIn.message(error)
+-            page = max(page, 1)
++            browsed = query
++        }
++    }
++}
++
++private struct SteamWorkshopCover: View {
++    let item: SteamWorkshopItem
++    let aspectRatio: CGFloat
++
++    var body: some View {
++        RoundedRectangle(cornerRadius: 6)
++            .fill(Color(uiColor: .tertiarySystemFill))
++            .aspectRatio(aspectRatio, contentMode: .fit)
++            .overlay {
++                GeometryReader { geometry in
++                    AsyncImage(url: URL(string: item.previewURL)) { image in
++                        image.resizable().scaledToFill()
++                    } placeholder: {
++                        Image(systemName: "square.stack.3d.up")
++                            .foregroundStyle(.secondary)
++                    }
++                    .frame(width: geometry.size.width, height: geometry.size.height)
++                }
++            }
++            .clipShape(RoundedRectangle(cornerRadius: 6))
++            .accessibilityHidden(true)
++    }
++}
++
++private struct SteamWorkshopNavigation: ViewModifier {
++    let appID: UInt32
++    @Environment(\.dismiss) private var dismiss
++
++    func body(content: Content) -> some View {
++        let isDarkest = appID == DarkestWorkshop.appID
++        content
++            .toolbar(isDarkest ? .visible : .automatic, for: .navigationBar)
++            .navigationBarBackButtonHidden(isDarkest)
++            .toolbar {
++                if isDarkest {
++                    ToolbarItem(placement: .topBarLeading) {
++                        Button { dismiss() } label: { Label("返回", systemImage: "chevron.left") }
++                    }
++                }
++            }
++    }
++}
++
++private struct SteamWorkshopDetailsView: View {
++    let item: SteamWorkshopItem
++    let appID: UInt32
++    @ObservedObject private var model = SteamWorkshopModel.shared
++    @ObservedObject private var steam = SteamOwnedLibrary.shared
++    @State private var details: SteamWorkshopItem?
++    @State private var dependencies: [UInt64: SteamWorkshopItem] = [:]
++    @State private var dlc: [SteamWorkshopDLC]?
++    @State private var failure: String?
++    @State private var loading = false
++    @State private var showComments = false
++    @State private var reload = 0
++
++    private var current: SteamWorkshopItem { details ?? item }
++
++    var body: some View {
++        List {
++            overview
++            requirements
++            Section("评论") {
++                if current.commentsURL != nil {
++                    Button { showComments = true } label: {
++                        Label(current.publicCommentCount.map { "查看评论（\($0)）" } ?? "查看评论", systemImage: "text.bubble")
++                    }
++                }
++                if let url = current.storeURL {
++                    Link(destination: url) { Label("在 Steam 查看原页", systemImage: "safari") }
 +                }
 +            }
 +        }
-         .searchable(text: $search, prompt: "Search the Workshop")
-         .onSubmit(of: .search) {
-             // A new order loads through .task(id:); a new search in Search loads here.
++        .navigationTitle("模组详情")
++        .navigationBarTitleDisplayMode(.inline)
++        .modifier(SteamWorkshopNavigation(appID: appID))
++        .task(id: reload) { await load() }
++        .sheet(isPresented: $showComments) {
++            if let url = current.commentsURL {
++                SteamWorkshopCommentsView(url: url)
++            }
++        }
++        .alert("Steam 创意工坊", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
++            Button("好", role: .cancel) { model.error = nil }
++        } message: { Text(model.error ?? "") }
++    }
++
++    private var overview: some View {
++        Section {
++            SteamWorkshopCover(item: current, aspectRatio: 16.0 / 9.0)
++                .frame(maxWidth: 420)
++                .frame(maxWidth: .infinity)
++            Text(current.title).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
++            if current.downloadable {
++                if model.changing.contains(current.id) {
++                    ProgressView()
++                } else if !model.isSubscribed(current, appID: appID) {
++                    Button { Task { await model.subscribe(current, appID: appID) } } label: {
++                        Label("订阅并下载", systemImage: "plus.circle")
++                    }
++                    .disabled(!steam.workshopReady)
++                } else {
++                    SteamWorkshopItemRow(item: current, appID: appID)
++                    if case .failed = model.jobs[current.id] {
++                        Button("重试下载") { model.download(current, appID: appID) }.disabled(!steam.workshopReady)
++                    } else if model.jobs[current.id] == nil && (!model.isOnDisk(current, appID: appID) || model.record(appID).needsUpdate(current)) {
++                        Button("下载或更新") { model.download(current, appID: appID) }.disabled(!steam.workshopReady)
++                    }
++                }
++            }
++            let description = current.description.flatMap { $0.isEmpty ? nil : $0 } ?? current.summary
++            if !description.isEmpty { Text(description).textSelection(.enabled) }
++            if loading { ProgressView("正在读取详情…") }
++            if let failure {
++                Text(failure).font(.footnote).foregroundStyle(.orange)
++                Button("重新读取详情") { reload += 1 }
++            }
++        }
++    }
++
++    @ViewBuilder private var requirements: some View {
++        Section(current.isCollection ? "合集内容" : "需要的前置模组") {
++            ForEach(details?.childIDs ?? [], id: \.self) { id in
++                if let dependency = dependencies[id] {
++                    NavigationLink {
++                        SteamWorkshopDetailsView(item: dependency, appID: appID)
++                    } label: {
++                        Text(dependency.title)
++                    }
++                } else if let url = SteamWorkshopItem(id: id).storeURL {
++                    Link(destination: url) { Label("工坊项目 \(id)", systemImage: "arrow.up.right.square") }
++                }
++            }
++            if details != nil && (details?.childIDs ?? []).isEmpty {
++                Text(current.isCollection ? "Steam 未列出合集项目" : "Steam 未列出前置模组").foregroundStyle(.secondary)
++            }
++        }
++        Section("需要的 DLC") {
++            if let dlc {
++                if dlc.isEmpty { Text("Steam 未列出所需 DLC").foregroundStyle(.secondary) }
++                ForEach(dlc) { item in
++                    if let url = item.storeURL { Link(item.title, destination: url) }
++                }
++            } else if !loading, let url = current.storeURL {
++                Link(destination: url) { Label("在 Steam 原页核对 DLC", systemImage: "safari") }
++            }
++        }
++    }
++
++    private func load() async {
++        loading = true
++        failure = nil
++        defer { loading = false }
++        async let requirements = Self.fetchDLC(item.storeURL)
++        do {
++            let result = try await model.details(appID, ids: [item.id], full: true)
++            try Task.checkCancellation()
++            guard let result = result.first else { throw DarkestPort.Failure("Steam 未提供该模组的详情。") }
++            details = result
++            let items = try await model.details(appID, ids: result.childIDs ?? [])
++            try Task.checkCancellation()
++            dependencies = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
++        } catch is CancellationError {
++            return
++        } catch {
++            if Task.isCancelled { return }
++            failure = (error as? LocalizedError)?.errorDescription ?? SteamSignIn.message(error)
++        }
++        let fetchedDLC = await requirements
++        if !Task.isCancelled { dlc = fetchedDLC }
++    }
++
++    private nonisolated static func fetchDLC(_ url: URL?) async -> [SteamWorkshopDLC]? {
++        guard let url else { return nil }
++        let request = URLRequest(url: url, timeoutInterval: 12)
++        guard let (data, response) = try? await URLSession.shared.data(for: request),
++              let response = response as? HTTPURLResponse, response.statusCode == 200,
++              response.url?.host == "steamcommunity.com", data.count <= 4_000_000,
++              let html = String(data: data, encoding: .utf8) else { return nil }
++        return SteamWorkshopDLC.read(html)
++    }
++}
++
++private struct SteamWorkshopCommentsView: View {
++    let url: URL
++    @Environment(\.dismiss) private var dismiss
++    @State private var failed = false
++    @State private var attempt = 0
++
++    var body: some View {
++        VStack(spacing: 0) {
++            HStack {
++                Button { dismiss() } label: {
++                    Label("返回详情", systemImage: "chevron.left")
++                        .frame(minHeight: 44)
++                        .contentShape(Rectangle())
++                }
++                Spacer()
++                Link("用浏览器查看", destination: url)
++            }
++            .padding(.horizontal)
++            if failed {
++                Button("评论读取失败，重试") { failed = false; attempt += 1 }.padding()
++            }
++            SteamWorkshopCommentsPage(url: url, failed: $failed).id(attempt)
++        }
++    }
++}
++
++private struct SteamWorkshopCommentsPage: UIViewRepresentable {
++    let url: URL
++    @Binding var failed: Bool
++
++    func makeCoordinator() -> Coordinator { Coordinator(failed: $failed) }
++
++    func makeUIView(context: Context) -> WKWebView {
++        let config = WKWebViewConfiguration()
++        config.websiteDataStore = .nonPersistent()
++        let web = WKWebView(frame: .zero, configuration: config)
++        web.navigationDelegate = context.coordinator
++        web.load(URLRequest(url: url))
++        return web
++    }
++
++    func updateUIView(_ web: WKWebView, context: Context) {}
++
++    final class Coordinator: NSObject, WKNavigationDelegate {
++        @Binding var failed: Bool
++
++        init(failed: Binding<Bool>) { _failed = failed }
++
++        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
++                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
++            guard let url = action.request.url, url.scheme == "https" else { decisionHandler(.cancel); return }
++            if url.host == "steamcommunity.com", action.targetFrame?.isMainFrame == true {
++                decisionHandler(.allow)
++            } else {
++                decisionHandler(.cancel)
++                if action.navigationType == .linkActivated { UIApplication.shared.open(url) }
++            }
++        }
++
++        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
++            if (error as NSError).code != NSURLErrorCancelled { failed = true }
+         }
+     }
+ }
+diff --git a/app/Madeira/SteamWorkshopFiles.swift b/app/Madeira/SteamWorkshopFiles.swift
+index 5367736..e09a855 100644
+--- a/app/Madeira/SteamWorkshopFiles.swift
++++ b/app/Madeira/SteamWorkshopFiles.swift
+@@ -14,6 +14,11 @@ import Foundation
+ 
+ /// One Workshop item (PublishedFileDetails).
+ struct SteamWorkshopItem: Identifiable, Hashable, Codable, Sendable {
++    private struct Child {
++        var id: UInt64 = 0
++        var order: UInt32 = 0
++    }
++
+     var id: UInt64
+     var appID: UInt32 = 0
+     var result: UInt32 = 0
+@@ -30,6 +35,9 @@ struct SteamWorkshopItem: Identifiable, Hashable, Codable, Sendable {
+     var fileType: UInt32 = 0
+     var banned = false
+     var subscriptions: UInt32 = 0
++    var description: String?
++    var publicCommentCount: Int?
++    var childIDs: [UInt64]?
+ 
+     /// EWorkshopFileType: Community (0), Microtransaction (1) and Game managed
+     /// (15) items are content a game loads; collections, guides, art and
+@@ -39,11 +47,13 @@ struct SteamWorkshopItem: Identifiable, Hashable, Codable, Sendable {
+     /// Steam answered for the item (result 1) and it has files to fetch.
+     var downloadable: Bool { result == 1 && !banned && isContent && (content != 0 || !fileURL.isEmpty) }
+     var storeURL: URL? { URL(string: "https://steamcommunity.com/sharedfiles/filedetails/?id=\(id)") }
++    var commentsURL: URL? { URL(string: "https://steamcommunity.com/sharedfiles/filedetails/comments/\(id)") }
+ 
+     /// Decodes PublishedFileDetails (steammessages_publishedfile). Wire types
+     /// are taken as they come: a field in an unexpected encoding is skipped.
+     static func parse(_ data: Data) throws -> SteamWorkshopItem {
+         var item = SteamWorkshopItem(id: 0)
++        var children: [Child] = []
+         var decoder = ProtobufDecoder(data)
+         while let tag = try decoder.readTag() {
+             switch (tag.fieldNumber, tag.wireType) {
+@@ -58,18 +68,38 @@ struct SteamWorkshopItem: Identifiable, Hashable, Codable, Sendable {
+             case (14, .fixed64): item.content = try decoder.readFixed64()
+             case (14, .varint): item.content = try decoder.readVarint()
+             case (16, .lengthDelimited): item.title = text(try decoder.readBytes(), limit: 200)
++            case (17, .lengthDelimited): item.description = text(try decoder.readBytes(), limit: 8_000)
+             case (18, .lengthDelimited): item.summary = text(try decoder.readBytes(), limit: 600)
+             case (20, .varint): item.timeUpdated = UInt32(truncatingIfNeeded: try decoder.readVarint())
++            case (27, .varint): item.publicCommentCount = max(0, Int(Int32(truncatingIfNeeded: try decoder.readVarint())))
+             case (28, .varint): item.banned = try decoder.readVarint() != 0
+             case (34, .varint): item.fileType = UInt32(truncatingIfNeeded: try decoder.readVarint())
+             case (36, .varint): item.subscriptions = UInt32(truncatingIfNeeded: try decoder.readVarint())
++            case (53, .lengthDelimited): children.append(try child(try decoder.readBytes()))
+             default: try decoder.skip(wireType: tag.wireType)
+             }
+         }
+         if item.title.isEmpty { item.title = "Item \(item.id)" }
++        if !children.isEmpty {
++            var seen: Set<UInt64> = [0, item.id]
++            item.childIDs = children.sorted { $0.order < $1.order }.map(\.id).filter { seen.insert($0).inserted }
++        }
+         return item
+     }
+ 
++    private static func child(_ data: Data) throws -> Child {
++        var child = Child()
++        var decoder = ProtobufDecoder(data)
++        while let tag = try decoder.readTag() {
++            switch (tag.fieldNumber, tag.wireType) {
++            case (1, .varint): child.id = try decoder.readVarint()
++            case (2, .varint): child.order = UInt32(truncatingIfNeeded: try decoder.readVarint())
++            default: try decoder.skip(wireType: tag.wireType)
++            }
++        }
++        return child
++    }
++
+     private static func text(_ data: Data, limit: Int) -> String {
+         let value = String(decoding: data, as: UTF8.self)
+             .replacingOccurrences(of: "\r\n", with: "\n")
+@@ -84,6 +114,33 @@ struct SteamWorkshopPage: Equatable, Sendable {
+     var items: [SteamWorkshopItem] = []
+ }
+ 
++/// Steam publishes DLC requirements on the item page separately from the
++/// PublishedFile children. Read only the store links in the Required DLC block.
++struct SteamWorkshopDLC: Identifiable, Equatable, Sendable {
++    let id: UInt32
++    let title: String
++
++    var storeURL: URL? { URL(string: "https://store.steampowered.com/app/\(id)/") }
++
++    static func read(_ html: String) -> [Self]? {
++        guard html.contains("class=\"workshopItemTitle\"") else { return nil }
++        let pattern = #"<span class="requiredDLCName">\s*<a href="https://store\.steampowered\.com/app/(\d+)[^"<>]*">([^<>]+)</a>\s*</span>"#
++        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
++        let range = NSRange(html.startIndex..., in: html)
++        var seen = Set<UInt32>()
++        let items: [Self] = regex.matches(in: html, range: range).compactMap { match in
++            guard let idRange = Range(match.range(at: 1), in: html), let id = UInt32(html[idRange]),
++                  let titleRange = Range(match.range(at: 2), in: html), seen.insert(id).inserted else { return nil }
++            let title = html[titleRange].replacingOccurrences(of: "&quot;", with: "\"")
++                .replacingOccurrences(of: "&#039;", with: "'")
++                .replacingOccurrences(of: "&amp;", with: "&")
++                .trimmingCharacters(in: .whitespacesAndNewlines)
++            return Self(id: id, title: title)
++        }
++        return items.isEmpty && html.contains("class=\"requiredDLCName\"") ? nil : items
++    }
++}
++
+ /// Request bodies and response readers for Steam's PublishedFile service.
+ /// Field numbers are Valve's (steammessages_publishedfile.steamclient.proto).
+ enum SteamWorkshopRequests {
+@@ -146,10 +203,11 @@ enum SteamWorkshopRequests {
+     }
+ 
+     /// PublishedFile.GetDetails: items by ID (installed items that are no longer subscribed).
+-    static func details(appID: UInt32, ids: [UInt64]) -> Data {
++    static func details(appID: UInt32, ids: [UInt64], full: Bool = false) -> Data {
+         var request = ProtobufEncoder()
+         for id in ids.prefix(100) { request.writeFixed64(fieldNumber: 1, value: id) }   // publishedfileids
+-        request.writeBool(fieldNumber: 8, value: true)                    // short_description
++        if full { request.writeBool(fieldNumber: 4, value: true) }       // includechildren
++        request.writeBool(fieldNumber: 8, value: !full)                   // short_description
+         request.writeUInt32(fieldNumber: 14, value: appID)                // appid
+         request.writeBool(fieldNumber: 15, value: true)                   // strip_description_bbcode
+         return request.data
 diff --git a/app/Madeira/StikJITHelper.swift b/app/Madeira/StikJITHelper.swift
 index 70fbc8f..83bfd19 100644
 --- a/app/Madeira/StikJITHelper.swift
@@ -40886,6 +41490,60 @@ index 5184340..89b5f28 100644
 +        and "guard MadeiraBuiltInJIT.isRunningInLiveContainer || StikJITHelper.isAvailable else {" in setup,
 +        "Darkest Dungeon opens JIT setup and lets StikDebug handle LiveContainer requests")
  print("check-jit-method: PASS")
+diff --git a/tests/host/check-steam-workshop.py b/tests/host/check-steam-workshop.py
+index 67cb7f0..965621e 100644
+--- a/tests/host/check-steam-workshop.py
++++ b/tests/host/check-steam-workshop.py
+@@ -132,6 +132,35 @@ func fields(_ data: Data) throws -> [UInt32: [ProtoWireType]] {
+         require(SteamWorkshopRecord.legacyFileName(SteamWorkshopItem(id: 10, fileName: "..")) == "10_legacy.bin", "an unusable name falls back to the item ID")
+         require((try? SteamWorkshopItem.parse(Data([0x0a, 0xff]))) == nil, "a truncated item throws instead of reading past the end")
+ 
++        var fullDetails = ProtobufEncoder()
++        fullDetails.writeUInt64(fieldNumber: 2, value: 42)
++        fullDetails.writeString(fieldNumber: 17, value: "Full description\nwith another paragraph.")
++        fullDetails.writeUInt32(fieldNumber: 27, value: 14)
++        let children: [(UInt64, UInt32)] = [(9, 3), (8, 1), (9, 2), (42, 0), (0, 4)]
++        for (id, order) in children {
++            var child = ProtobufEncoder()
++            child.writeUInt64(fieldNumber: 1, value: id)
++            child.writeUInt32(fieldNumber: 2, value: order)
++            fullDetails.writeSubmessage(fieldNumber: 53, value: child.data)
++        }
++        let detailed = try SteamWorkshopItem.parse(fullDetails.data)
++        require(detailed.description == "Full description\nwith another paragraph." && detailed.publicCommentCount == 14,
++                "full details contain the original description and the public comment count")
++        require(detailed.childIDs == [8, 9] && detailed.commentsURL?.path == "/sharedfiles/filedetails/comments/42",
++                "dependencies follow Steam's order without duplicates or self-links, and comments open for the right item")
++        let dlcPage = """
++        <div class="workshopItemTitle">Example patch</div>
++        <div class="requiredDLCContainer">
++        <span class="requiredDLCName"><a href="https://store.steampowered.com/app/580100">Example &amp; DLC</a></span>
++        </div>
++        <a href="https://store.steampowered.com/app/262060">Base game</a>
++        """
++        require(SteamWorkshopDLC.read(dlcPage) == [SteamWorkshopDLC(id: 580100, title: "Example & DLC")],
++                "DLC parsing ignores unrelated store links and unescapes the DLC title")
++        require(SteamWorkshopDLC.read("<html>Login required</html>") == nil &&
++                SteamWorkshopDLC.read("<div class=\"workshopItemTitle\">Example</div>") == [],
++                "blocked pages are distinguishable from items without DLC")
++
+         // Pages: GetUserFiles puts items at 3, QueryFiles at 2, GetDetails at 1.
+         var response = ProtobufEncoder()
+         response.writeUInt32(fieldNumber: 1, value: 2)
+@@ -155,6 +184,13 @@ func fields(_ data: Data) throws -> [UInt32: [ProtoWireType]] {
+         require(sub[1] == [.varint] && sub[2] == [.varint] && sub[3] == [.varint] && sub[4] == [.varint], "Subscribe: item, list, app, notify the client")
+         let many = try fields(SteamWorkshopRequests.details(appID: 4000, ids: Array(1...150)))
+         require(many[1]?.count == 100, "GetDetails asks for at most 100 items")
++        var detailRequest = ProtobufDecoder(SteamWorkshopRequests.details(appID: 4000, ids: [42], full: true))
++        var options: [UInt32: UInt64] = [:]
++        while let tag = try detailRequest.readTag() {
++            if tag.wireType == .varint { options[tag.fieldNumber] = try detailRequest.readVarint() }
++            else { try detailRequest.skip(wireType: tag.wireType) }
++        }
++        require(options[4] == 1 && options[8] == 0, "GetDetails requests children and the full description only on the detail screen")
+ 
+         // The record.
+         let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("workshop-\(getpid())")
 diff --git a/tools/build-ipa.sh b/tools/build-ipa.sh
 index 81a36b8..d59623e 100755
 --- a/tools/build-ipa.sh
