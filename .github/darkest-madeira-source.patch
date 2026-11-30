@@ -239,7 +239,7 @@ index cf86a5a..2d4865e 100644
  				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(SRCROOT)/Frameworks/StikJIT.xcframework/ios-arm64";
  				GENERATE_INFOPLIST_FILE = NO;
 diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
-index 0c85315..867e69d 100644
+index 0c85315..f79a5da 100644
 --- a/app/Madeira/ContentView.swift
 +++ b/app/Madeira/ContentView.swift
 @@ -289,7 +289,10 @@ final class MetalBackedView: UIView {
@@ -624,18 +624,32 @@ index 0c85315..867e69d 100644
      private func launchLibraryEntry(_ entry: LibraryEntry) {
          // madeira-bcd: a game seen for the first time starts with Madeira's recommended
          // settings (GameRecommendationsApply.swift).
-@@ -2672,6 +2784,10 @@ struct ContentView: View {
+@@ -2672,6 +2784,24 @@ struct ContentView: View {
              GOGGalaxy.shared.stop()
              library.error = "The executable path or launch arguments are too long."; return
          }
 +        if DarkestPort.uses(entry) {
-+            do { try DarkestPort.configureGraphics() }
++            let workshop = SteamOwnedLibrary.shared.darkestWorkshopSteamApps
++            if DarkestWorkshop.enabled {
++                guard workshop != nil else {
++                    library.error = "请到创意工坊验证拥有正版游戏的 Steam 账号，或关闭工坊接入后开始游戏。"
++                    return
++                }
++                guard !SteamWorkshopModel.shared.downloadsInProgress else {
++                    library.error = "创意工坊正在下载 Mod。下载完成或停止下载后再开始游戏。"
++                    return
++                }
++            }
++            do {
++                try DarkestPort.mountWorkshopMods(steamApps: workshop)
++                try DarkestPort.configureGraphics()
++            }
 +            catch { library.error = error.localizedDescription; return }
 +        }
          entry.configureLaunch()
          // madeira-bcd: the game's own options (LibraryBCD.swift).
          BCDLaunch.applyLibrary(entry)
-@@ -2680,7 +2796,7 @@ struct ContentView: View {
+@@ -2680,7 +2810,7 @@ struct ContentView: View {
          // through Madeira Dock above gets its own from ntdll, once Valve's client starts it.
          let program = entry.desktop == true ? "explorer.exe"
              : entry.launchWindowsPath.split(separator: "\\").last.map(String.init) ?? entry.launchWindowsPath
@@ -644,7 +658,7 @@ index 0c85315..867e69d 100644
          library.begin(entry)
          runWineFullSequence(profile: entry)
      }
-@@ -4229,6 +4345,13 @@ final class TouchControlsModel: ObservableObject {
+@@ -4229,6 +4359,13 @@ final class TouchControlsModel: ObservableObject {
  /// the game underneath — mouse-look must keep working between the buttons.
  final class ControlsWindow: UIWindow {
      override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
@@ -658,7 +672,7 @@ index 0c85315..867e69d 100644
          let m = TouchControlsModel.shared
          // Edit mode owns the whole screen: drags and the scale pinch must not
          // leak through and swing the camera while you are arranging buttons.
-@@ -4242,7 +4365,6 @@ final class ControlsWindow: UIWindow {
+@@ -4242,7 +4379,6 @@ final class ControlsWindow: UIWindow {
          // A library session (Library.swift), in either orientation: its in-game
          // menu and starting screen take every touch; otherwise only its menu
          // button, its performance overlay and the touch controls do.
@@ -666,7 +680,7 @@ index 0c85315..867e69d 100644
          // A Play getting ready: its starting screen takes every touch.
          if library.preparing != nil { return super.hitTest(point, with: event) }
          // The library itself, between sessions (a start that did not happen): nothing here.
-@@ -4300,13 +4422,26 @@ struct TouchControlsOverlay: View {
+@@ -4300,13 +4436,26 @@ struct TouchControlsOverlay: View {
  
      var body: some View {
          GeometryReader { geo in
@@ -694,7 +708,7 @@ index 0c85315..867e69d 100644
                  // The library between sessions (the window came up for a start that did not
                  // happen) draws nothing over the library's own screens.
                  if landscape && !(library.enabled && !session && !m.editing) {
-@@ -4340,10 +4475,6 @@ struct TouchControlsOverlay: View {
+@@ -4340,10 +4489,6 @@ struct TouchControlsOverlay: View {
              .onChange(of: m.editing) { _, _ in configureGamepad(landscape: landscape) }
              .onChange(of: library.blocksGameplayTouch) { _, _ in configureGamepad(landscape: landscape) }
              .onDisappear { GamepadInput.shared.configureTouch(controls: []); TouchMouseGate.padOverlay = false }
@@ -1086,10 +1100,10 @@ index 0000000..92a8cad
 +}
 diff --git a/app/Madeira/DarkestPort.swift b/app/Madeira/DarkestPort.swift
 new file mode 100644
-index 0000000..260cf54
+index 0000000..c010560
 --- /dev/null
 +++ b/app/Madeira/DarkestPort.swift
-@@ -0,0 +1,323 @@
+@@ -0,0 +1,496 @@
 +import Foundation
 +import SwiftUI
 +import UIKit
@@ -1272,6 +1286,45 @@ index 0000000..260cf54
 +        entry?.relativePath.hasPrefix(driveName + "/") == true
 +    }
 +
++    static func mountWorkshopMods(steamApps: URL?) throws {
++        let fm = FileManager.default
++        let linkPrefix = "steam-workshop-"
++        var wanted: [String: URL] = [:]
++        if let steamApps {
++            let id = DarkestWorkshop.appID
++            try DarkestWorkshop.requireSafePath(SteamWorkshopRecord.url(appID: id, steamApps: steamApps), under: steamApps)
++            let record = SteamWorkshopRecord.read(appID: id, steamApps: steamApps)
++            for item in record.installed.keys.sorted() {
++                let folder = SteamWorkshopRecord.itemFolder(appID: id, itemID: item, steamApps: steamApps)
++                try DarkestWorkshop.requireSafePath(folder, under: steamApps)
++                if let content = DarkestWorkshop.modFolder(in: folder) {
++                    wanted[linkPrefix + String(item)] = content
++                }
++            }
++        }
++        let links = try fm.contentsOfDirectory(at: mods, includingPropertiesForKeys: nil)
++        for link in links {
++            let name = link.lastPathComponent
++            guard name.hasPrefix(linkPrefix),
++                  UInt64(name.dropFirst(linkPrefix.count)) != nil,
++                  let target = try? fm.destinationOfSymbolicLink(atPath: link.path),
++                  target.hasPrefix("../steam-workshop/") else { continue }
++            if let content = wanted[name], link.resolvingSymlinksInPath().path == content.resolvingSymlinksInPath().path {
++                wanted[name] = nil
++            } else {
++                try fm.removeItem(at: link)
++            }
++        }
++        for (name, content) in wanted {
++            let link = mods.appendingPathComponent(name)
++            if fm.fileExists(atPath: link.path) || (try? fm.destinationOfSymbolicLink(atPath: link.path)) != nil {
++                LogStore.shared.log("[dd-workshop] leaving existing local mod \(name)")
++                continue
++            }
++            try mount(link, to: content, migrate: false)
++        }
++    }
++
 +    static func bufferUploadRegistry(_ text: String, now: Int) -> (text: String, changed: Int) {
 +        let key = #"Software\Wine\AppDefaults\darkest.exe\OpenGL"#
 +        let name = "DisabledExtensions"
@@ -1324,11 +1377,79 @@ index 0000000..260cf54
 +    }
 +}
 +
++enum DarkestWorkshop {
++    static let appID: UInt32 = 262060
++    static let preference = "ddSteamWorkshop"
++    static var enabled: Bool { UserDefaults.standard.bool(forKey: preference) }
++
++    static func steamApps(accountID: UInt64) -> URL? {
++        var path = DarkestPort.root
++        for component in ["steam-workshop", String(accountID), "steamapps"] {
++            path.appendPathComponent(component, isDirectory: true)
++            if (try? FileManager.default.destinationOfSymbolicLink(atPath: path.path)) != nil { return nil }
++        }
++        return path
++    }
++
++    static func requireSafePath(_ path: URL, under root: URL) throws {
++        let rootPath = root.standardizedFileURL.path
++        var candidate = path.standardizedFileURL
++        guard candidate.path.hasPrefix(rootPath + "/") else {
++            throw DarkestPort.Failure("无效的创意工坊文件路径。")
++        }
++        let fm = FileManager.default
++        while candidate.path != rootPath {
++            if (try? fm.destinationOfSymbolicLink(atPath: candidate.path)) != nil {
++                throw DarkestPort.Failure("创意工坊目录包含链接，请恢复为普通目录后重试。")
++            }
++            candidate.deleteLastPathComponent()
++        }
++    }
++
++    static func publish(_ staging: URL, to folder: URL) throws {
++        guard modFolder(in: staging) != nil else {
++            throw DarkestPort.Failure("此工坊物品缺少可直接导入的 project.xml。")
++        }
++        let fm = FileManager.default
++        try fm.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
++        if fm.fileExists(atPath: folder.path) {
++            _ = try fm.replaceItemAt(folder, withItemAt: staging)
++        } else {
++            try fm.moveItem(at: staging, to: folder)
++        }
++    }
++
++    /// The game discovers a downloaded project in the item root or a single
++    /// top-level project folder. A partial download never becomes a game mod.
++    static func modFolder(in item: URL) -> URL? {
++        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
++        let fm = FileManager.default
++        func children(_ url: URL) -> [URL]? {
++            guard let attributes = try? url.resourceValues(forKeys: keys),
++                  attributes.isDirectory == true, attributes.isSymbolicLink == false else { return nil }
++            return try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: Array(keys), options: .skipsHiddenFiles)
++        }
++        func hasProject(_ files: [URL]) -> Bool {
++            files.contains {
++                guard $0.lastPathComponent.lowercased() == "project.xml",
++                      let attributes = try? $0.resourceValues(forKeys: keys) else { return false }
++                return attributes.isRegularFile == true && attributes.isSymbolicLink == false
++            }
++        }
++        guard let files = children(item) else { return nil }
++        if hasProject(files) { return item }
++        let projects = files.filter { children($0).map(hasProject) == true }
++        return projects.count == 1 ? projects[0] : nil
++    }
++}
++
 +struct DarkestLaunchView: View {
 +    let play: (URL, String) -> Void
 +    let enableJIT: () -> Void
 +    @ObservedObject private var jit = JITCoordinator.shared
 +    @ObservedObject private var library = LibraryModel.shared
++    @ObservedObject private var steam = SteamOwnedLibrary.shared
++    @AppStorage(DarkestWorkshop.preference) private var useWorkshop = false
 +    @AppStorage("ddExecutable") private var selected = ""
 +    @AppStorage("ddArguments") private var arguments = ""
 +    @State private var executable: URL?
@@ -1390,8 +1511,26 @@ index 0000000..260cf54
 +            Section("Mod 与存档") {
 +                Text("将每个解压后的 PC 数据 Mod 文件夹放进 DarkestDungeon/mods，结束当前会话后重新启动游戏。存档在 DarkestDungeon/saves，删除应用前请通过「文件」备份。")
 +            }
++            Section {
++                Toggle("接入 Steam 创意工坊", isOn: $useWorkshop)
++                    .disabled(!SteamOwnedLibrary.workshopEnabled || !SteamSignIn.isEnabled)
++                if useWorkshop {
++                    NavigationLink {
++                        DarkestWorkshopView()
++                    } label: {
++                        Label("打开创意工坊", systemImage: "square.stack.3d.up")
++                    }
++                }
++            } footer: {
++                Text("接入需要拥有正版《暗黑地牢》的 Steam 账号。关闭后可以直接使用本地 Mod 或整合包。")
++            }
 +        }
 +        .onAppear(perform: scan)
++        .onAppear { if useWorkshop { steam.reconcileSession() } }
++        .task(id: useWorkshop) {
++            if useWorkshop { steam.start(); steam.reconcileSession() }
++            else { steam.disconnectDarkestWorkshop() }
++        }
 +        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in scan() }
 +        .fileImporter(isPresented: $showFiles, allowedContentTypes: [UTType(filenameExtension: "exe") ?? .data]) { result in
 +            do {
@@ -1411,6 +1550,54 @@ index 0000000..260cf54
 +        } message: {
 +            Text("当前签名未授予 Increased Memory Limit，游戏可能因内存不足退出。可以用支持该权限的侧载工具覆盖签名安装。")
 +        }
++    }
++}
++
++private struct DarkestWorkshopView: View {
++    @ObservedObject private var steam = SteamOwnedLibrary.shared
++    @State private var showSignIn = false
++    @State private var checking = false
++    @State private var problem: String?
++
++    var body: some View {
++        Form {
++            Section {
++                if steam.signedIn {
++                    if let name = SteamSignIn.accountName { LabeledContent("Steam 账号", value: name) }
++                    if checking { ProgressView("正在验证游戏许可…") }
++                    else if steam.darkestWorkshopSteamApps == nil {
++                        Button("验证游戏许可") { Task { await verify() } }
++                    } else {
++                        Label("已验证游戏许可", systemImage: "checkmark.circle").foregroundStyle(.green)
++                    }
++                    Button("退出 Steam 登录", role: .destructive) { SteamSignIn.signOut() }
++                } else {
++                    Button("登录 Steam") { showSignIn = true }
++                }
++                if let problem { Text(problem).foregroundStyle(.secondary) }
++            } footer: {
++                Text("需要拥有正版《暗黑地牢》的 Steam 账号。")
++            }
++            if steam.darkestWorkshopSteamApps != nil {
++                SteamWorkshopSections(appID: DarkestWorkshop.appID, title: "暗黑地牢")
++            }
++        }
++        .navigationTitle("Steam 创意工坊")
++        .task(id: SteamSignIn.accountName) {
++            problem = nil
++            if steam.signedIn { await verify() }
++        }
++        .sheet(isPresented: $showSignIn) { SteamSignInView() }
++    }
++
++    private func verify() async {
++        guard !checking else { return }
++        checking = true
++        problem = nil
++        defer { checking = false }
++        do { try await steam.authorizeDarkestWorkshop() }
++        catch is CancellationError {}
++        catch { if !Task.isCancelled { problem = SteamSignIn.message(error) } }
 +    }
 +}
 diff --git a/app/Madeira/Info.plist b/app/Madeira/Info.plist
@@ -1600,6 +1787,258 @@ index db4248b..b224c5a 100644
              .sorted {
                  let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                  let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+diff --git a/app/Madeira/SteamOwnedLibrary.swift b/app/Madeira/SteamOwnedLibrary.swift
+index 4dd6b07..4a75a8e 100644
+--- a/app/Madeira/SteamOwnedLibrary.swift
++++ b/app/Madeira/SteamOwnedLibrary.swift
+@@ -409,6 +409,9 @@ final class SteamOwnedLibrary: ObservableObject {
+     /// Sign-in was stored or removed (SteamSignIn.didChange).
+     private func signInChanged() {
+         let now = SteamSignIn.isSignedIn
++        if darkestWorkshopAccount?.name != SteamSignIn.accountName {
++            disconnectDarkestWorkshop()
++        }
+         guard now != signedIn || (now && Self.accountKey(SteamSignIn.accountName) != cachedAccount) else { return }
+         signedIn = now
+         if !now {
+@@ -581,6 +584,38 @@ final class SteamOwnedLibrary: ObservableObject {
+ 
+     // MARK: Steam Workshop (docs/STEAM_WORKSHOP.md)
+ 
++    @Published private var darkestWorkshopAccount: (name: String, id: UInt64)?
++
++    var darkestWorkshopSteamApps: URL? {
++        guard DarkestWorkshop.enabled, Self.workshopEnabled,
++              let account = darkestWorkshopAccount, account.name == SteamSignIn.accountName else { return nil }
++        return DarkestWorkshop.steamApps(accountID: account.id)
++    }
++
++    func disconnectDarkestWorkshop() {
++        guard darkestWorkshopAccount != nil else { return }
++        darkestWorkshopAccount = nil
++        SteamWorkshopModel.shared.clearDarkestAccount()
++    }
++
++    func authorizeDarkestWorkshop() async throws {
++        guard DarkestWorkshop.enabled, Self.workshopEnabled, workshopReady,
++              let name = SteamSignIn.accountName else {
++            throw DarkestPort.Failure("请先登录拥有《暗黑地牢》的 Steam 账号。")
++        }
++        if darkestWorkshopSteamApps != nil { return }
++        try await session.ensureConnected()
++        let steamID = session.steamID
++        guard steamID != 0, session.accountName == name else { throw SteamError.disconnected }
++        let packages = try await session.awaitPersonalLicenseList()
++        let ownsGame = try await fetcher.includesApp(DarkestWorkshop.appID, in: packages)
++        try Task.checkCancellation()
++        guard DarkestWorkshop.enabled, workshopReady, name == SteamSignIn.accountName,
++              steamID == session.steamID else { throw SteamError.disconnected }
++        guard ownsGame else { throw DarkestPort.Failure("Steam 未返回此账号持有《暗黑地牢》的许可。请换用拥有正版游戏的账号。") }
++        darkestWorkshopAccount = (name, steamID)
++    }
++
+     /// Off with `env.MADEIRA_STEAM_WORKSHOP = 0`: no Workshop page or area.
+     static var workshopEnabled: Bool { enabled && SteamSignIn.flag("MADEIRA_STEAM_WORKSHOP", default: true) }
+     /// Workshop calls use the app's own connection: signed in, and no game
+diff --git a/app/Madeira/SteamWorkshop.swift b/app/Madeira/SteamWorkshop.swift
+index f23fbd1..1f60224 100644
+--- a/app/Madeira/SteamWorkshop.swift
++++ b/app/Madeira/SteamWorkshop.swift
+@@ -41,18 +41,44 @@ final class SteamWorkshopModel: ObservableObject {
+ 
+     /// The Steam library folder the game is installed in: its items go beside it.
+     func steamApps(_ appID: UInt32) -> URL? {
++        if appID == DarkestWorkshop.appID { return steam.darkestWorkshopSteamApps }
+         guard let game = SteamGamesModel.shared.games.first(where: { $0.id == Int(appID) }) else { return nil }
+         return SteamOwnedLibrary.drive.appendingPathComponent(game.library, isDirectory: true)
+     }
+ 
++    private func checkDarkestAccount(_ appID: UInt32) throws {
++        if appID == DarkestWorkshop.appID && steamApps(appID) == nil {
++            throw DarkestPort.Failure("请先验证拥有《暗黑地牢》的 Steam 账号。")
++        }
++    }
++
++    func clearDarkestAccount() {
++        stopForSession()
++        let id = DarkestWorkshop.appID
++        let knownIDs = (subscribed[id] ?? []).map(\.id) + (unsubscribedInstalled[id] ?? []).map(\.id)
++        for item in knownIDs { jobs[item] = nil }
++        subscribed[id] = nil
++        unsubscribedInstalled[id] = nil
++        records[id] = nil
++        error = nil
++    }
++
++    var downloadsInProgress: Bool { worker != nil }
++
+     func record(_ appID: UInt32) -> SteamWorkshopRecord { records[appID] ?? SteamWorkshopRecord(appID: appID) }
+ 
+     /// Reads the item record again (off the main thread).
+     func reloadRecord(_ appID: UInt32) async {
+         guard let steamApps = steamApps(appID) else { records[appID] = nil; return }
+-        records[appID] = await Task.detached(priority: .utility) {
++        if appID == DarkestWorkshop.appID,
++           (try? DarkestWorkshop.requireSafePath(SteamWorkshopRecord.url(appID: appID, steamApps: steamApps), under: steamApps)) == nil {
++            records[appID] = nil
++            return
++        }
++        let loaded = await Task.detached(priority: .utility) {
+             SteamWorkshopRecord.read(appID: appID, steamApps: steamApps)
+         }.value
++        if self.steamApps(appID) == steamApps { records[appID] = loaded }
+     }
+ 
+     func isOnDisk(_ item: SteamWorkshopItem, appID: UInt32) -> Bool {
+@@ -72,6 +98,8 @@ final class SteamWorkshopModel: ObservableObject {
+     func refresh(_ appID: UInt32) async {
+         await reloadRecord(appID)
+         guard steam.workshopReady, !loading.contains(appID) else { return }
++        let location = steamApps(appID)
++        if appID == DarkestWorkshop.appID && location == nil { return }
+         loading.insert(appID)
+         defer { loading.remove(appID) }
+         do {
+@@ -88,6 +116,7 @@ final class SteamWorkshopModel: ObservableObject {
+                 if result.items.count < Int(SteamWorkshopRequests.subscribedPageSize) || items.count >= result.total { break }
+                 page += 1
+             }
++            if appID == DarkestWorkshop.appID && steamApps(appID) != location { return }
+             subscribed[appID] = items
+             let subscribedIDs = Set(items.map(\.id))
+             let others = record(appID).installed.keys.filter { !subscribedIDs.contains($0) }.sorted()
+@@ -98,6 +127,7 @@ final class SteamWorkshopModel: ObservableObject {
+                     SteamWorkshopRequests.details(appID: appID, ids: Array(others))
+                 }
+                 let found = (try? SteamWorkshopRequests.page(response.body, itemsField: 1, totalField: nil).items) ?? []
++                if appID == DarkestWorkshop.appID && steamApps(appID) != location { return }
+                 unsubscribedInstalled[appID] = others.map { id in found.first { $0.id == id } ?? SteamWorkshopItem(id: id, appID: appID, title: "Item \(id)") }
+             }
+             SteamLog.event("[steam-workshop] app=\(appID) subscribed=\(items.count) installed=\(record(appID).installed.count) pending=\(pending(appID).count)")
+@@ -108,6 +138,7 @@ final class SteamWorkshopModel: ObservableObject {
+ 
+     /// One page of the game's Workshop.
+     func browse(_ appID: UInt32, order: SteamWorkshopRequests.Order, text: String, page: UInt32) async throws -> SteamWorkshopPage {
++        try checkDarkestAccount(appID)
+         let response = try await steam.workshopCall(.workshopQueryFiles) { _ in
+             SteamWorkshopRequests.query(appID: appID, order: order, text: text, page: page)
+         }
+@@ -124,14 +155,18 @@ final class SteamWorkshopModel: ObservableObject {
+     /// Subscribes on Steam (as the Workshop's Subscribe button does) and
+     /// downloads the item.
+     func subscribe(_ item: SteamWorkshopItem, appID: UInt32) async {
++        guard appID != DarkestWorkshop.appID || item.appID == appID else { return }
+         guard !changing.contains(item.id) else { return }
+         changing.insert(item.id)
+         defer { changing.remove(item.id) }
+         do {
++            try checkDarkestAccount(appID)
++            let location = steamApps(appID)
+             let response = try await steam.workshopCall(.workshopSubscribe) { _ in
+                 SteamWorkshopRequests.subscription(itemID: item.id, appID: appID)
+             }
+             try Self.check(response.eresult)
++            if appID == DarkestWorkshop.appID && steamApps(appID) != location { return }
+             SteamLog.event("[steam-workshop] subscribed app=\(appID) item=\(item.id)")
+             if !isSubscribed(item, appID: appID) { subscribed[appID, default: []].insert(item, at: 0) }
+             unsubscribedInstalled[appID]?.removeAll { $0.id == item.id }
+@@ -147,10 +182,13 @@ final class SteamWorkshopModel: ObservableObject {
+         changing.insert(item.id)
+         defer { changing.remove(item.id) }
+         do {
++            try checkDarkestAccount(appID)
++            let location = steamApps(appID)
+             let response = try await steam.workshopCall(.workshopUnsubscribe) { _ in
+                 SteamWorkshopRequests.subscription(itemID: item.id, appID: appID)
+             }
+             try Self.check(response.eresult)
++            if appID == DarkestWorkshop.appID && steamApps(appID) != location { return }
+             SteamLog.event("[steam-workshop] unsubscribed app=\(appID) item=\(item.id) remove=\(remove ? 1 : 0)")
+             subscribed[appID]?.removeAll { $0.id == item.id }
+             if remove {
+@@ -168,9 +206,16 @@ final class SteamWorkshopModel: ObservableObject {
+         guard let steamApps = steamApps(appID) else { return }
+         cancel(item.id)
+         do {
++            let folder = SteamWorkshopRecord.itemFolder(appID: appID, itemID: item.id, steamApps: steamApps)
++            let journal = SteamWorkshopRecord.journalFolder(appID: appID, itemID: item.id, steamApps: steamApps)
++            if appID == DarkestWorkshop.appID {
++                for path in [folder, journal, SteamWorkshopRecord.url(appID: appID, steamApps: steamApps)] {
++                    try DarkestWorkshop.requireSafePath(path, under: steamApps)
++                }
++            }
+             try await Task.detached(priority: .userInitiated) {
+-                try? FileManager.default.removeItem(at: SteamWorkshopRecord.itemFolder(appID: appID, itemID: item.id, steamApps: steamApps))
+-                try? FileManager.default.removeItem(at: SteamWorkshopRecord.journalFolder(appID: appID, itemID: item.id, steamApps: steamApps))
++                try? FileManager.default.removeItem(at: folder)
++                try? FileManager.default.removeItem(at: journal)
+                 var record = SteamWorkshopRecord.read(appID: appID, steamApps: steamApps)
+                 guard record.entries[item.id] != nil else { return }
+                 record.entries[item.id] = nil
+@@ -188,6 +233,7 @@ final class SteamWorkshopModel: ObservableObject {
+ 
+     func download(_ item: SteamWorkshopItem, appID: UInt32) {
+         guard item.downloadable, steamApps(appID) != nil else { return }
++        guard appID != DarkestWorkshop.appID || item.appID == appID else { return }
+         if case .active = jobs[item.id] { return }
+         if jobs[item.id] == .queued { return }
+         var item = item
+@@ -238,25 +284,37 @@ final class SteamWorkshopModel: ObservableObject {
+         guard let steamApps = steamApps(appID) else { jobs[item.id] = nil; return }
+         jobs[item.id] = .active(SteamDownloadProgress())
+         let folder = SteamWorkshopRecord.itemFolder(appID: appID, itemID: item.id, steamApps: steamApps)
+-        let journal = SteamWorkshopRecord.journalFolder(appID: appID, itemID: item.id, steamApps: steamApps)
+-        let previous = SteamWorkshopRecord.read(appID: appID, steamApps: steamApps).entries[item.id]
++        let darkest = appID == DarkestWorkshop.appID
++        let journalRoot = SteamWorkshopRecord.journalFolder(appID: appID, itemID: item.id, steamApps: steamApps)
++        let journal = darkest ? journalRoot.appendingPathComponent("journal-\(item.content)-\(item.timeUpdated)") : journalRoot
++        let downloadFolder = darkest ? journalRoot.appendingPathComponent("files-\(item.content)-\(item.timeUpdated)") : folder
+         do {
++            if darkest {
++                for path in [journal, downloadFolder, folder, SteamWorkshopRecord.url(appID: appID, steamApps: steamApps)] {
++                    try DarkestWorkshop.requireSafePath(path, under: steamApps)
++                }
++            }
+             // A new version replaces the item's files, as Valve's client does.
+-            if let previous, previous.installed, previous.manifest != item.content || item.content == 0 {
++            if !darkest, let previous = SteamWorkshopRecord.read(appID: appID, steamApps: steamApps).entries[item.id],
++               previous.installed, previous.manifest != item.content || item.content == 0 {
+                 try? FileManager.default.removeItem(at: folder)
+             }
+             let size: UInt64
+             if item.content != 0 && item.fileURL.isEmpty {
+                 size = try await steam.downloadWorkshopItem(appID: appID, itemID: item.id, manifestGID: item.content,
+-                                                            into: folder, journalDir: journal) { [weak self] progress in
++                                                            into: downloadFolder, journalDir: journal) { [weak self] progress in
+                     Task { @MainActor in
+                         if case .active = self?.jobs[item.id] { self?.jobs[item.id] = .active(progress) }
+                     }
+                 }
+             } else {
+-                size = try await Self.downloadFile(item, into: folder)
++                size = try await Self.downloadFile(item, into: downloadFolder)
+             }
+             try Task.checkCancellation()
++            if darkest {
++                guard steam.darkestWorkshopSteamApps == steamApps else { throw CancellationError() }
++                try DarkestWorkshop.publish(downloadFolder, to: folder)
++            }
+             let accountID = steam.workshopAccountID
+             try await Task.detached(priority: .userInitiated) {
+                 var record = SteamWorkshopRecord.read(appID: appID, steamApps: steamApps)
+@@ -437,7 +495,11 @@ struct SteamWorkshopSections: View {
+                 Link(destination: url) { Label("Open the Workshop in Safari", systemImage: "safari") }
+             }
+         } footer: {
+-            Text("Items download from Steam with your account into Steam's Workshop folder beside the game, so the game finds them when it starts through Madeira Dock. Subscriptions are your Steam account's, the same as on a PC.")
++            if appID == DarkestWorkshop.appID {
++                Text("订阅会同步到你的 Steam 账号。下载完成后，启动游戏并在战役的 Mod 列表里启用。关闭工坊接入后，可以继续使用手动导入的 Mod。")
++            } else {
++                Text("Items download from Steam with your account into Steam's Workshop folder beside the game, so the game finds them when it starts through Madeira Dock. Subscriptions are your Steam account's, the same as on a PC.")
++            }
+         }
+         .task(id: "\(appID) \(steam.workshopReady) \(installed)") { await model.refresh(appID) }
+         .alert("Steam Workshop", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
 diff --git a/app/Madeira/StikJITHelper.swift b/app/Madeira/StikJITHelper.swift
 index 70fbc8f..83bfd19 100644
 --- a/app/Madeira/StikJITHelper.swift
@@ -1618,6 +2057,68 @@ index 70fbc8f..83bfd19 100644
          return try? Data(contentsOf: url)
      }
  
+diff --git a/app/Madeira/SwiftSteam/Core/SteamSession.swift b/app/Madeira/SwiftSteam/Core/SteamSession.swift
+index e99a09b..fbb1a38 100644
+--- a/app/Madeira/SwiftSteam/Core/SteamSession.swift
++++ b/app/Madeira/SwiftSteam/Core/SteamSession.swift
+@@ -48,6 +48,7 @@ class SteamSession {
+     }
+     private var pendingPICSJobs: [UInt64: PICSAccumulator] = [:]
+     private let licenseListBox = LicenseListBox()
++    private let personalLicenseListBox = LicenseListBox()
+ 
+     /// SteamID used for pre-logon messages.
+     /// Universe=Public(1), Type=Individual(1), Instance=Desktop(1), AccountID=0
+@@ -80,6 +81,7 @@ class SteamSession {
+             // Capture the license list Steam pushes right after logon.
+             // Registered before connecting so the handler can never miss it.
+             licenseListBox.reset()
++            personalLicenseListBox.reset()
+             registerHandler(for: .clientLicenseList) { [weak self] message in
+                 guard let self else { return }
+                 do {
+@@ -87,6 +89,12 @@ class SteamSession {
+                     let packageIDs = list.licenses.map { $0.packageID }
+                     SteamLog.trace("ClientLicenseList: parsed \(packageIDs.count) packages (body \(message.body.count)B, eresult=\(list.eresult))")
+                     self.licenseListBox.set(packageIDs)
++                    let accountID = UInt32(truncatingIfNeeded: self.steamID != 0 ? self.steamID : message.header.steamid)
++                    if list.eresult == 1 {
++                        self.personalLicenseListBox.set(list.licenses.filter {
++                            $0.ownerID == 0 || $0.ownerID == accountID
++                        }.map(\.packageID))
++                    }
+                 } catch {
+                     SteamLog.trace("ClientLicenseList deserialize FAILED (body \(message.body.count)B): \(error)")
+                 }
+@@ -177,6 +185,10 @@ class SteamSession {
+         try await licenseListBox.value(timeout: timeout)
+     }
+ 
++    func awaitPersonalLicenseList(timeout: TimeInterval = 15) async throws -> [UInt32] {
++        try await personalLicenseListBox.value(timeout: timeout)
++    }
++
+     /// Reset the idle disconnect timer — called after each activity
+     private func resetIdleTimer() {
+         idleDisconnectTask?.cancel()
+diff --git a/app/Madeira/SwiftSteam/Library/SteamLibraryFetcher.swift b/app/Madeira/SwiftSteam/Library/SteamLibraryFetcher.swift
+index fe5d407..5710daa 100644
+--- a/app/Madeira/SwiftSteam/Library/SteamLibraryFetcher.swift
++++ b/app/Madeira/SwiftSteam/Library/SteamLibraryFetcher.swift
+@@ -55,6 +55,13 @@ class SteamLibraryFetcher {
+     /// The DLC apps of the account's licenses, from the last fetchOwnedApps.
+     private(set) var ownedDLC: [SteamAppInfo] = []
+ 
++    func includesApp(_ appID: UInt32, in packages: [UInt32]) async throws -> Bool {
++        let packageIDs = Set(packages).sorted()
++        guard !packageIDs.isEmpty else { return false }
++        let tokens = try await fetchPICSAccessTokens(packageIDs: packageIDs)
++        return try await fetchAppIDsFromPackages(packageIDs: packageIDs, tokens: tokens).contains(appID)
++    }
++
+     /// Depot IDs included in the account's licenses, from the same package
+     /// info the library uses (`depotids`). The installer consults it only when
+     /// Steam refuses a depot key, to leave out a depot the account does not
 diff --git a/app/Madeira/WineProcessBridge.m b/app/Madeira/WineProcessBridge.m
 index d528ab5..1ed81de 100644
 --- a/app/Madeira/WineProcessBridge.m
@@ -2062,10 +2563,10 @@ index 0000000..8268735
 +     {
 diff --git a/tests/host/check-darkest-hud.py b/tests/host/check-darkest-hud.py
 new file mode 100644
-index 0000000..631c7e5
+index 0000000..b108638
 --- /dev/null
 +++ b/tests/host/check-darkest-hud.py
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,185 @@
 +#!/usr/bin/env python3
 +"""Run the Darkest HUD and launch registry checks without UIKit or a game session."""
 +from pathlib import Path
@@ -2082,6 +2583,12 @@ index 0000000..631c7e5
 +port_source = (root / "app/Madeira/DarkestPort.swift").read_text(encoding="utf-8")
 +buffer_profile = port_source[port_source.index("    static func bufferUploadRegistry("):
 +                             port_source.index("    static func configureGraphics(")]
++mount = port_source[port_source.index("    private static func mount("):
++                    port_source.index("    static func prepare(")]
++mount_workshop = port_source[port_source.index("    static func mountWorkshopMods("):
++                             port_source.index("    static func bufferUploadRegistry(")]
++workshop = port_source[port_source.index("enum DarkestWorkshop {"):
++                       port_source.index("struct DarkestLaunchView:")]
 +registry_source = (root / "app/Madeira/DockInstallers.swift").read_text(encoding="utf-8")
 +registry = registry_source[registry_source.index("struct SteamInstallValue:"):
 +                           registry_source.index("    /// Writes the values into the prefix's system.reg")]
@@ -2096,12 +2603,31 @@ index 0000000..631c7e5
 +
 +enum DarkestPort {
 +    static let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
++    static let documents = root.deletingLastPathComponent()
++    static let mods = root.appendingPathComponent("mods")
 +    static func makeFolders() throws {}
++    struct Failure: LocalizedError {
++        let errorDescription: String?
++        init(_ message: String) { errorDescription = message }
++    }
++    // mount implementations are appended below.
++'''
++
++workshop_stubs = r'''
++struct SteamWorkshopRecord {
++    var installed: [UInt64: Bool] = [11: true, 22: true]
++    static func read(appID: UInt32, steamApps: URL) -> Self { .init() }
++    static func url(appID: UInt32, steamApps: URL) -> URL {
++        steamApps.appendingPathComponent("workshop/appworkshop_\(appID).acf")
++    }
++    static func itemFolder(appID: UInt32, itemID: UInt64, steamApps: URL) -> URL {
++        steamApps.appendingPathComponent("workshop/content/\(appID)/\(itemID)")
++    }
 +}
 +struct LogStore {
 +    enum Level { case error }
 +    static let shared = LogStore()
-+    func log(_ message: String, level: Level) { fatalError(message) }
++    func log(_ message: String, level: Level? = nil) { if let _ = level { fatalError(message) } }
 +}
 +struct UIImpactFeedbackGenerator {
 +    enum Style { case light }
@@ -2190,11 +2716,39 @@ index 0000000..631c7e5
 +precondition(merged.text.contains(#""DisabledExtensions"="GL_ARB_buffer_storage GL_ARB_map_buffer_range""#))
 +precondition(DarkestRegistry.bufferUploadRegistry(merged.text, now: 1700000002).changed == 0)
 +print("Darkest GL upload compatibility applies only to Darkest.exe and merges existing settings")
++
++let fm = FileManager.default
++let storage = DarkestWorkshop.steamApps(accountID: 76561198000000000)!
++let mod = SteamWorkshopRecord.itemFolder(appID: DarkestWorkshop.appID, itemID: 11, steamApps: storage)
++let partial = SteamWorkshopRecord.itemFolder(appID: DarkestWorkshop.appID, itemID: 22, steamApps: storage)
++let nested = mod.appendingPathComponent("My Workshop Mod")
++let local = DarkestPort.mods.appendingPathComponent("My Local Mod")
++for folder in [nested, partial, local] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
++try Data("<project/>".utf8).write(to: nested.appendingPathComponent("Project.xml"))
++try Data("<project/>".utf8).write(to: local.appendingPathComponent("project.xml"))
++try DarkestPort.mountWorkshopMods(steamApps: storage)
++let link = DarkestPort.mods.appendingPathComponent("steam-workshop-11")
++precondition(link.resolvingSymlinksInPath().path == nested.resolvingSymlinksInPath().path)
++precondition(!fm.fileExists(atPath: DarkestPort.mods.appendingPathComponent("steam-workshop-22").path))
++try DarkestPort.mountWorkshopMods(steamApps: storage)
++try DarkestPort.mountWorkshopMods(steamApps: nil)
++precondition(!fm.fileExists(atPath: link.path))
++precondition(fm.fileExists(atPath: nested.appendingPathComponent("Project.xml").path))
++precondition(fm.fileExists(atPath: local.appendingPathComponent("project.xml").path))
++let anotherAccount = DarkestWorkshop.steamApps(accountID: 76561198000000001)!
++precondition(anotherAccount != storage)
++try fm.createSymbolicLink(at: partial.appendingPathComponent("outside"), withDestinationURL: local)
++do {
++    try DarkestWorkshop.requireSafePath(partial.appendingPathComponent("outside/project.xml"), under: storage)
++    fatalError("A Workshop item destination followed a symlink")
++} catch is DarkestPort.Failure {}
++print("Darkest Workshop mounts only completed projects and preserves local mods when turned off")
 +'''
 +
 +with tempfile.TemporaryDirectory(prefix="darkest-hud-") as directory:
 +    main = Path(directory) / "main.swift"
-+    assembled = "\n".join([harness, model, "enum DarkestRegistry {", buffer_profile, "}",
++    assembled = "\n".join([harness, mount, mount_workshop, "}", workshop_stubs, workshop, model,
++                           "enum DarkestRegistry {", buffer_profile, "}",
 +                           "enum SteamInstallScripts {", keys, "}", registry, "}", checks])
 +    main.write_text(assembled, encoding="utf-8")
 +    subprocess.run([os.environ.get("SWIFT", "swift"), str(main), directory], check=True)
