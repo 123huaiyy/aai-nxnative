@@ -37893,7 +37893,7 @@ index 0000000..3126c3c
 +  "info" : { "author" : "xcode", "version" : 1 }
 +}
 diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
-index 0c85315..d2ebb79 100644
+index 0c85315..dd49c5c 100644
 --- a/app/Madeira/ContentView.swift
 +++ b/app/Madeira/ContentView.swift
 @@ -235,8 +235,16 @@ final class MetalBackedView: UIView {
@@ -37927,7 +37927,15 @@ index 0c85315..d2ebb79 100644
          MetalBackedView.keyboardTarget = self  // keyboard button targets the live view
          // SwiftUI ancestors attach gesture recognizers that can delay or
          // cancel raw touch delivery (double-tap timing is exactly what
-@@ -356,7 +367,9 @@ final class MetalBackedView: UIView {
+@@ -329,6 +340,7 @@ final class MetalBackedView: UIView {
+     override func layoutSubviews() {
+         super.layoutSubviews()
+         if let w = window {
++            if darkestTouch, let scene = w.windowScene { TouchControlsHost.attach(to: scene) }
+             applyDisplayMode(reason: "layout")
+             let full = convert(bounds, to: w)
+             winios_set_compositor_frame(full.minX, full.minY, full.width, full.height)
+@@ -356,7 +368,9 @@ final class MetalBackedView: UIView {
          }
          let client = pointerRect()
          let g = GameSurfaceLayout.map(point: p, guest: client.size, bounds: gameRect(), mode: .stretch)
@@ -37938,7 +37946,7 @@ index 0c85315..d2ebb79 100644
      }
  
      // ==================================================================
-@@ -370,6 +383,7 @@ final class MetalBackedView: UIView {
+@@ -370,6 +384,7 @@ final class MetalBackedView: UIView {
      // the gesture resolves, so a multi-finger tap never leaves a stray click.
      // ==================================================================
      private var tmDownPoints: [ObjectIdentifier: CGPoint] = [:]
@@ -37946,7 +37954,7 @@ index 0c85315..d2ebb79 100644
      private var tmGestureDownPoint = CGPoint.zero
      private var tmPeak = 0
      private var tmResolved = false
-@@ -380,12 +394,40 @@ final class MetalBackedView: UIView {
+@@ -380,12 +395,40 @@ final class MetalBackedView: UIView {
      private var tmScrollAccum: CGFloat = 0
      private static let tmHoldDelay: TimeInterval = 0.25
      private static let tmSlop: CGFloat = 10
@@ -37988,7 +37996,7 @@ index 0c85315..d2ebb79 100644
          tmGestureDownPoint = .zero
          tmPeak = 0
          tmResolved = false
-@@ -416,42 +458,77 @@ final class MetalBackedView: UIView {
+@@ -416,42 +459,77 @@ final class MetalBackedView: UIView {
      /// left-button only, so these go through winios_pointer with ABSOLUTE.
      private func tmAbsoluteClick(down: UInt32, up: UInt32, at p: CGPoint) {
          let (x, y) = mapPoint(p)
@@ -38074,7 +38082,7 @@ index 0c85315..d2ebb79 100644
              let (mx, my) = mapPoint(avg)
              while tmScrollAccum <= -14 { tmScrollAccum += 14
                  postSurfacePointer(mx, my, F_WHEEL, data: UInt32(bitPattern: Int32(-120))) }
-@@ -472,7 +549,8 @@ final class MetalBackedView: UIView {
+@@ -472,7 +550,8 @@ final class MetalBackedView: UIView {
                  if hypot(p.x - down.x, p.y - down.y) > Self.tmSlop { tmSlopBroken = true }
                  continue
              }
@@ -38084,7 +38092,7 @@ index 0c85315..d2ebb79 100644
                  tmSlopBroken = true
                  tmCommitDrag(t)                  // button down at the ORIGINAL point
                  let (x, y) = mapPoint(p)
-@@ -482,22 +560,35 @@ final class MetalBackedView: UIView {
+@@ -482,22 +561,35 @@ final class MetalBackedView: UIView {
      }
  
      private func touchModeEnded(_ touches: Set<UITouch>, _ event: UIEvent?) {
@@ -38124,7 +38132,7 @@ index 0c85315..d2ebb79 100644
          case 2: tmAbsoluteClick(down: F_RDOWN, up: F_RUP, at: mid)
          case 3: tmAbsoluteClick(down: F_MDOWN, up: F_MUP, at: mid)
          default: break
-@@ -505,13 +596,18 @@ final class MetalBackedView: UIView {
+@@ -505,13 +597,18 @@ final class MetalBackedView: UIView {
      }
  
      private func touchModeCancelled(_ touches: Set<UITouch>) {
@@ -38144,7 +38152,7 @@ index 0c85315..d2ebb79 100644
      }
  
      // ==================================================================
-@@ -567,6 +663,17 @@ final class MetalBackedView: UIView {
+@@ -567,6 +664,17 @@ final class MetalBackedView: UIView {
          postSurfacePointer(Int32(Self.cursor.x), Int32(Self.cursor.y), flags, data: UInt32(bitPattern: data))
      }
  
@@ -38162,7 +38170,7 @@ index 0c85315..d2ebb79 100644
      private func postSurfacePointer(_ x: Int32, _ y: Int32, _ flags: UInt32, data: UInt32 = 0) {
          guard let event = HardwareInput.shared.surfacePointerEvent(x: x, y: y, flags: flags, data: data) else { return }
          winios_pointer(event.x, event.y, event.flags, event.data)
-@@ -602,7 +709,8 @@ final class MetalBackedView: UIView {
+@@ -602,7 +710,8 @@ final class MetalBackedView: UIView {
          return CGPoint(x: x / n, y: y / n)
      }
      private func activeTouches(_ event: UIEvent?) -> [UITouch] {
@@ -38172,7 +38180,7 @@ index 0c85315..d2ebb79 100644
      }
  
      // Direct touches that began while TouchMouseGate was suppressing stay
-@@ -633,7 +741,8 @@ final class MetalBackedView: UIView {
+@@ -633,7 +742,8 @@ final class MetalBackedView: UIView {
          if HardwareInput.shared.interceptTouches(touches, event, .began) { return }
          guard let touches = tmgFilter(touches, .began) else { return }
          if touchPointerMode { touchModeBegan(touches); return }
@@ -38182,7 +38190,7 @@ index 0c85315..d2ebb79 100644
              guard let t = touches.first else { return }
              let (x, y) = mapTouch(t)
              postSurfaceTouchDown(x, y)
-@@ -667,7 +776,7 @@ final class MetalBackedView: UIView {
+@@ -667,7 +777,7 @@ final class MetalBackedView: UIView {
                    !self.movedBeyondSlop, !self.twoFingerActive,
                    // ml643: in mouse-look the finger is the CAMERA, not a pointer.
                    // Holding still to line up a shot must not press the mouse.
@@ -38191,7 +38199,7 @@ index 0c85315..d2ebb79 100644
              self.dragActive = true
              self.dragTouch = t
              self.postPointer(self.F_LDOWN)
-@@ -680,7 +789,7 @@ final class MetalBackedView: UIView {
+@@ -680,7 +790,7 @@ final class MetalBackedView: UIView {
          if HardwareInput.shared.interceptTouches(touches, event, .moved) { return }
          guard let touches = tmgFilter(touches, .moved) else { return }
          if touchPointerMode { touchModeMoved(touches, event); return }
@@ -38200,7 +38208,7 @@ index 0c85315..d2ebb79 100644
              guard let t = touches.first else { return }
              let (x, y) = mapTouch(t)
              postSurfaceTouchMove(x, y)
-@@ -735,7 +844,7 @@ final class MetalBackedView: UIView {
+@@ -735,7 +845,7 @@ final class MetalBackedView: UIView {
           * slides left, so a target to the RIGHT of the crosshair is pulled onto it
           * by dragging RIGHT. That is the same sign as a mouse. Negate both terms
           * for content-drag (finger-follows-world) feel. */
@@ -38209,7 +38217,7 @@ index 0c85315..d2ebb79 100644
              let sens = CGFloat(InputSettings.shared.sensRel)
              relCarryX += dx * sens
              relCarryY += dy * sens
-@@ -762,7 +871,7 @@ final class MetalBackedView: UIView {
+@@ -762,7 +872,7 @@ final class MetalBackedView: UIView {
          if HardwareInput.shared.interceptTouches(touches, event, .ended) { return }
          guard let touches = tmgFilter(touches, .ended) else { return }
          if touchPointerMode { touchModeEnded(touches, event); return }
@@ -38218,7 +38226,7 @@ index 0c85315..d2ebb79 100644
              guard let t = touches.first else { return }
              let (x, y) = mapTouch(t)
              postSurfaceTouchUp(x, y)
-@@ -772,9 +881,8 @@ final class MetalBackedView: UIView {
+@@ -772,9 +882,8 @@ final class MetalBackedView: UIView {
          if twoFingerActive {
              if activeTouches(event).isEmpty {
                  if !twoFingerMoved && now - twoFingerStartTime < 0.40
@@ -38230,7 +38238,7 @@ index 0c85315..d2ebb79 100644
                  }
                  twoFingerActive = false
              }
-@@ -795,10 +903,10 @@ final class MetalBackedView: UIView {
+@@ -795,10 +904,10 @@ final class MetalBackedView: UIView {
          // stationary release before the 0.5s drag threshold = click.
          // ml643: NOT in relative mode — every small aim adjustment would fire the
          // weapon. Left/right click are on-screen buttons there instead.
@@ -38244,7 +38252,7 @@ index 0c85315..d2ebb79 100644
          }
      }
  
-@@ -806,7 +914,7 @@ final class MetalBackedView: UIView {
+@@ -806,7 +915,7 @@ final class MetalBackedView: UIView {
          if HardwareInput.shared.interceptTouches(touches, event, .cancelled) { return }
          guard let touches = tmgFilter(touches, .cancelled) else { return }
          if touchPointerMode { touchModeCancelled(touches); return }
@@ -38253,7 +38261,7 @@ index 0c85315..d2ebb79 100644
              guard let t = touches.first else { return }
              let (x, y) = mapTouch(t)
              postSurfaceTouchUp(x, y)
-@@ -1320,18 +1428,19 @@ struct ContentView: View {
+@@ -1320,18 +1429,19 @@ struct ContentView: View {
           * two-column selection behaviour. */
          NavigationStack {
              Group {
@@ -38279,14 +38287,16 @@ index 0c85315..d2ebb79 100644
              .toolbarBackground(.regularMaterial, for: .navigationBar)
              // The library keeps a material bar only before iOS 26. From iOS 26 the
              // system draws its soft scroll edge effect instead: content scrolls
-@@ -2564,6 +2673,17 @@ struct ContentView: View {
+@@ -2564,6 +2674,19 @@ struct ContentView: View {
      /// Play in the library (Library.swift): checks that a session can start,
      /// applies the entry's launch profile and runs the same full sequence as the
      /// developer interface's buttons.
 +    private func launchDarkest(_ executable: URL, _ arguments: String) {
 +        guard library.current == nil, wine_process_is_running() == 0 else { return }
 +        do {
-+            var entry = try DarkestPort.prepare(executable: executable)
++            let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
++                .first { $0.activationState == .foregroundActive && $0.keyWindow != nil }
++            var entry = try DarkestPort.prepare(executable: executable, viewport: scene?.keyWindow?.bounds.size)
 +            entry.arguments = arguments
 +            launchLibraryEntry(entry)
 +        } catch {
@@ -38297,7 +38307,7 @@ index 0c85315..d2ebb79 100644
      private func launchLibraryEntry(_ entry: LibraryEntry) {
          // madeira-bcd: a game seen for the first time starts with Madeira's recommended
          // settings (GameRecommendationsApply.swift).
-@@ -2672,6 +2792,24 @@ struct ContentView: View {
+@@ -2672,6 +2795,24 @@ struct ContentView: View {
              GOGGalaxy.shared.stop()
              library.error = "The executable path or launch arguments are too long."; return
          }
@@ -38322,7 +38332,7 @@ index 0c85315..d2ebb79 100644
          entry.configureLaunch()
          // madeira-bcd: the game's own options (LibraryBCD.swift).
          BCDLaunch.applyLibrary(entry)
-@@ -2680,7 +2818,7 @@ struct ContentView: View {
+@@ -2680,7 +2821,7 @@ struct ContentView: View {
          // through Madeira Dock above gets its own from ntdll, once Valve's client starts it.
          let program = entry.desktop == true ? "explorer.exe"
              : entry.launchWindowsPath.split(separator: "\\").last.map(String.init) ?? entry.launchWindowsPath
@@ -38331,7 +38341,7 @@ index 0c85315..d2ebb79 100644
          library.begin(entry)
          runWineFullSequence(profile: entry)
      }
-@@ -4229,6 +4367,13 @@ final class TouchControlsModel: ObservableObject {
+@@ -4229,6 +4370,13 @@ final class TouchControlsModel: ObservableObject {
  /// the game underneath — mouse-look must keep working between the buttons.
  final class ControlsWindow: UIWindow {
      override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
@@ -38345,7 +38355,7 @@ index 0c85315..d2ebb79 100644
          let m = TouchControlsModel.shared
          // Edit mode owns the whole screen: drags and the scale pinch must not
          // leak through and swing the camera while you are arranging buttons.
-@@ -4242,7 +4387,6 @@ final class ControlsWindow: UIWindow {
+@@ -4242,7 +4390,6 @@ final class ControlsWindow: UIWindow {
          // A library session (Library.swift), in either orientation: its in-game
          // menu and starting screen take every touch; otherwise only its menu
          // button, its performance overlay and the touch controls do.
@@ -38353,7 +38363,7 @@ index 0c85315..d2ebb79 100644
          // A Play getting ready: its starting screen takes every touch.
          if library.preparing != nil { return super.hitTest(point, with: event) }
          // The library itself, between sessions (a start that did not happen): nothing here.
-@@ -4265,6 +4409,12 @@ final class ControlsWindow: UIWindow {
+@@ -4265,10 +4412,28 @@ final class ControlsWindow: UIWindow {
  enum TouchControlsHost {
      private static var window: ControlsWindow?
  
@@ -38366,7 +38376,32 @@ index 0c85315..d2ebb79 100644
      static func attach() {
          let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
          guard let scene = scenes.first(where: { $0.activationState == .foregroundActive })
-@@ -4300,13 +4450,26 @@ struct TouchControlsOverlay: View {
+                         ?? scenes.first else { return }
++        attach(to: scene)
++    }
++
++    static func attach(to scene: UIWindowScene) {
++        let bounds: CGRect
++        if #available(iOS 26.0, *) { bounds = scene.effectiveGeometry.coordinateSpace.bounds }
++        else { bounds = scene.coordinateSpace.bounds }
++        if let current = window, current.windowScene !== scene {
++            current.isHidden = true
++            window = nil
++        }
++        if window?.frame == bounds { return }
+         if window == nil {
+             // ml644: orientationDidChangeNotification is NOT posted unless
+             // generation has been switched on, so without this the overlay would
+@@ -4286,7 +4451,7 @@ enum TouchControlsHost {
+             PointerLock.register(host)
+             window = w
+         }
+-        window?.frame = scene.coordinateSpace.bounds
++        window?.frame = bounds
+         fputs("[controls] ml644 overlay attached frame=\(window?.frame ?? .zero) " +
+               "controls=\(TouchControlsModel.shared.controls.count)\n", stderr)
+     }
+@@ -4300,13 +4465,26 @@ struct TouchControlsOverlay: View {
  
      var body: some View {
          GeometryReader { geo in
@@ -38394,7 +38429,7 @@ index 0c85315..d2ebb79 100644
                  // The library between sessions (the window came up for a start that did not
                  // happen) draws nothing over the library's own screens.
                  if landscape && !(library.enabled && !session && !m.editing) {
-@@ -4340,10 +4503,6 @@ struct TouchControlsOverlay: View {
+@@ -4340,10 +4518,6 @@ struct TouchControlsOverlay: View {
              .onChange(of: m.editing) { _, _ in configureGamepad(landscape: landscape) }
              .onChange(of: library.blocksGameplayTouch) { _, _ in configureGamepad(landscape: landscape) }
              .onDisappear { GamepadInput.shared.configureTouch(controls: []); TouchMouseGate.padOverlay = false }
@@ -38788,7 +38823,7 @@ index 0000000..046dfef
 +}
 diff --git a/app/Madeira/DarkestPort.swift b/app/Madeira/DarkestPort.swift
 new file mode 100644
-index 0000000..10fd14a
+index 0000000..2bf07d7
 --- /dev/null
 +++ b/app/Madeira/DarkestPort.swift
 @@ -0,0 +1,679 @@
@@ -38911,7 +38946,7 @@ index 0000000..10fd14a
 +        }
 +    }
 +
-+    static func prepare(executable: URL) throws -> LibraryEntry {
++    static func prepare(executable: URL, viewport: CGSize?) throws -> LibraryEntry {
 +        try makeFolders()
 +        guard let relative = relativeGamePath(executable),
 +              executable.pathExtension.lowercased() == "exe",
@@ -38964,7 +38999,7 @@ index 0000000..10fd14a
 +        entry.title = "暗黑地牢"
 +        // The PC executable lives two folders below the root that holds its relative assets.
 +        entry.workingDirectory = "C:\\\(driveName)"
-+        entry.resolution = DarkestDisplayProfile.ratio.resolution()
++        entry.resolution = DarkestDisplayProfile.ratio.resolution(in: viewport)
 +        entry.display = DisplayMode.aspect.rawValue
 +        entry.fpsMode = 1
 +        return entry
@@ -39472,10 +39507,10 @@ index 0000000..10fd14a
 +    }
 +}
 diff --git a/app/Madeira/GuestDisplay.swift b/app/Madeira/GuestDisplay.swift
-index 277db90..d561f6d 100644
+index 277db90..d85c78e 100644
 --- a/app/Madeira/GuestDisplay.swift
 +++ b/app/Madeira/GuestDisplay.swift
-@@ -92,6 +92,51 @@ enum GameSurfaceLayout {
+@@ -92,6 +92,57 @@ enum GameSurfaceLayout {
      }
  }
  
@@ -39502,6 +39537,12 @@ index 277db90..d561f6d 100644
 +        case .ultrawide: return "1512x648"
 +        case .classic: return "1152x864"
 +        }
++    }
++
++    func resolution(in viewport: CGSize?) -> String {
++        guard let viewport, viewport.width > 0, viewport.height > 0 else { return resolution() }
++        let landscape = CGSize(width: max(viewport.width, viewport.height), height: min(viewport.width, viewport.height))
++        return resolution(for: ResolutionChoices.Screen(points: landscape, pixels: .zero))
 +    }
 +}
 +
@@ -40507,10 +40548,10 @@ index 0000000..8268735
 +     {
 diff --git a/tests/host/check-darkest-hud.py b/tests/host/check-darkest-hud.py
 new file mode 100644
-index 0000000..9bebd6a
+index 0000000..ebd487b
 --- /dev/null
 +++ b/tests/host/check-darkest-hud.py
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,228 @@
 +#!/usr/bin/env python3
 +"""Run the Darkest HUD and launch registry checks without UIKit or a game session."""
 +from pathlib import Path
@@ -40702,9 +40743,12 @@ index 0000000..9bebd6a
 +                                     pixels: CGSize(width: 2556, height: 1179))
 +let ipad = ResolutionChoices.Screen(points: CGSize(width: 1024, height: 768),
 +                                    pixels: CGSize(width: 2048, height: 1536))
-+for screen in [phone, ipad] {
++let unfolded = ResolutionChoices.Screen(points: CGSize(width: 746, height: 634),
++                                        pixels: CGSize(width: 2238, height: 1902))
++for screen in [phone, ipad, unfolded] {
 +    let defaultSize = DarkestAspectRatio.device.resolution(for: screen).split(separator: "x").map { Double($0)! }
 +    precondition(abs(defaultSize[0] / defaultSize[1] - screen.points.width / screen.points.height) < 0.015)
++    precondition(DarkestAspectRatio.device.resolution(in: screen.points) == DarkestAspectRatio.device.resolution(for: screen))
 +    let viewport = CGRect(origin: .zero, size: screen.points)
 +    let guest = CGSize(width: 1512, height: 648)
 +    let drawable = CGSize(width: 1280, height: 720)
@@ -40726,7 +40770,7 @@ index 0000000..9bebd6a
 +}
 +precondition(DarkestAspectRatio.ultrawide.resolution() == "1512x648")
 +precondition(DarkestAspectRatio.classic.resolution() == "1152x864")
-+print("Darkest display keeps the drawable aspect and touch alignment on iPhone and iPad")
++print("Darkest display keeps drawable proportions and touch alignment in phone, tablet and unfolded-size windows")
 +'''
 +
 +with tempfile.TemporaryDirectory(prefix="darkest-hud-") as directory:
