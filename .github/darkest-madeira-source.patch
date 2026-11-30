@@ -37893,7 +37893,7 @@ index 0000000..3126c3c
 +  "info" : { "author" : "xcode", "version" : 1 }
 +}
 diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
-index 0c85315..dd49c5c 100644
+index 0c85315..700b4ee 100644
 --- a/app/Madeira/ContentView.swift
 +++ b/app/Madeira/ContentView.swift
 @@ -235,8 +235,16 @@ final class MetalBackedView: UIView {
@@ -37915,6 +37915,21 @@ index 0c85315..dd49c5c 100644
          return CGRect(x: r.minX, y: r.minY, width: max(r.width, 1), height: max(r.height, 1))
      }
  
+@@ -253,10 +261,10 @@ final class MetalBackedView: UIView {
+         // The desktop compositor lays the guest display out in the same rect,
+         // so Aspect / Fill / Stretch / Fit apply to desktop sessions as well.
+         winios_set_desktop_rect(r.minX - bounds.minX, r.minY - bounds.minY, r.width, r.height, 1)
+-        let guest = guestSize(), mode = effectiveDisplayMode()
+-        let line = String(format: "mode=%@ guest=%.0fx%.0f bounds=%.0fx%.0f -> rect=(%.0f,%.0f %.0fx%.0f)",
+-                          mode.rawValue, guest.width, guest.height, bounds.width, bounds.height,
+-                          r.minX, r.minY, r.width, r.height)
++        let guest = guestSize(), drawable = drawableAspect(), mode = effectiveDisplayMode()
++        let line = String(format: "mode=%@ guest=%.0fx%.0f drawable=%.0fx%.0f bounds=%.0fx%.0f -> rect=(%.0f,%.0f %.0fx%.0f)",
++                          mode.rawValue, guest.width, guest.height, drawable.width, drawable.height,
++                          bounds.width, bounds.height, r.minX, r.minY, r.width, r.height)
+         if line != Self.lastApplied {
+             Self.lastApplied = line
+             fputs("[display] apply reason=\(reason) \(line)\n", stderr)
 @@ -289,7 +297,10 @@ final class MetalBackedView: UIView {
  
      override func didMoveToWindow() {
@@ -38287,16 +38302,14 @@ index 0c85315..dd49c5c 100644
              .toolbarBackground(.regularMaterial, for: .navigationBar)
              // The library keeps a material bar only before iOS 26. From iOS 26 the
              // system draws its soft scroll edge effect instead: content scrolls
-@@ -2564,6 +2674,19 @@ struct ContentView: View {
+@@ -2564,6 +2674,17 @@ struct ContentView: View {
      /// Play in the library (Library.swift): checks that a session can start,
      /// applies the entry's launch profile and runs the same full sequence as the
      /// developer interface's buttons.
 +    private func launchDarkest(_ executable: URL, _ arguments: String) {
 +        guard library.current == nil, wine_process_is_running() == 0 else { return }
 +        do {
-+            let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-+                .first { $0.activationState == .foregroundActive && $0.keyWindow != nil }
-+            var entry = try DarkestPort.prepare(executable: executable, viewport: scene?.keyWindow?.bounds.size)
++            var entry = try DarkestPort.prepare(executable: executable)
 +            entry.arguments = arguments
 +            launchLibraryEntry(entry)
 +        } catch {
@@ -38307,7 +38320,7 @@ index 0c85315..dd49c5c 100644
      private func launchLibraryEntry(_ entry: LibraryEntry) {
          // madeira-bcd: a game seen for the first time starts with Madeira's recommended
          // settings (GameRecommendationsApply.swift).
-@@ -2672,6 +2795,24 @@ struct ContentView: View {
+@@ -2672,6 +2793,24 @@ struct ContentView: View {
              GOGGalaxy.shared.stop()
              library.error = "The executable path or launch arguments are too long."; return
          }
@@ -38332,7 +38345,7 @@ index 0c85315..dd49c5c 100644
          entry.configureLaunch()
          // madeira-bcd: the game's own options (LibraryBCD.swift).
          BCDLaunch.applyLibrary(entry)
-@@ -2680,7 +2821,7 @@ struct ContentView: View {
+@@ -2680,7 +2819,7 @@ struct ContentView: View {
          // through Madeira Dock above gets its own from ntdll, once Valve's client starts it.
          let program = entry.desktop == true ? "explorer.exe"
              : entry.launchWindowsPath.split(separator: "\\").last.map(String.init) ?? entry.launchWindowsPath
@@ -38341,7 +38354,7 @@ index 0c85315..dd49c5c 100644
          library.begin(entry)
          runWineFullSequence(profile: entry)
      }
-@@ -4229,6 +4370,13 @@ final class TouchControlsModel: ObservableObject {
+@@ -4229,6 +4368,13 @@ final class TouchControlsModel: ObservableObject {
  /// the game underneath — mouse-look must keep working between the buttons.
  final class ControlsWindow: UIWindow {
      override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
@@ -38355,7 +38368,7 @@ index 0c85315..dd49c5c 100644
          let m = TouchControlsModel.shared
          // Edit mode owns the whole screen: drags and the scale pinch must not
          // leak through and swing the camera while you are arranging buttons.
-@@ -4242,7 +4390,6 @@ final class ControlsWindow: UIWindow {
+@@ -4242,7 +4388,6 @@ final class ControlsWindow: UIWindow {
          // A library session (Library.swift), in either orientation: its in-game
          // menu and starting screen take every touch; otherwise only its menu
          // button, its performance overlay and the touch controls do.
@@ -38363,7 +38376,7 @@ index 0c85315..dd49c5c 100644
          // A Play getting ready: its starting screen takes every touch.
          if library.preparing != nil { return super.hitTest(point, with: event) }
          // The library itself, between sessions (a start that did not happen): nothing here.
-@@ -4265,10 +4412,28 @@ final class ControlsWindow: UIWindow {
+@@ -4265,10 +4410,28 @@ final class ControlsWindow: UIWindow {
  enum TouchControlsHost {
      private static var window: ControlsWindow?
  
@@ -38392,7 +38405,7 @@ index 0c85315..dd49c5c 100644
          if window == nil {
              // ml644: orientationDidChangeNotification is NOT posted unless
              // generation has been switched on, so without this the overlay would
-@@ -4286,7 +4451,7 @@ enum TouchControlsHost {
+@@ -4286,7 +4449,7 @@ enum TouchControlsHost {
              PointerLock.register(host)
              window = w
          }
@@ -38401,7 +38414,7 @@ index 0c85315..dd49c5c 100644
          fputs("[controls] ml644 overlay attached frame=\(window?.frame ?? .zero) " +
                "controls=\(TouchControlsModel.shared.controls.count)\n", stderr)
      }
-@@ -4300,13 +4465,26 @@ struct TouchControlsOverlay: View {
+@@ -4300,13 +4463,26 @@ struct TouchControlsOverlay: View {
  
      var body: some View {
          GeometryReader { geo in
@@ -38429,7 +38442,7 @@ index 0c85315..dd49c5c 100644
                  // The library between sessions (the window came up for a start that did not
                  // happen) draws nothing over the library's own screens.
                  if landscape && !(library.enabled && !session && !m.editing) {
-@@ -4340,10 +4518,6 @@ struct TouchControlsOverlay: View {
+@@ -4340,10 +4516,6 @@ struct TouchControlsOverlay: View {
              .onChange(of: m.editing) { _, _ in configureGamepad(landscape: landscape) }
              .onChange(of: library.blocksGameplayTouch) { _, _ in configureGamepad(landscape: landscape) }
              .onDisappear { GamepadInput.shared.configureTouch(controls: []); TouchMouseGate.padOverlay = false }
@@ -38442,10 +38455,10 @@ index 0c85315..dd49c5c 100644
      /// The dismissal gesture must never take a control's drag on iOS 26.
 diff --git a/app/Madeira/DarkestHUD.swift b/app/Madeira/DarkestHUD.swift
 new file mode 100644
-index 0000000..046dfef
+index 0000000..9e9ecf3
 --- /dev/null
 +++ b/app/Madeira/DarkestHUD.swift
-@@ -0,0 +1,375 @@
+@@ -0,0 +1,409 @@
 +import Combine
 +import SwiftUI
 +import UIKit
@@ -38513,6 +38526,7 @@ index 0000000..046dfef
 +    @Published var gearVisible = true
 +    @Published private(set) var held: Set<DarkestKey> = []
 +    private var gearTimer: DispatchWorkItem?
++    private let pauseTap = DarkestTouchClick()
 +
 +    private var configURL: URL { DarkestPort.root.appendingPathComponent("hud_config.json") }
 +
@@ -38583,6 +38597,14 @@ index 0000000..046dfef
 +        guard !controlsHidden, !editing, !settings, placement(key).enabled else { return }
 +        UIImpactFeedbackGenerator(style: .light).impactOccurred()
 +        if key == .shift, held.contains(key) { release(key); return }
++        if key == .pause {
++            pauseTap.start(down: { keyDown(key) }, up: { [weak self] in self?.release(key) })
++            return
++        }
++        keyDown(key)
++    }
++
++    private func keyDown(_ key: DarkestKey) {
 +        guard held.insert(key).inserted else { return }
 +        winios_post_key(key.vk, 1)
 +    }
@@ -38593,8 +38615,15 @@ index 0000000..046dfef
 +    }
 +
 +    func releaseAll() {
++        pauseTap.finish()
 +        for key in held { winios_post_key(key.vk, 0) }
 +        held.removeAll()
++    }
++
++    func closeSettings() {
++        releaseAll()
++        settings = false
++        gameplayTap()
 +    }
 +
 +    func reset() {
@@ -38646,7 +38675,7 @@ index 0000000..046dfef
 +        private func end() {
 +            guard down else { return }
 +            down = false
-+            if key != .shift { model?.release(key) }
++            if key != .shift && key != .pause { model?.release(key) }
 +        }
 +        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { end() }
 +        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { end() }
@@ -38764,10 +38793,28 @@ index 0000000..046dfef
 +    }
 +
 +    private var settings: some View {
++        VStack(spacing: 0) {
++            HStack {
++                Button {
++                    MetalBackedView.resetDarkestTouchMode()
++                    hud.closeSettings()
++                } label: {
++                    Label("返回游戏", systemImage: "chevron.left")
++                        .padding(.horizontal, 13)
++                        .frame(minHeight: 44)
++                        .contentShape(Rectangle())
++                }
++                .buttonStyle(.plain)
++                Spacer()
++            }
++            settingsForm
++        }
++    }
++
++    private var settingsForm: some View {
 +        Form {
-+            Button("返回游戏") { hud.settings = false; hud.gameplayTap() }
 +            Button(hud.controlsHidden ? "显示全部按键" : "隐藏全部按键") { hud.toggleControls() }
-+            DarkestDisplayControls(showRatio: false)
++            DarkestDisplayControls(showResolution: false)
 +            Picker("触控方式", selection: binding(\.direct)) {
 +                Text("直触").tag(true)
 +                Text("虚拟光标").tag(false)
@@ -38823,10 +38870,10 @@ index 0000000..046dfef
 +}
 diff --git a/app/Madeira/DarkestPort.swift b/app/Madeira/DarkestPort.swift
 new file mode 100644
-index 0000000..2bf07d7
+index 0000000..da34a64
 --- /dev/null
 +++ b/app/Madeira/DarkestPort.swift
-@@ -0,0 +1,679 @@
+@@ -0,0 +1,707 @@
 +import Foundation
 +import SwiftUI
 +import UIKit
@@ -38946,7 +38993,7 @@ index 0000000..2bf07d7
 +        }
 +    }
 +
-+    static func prepare(executable: URL, viewport: CGSize?) throws -> LibraryEntry {
++    static func prepare(executable: URL) throws -> LibraryEntry {
 +        try makeFolders()
 +        guard let relative = relativeGamePath(executable),
 +              executable.pathExtension.lowercased() == "exe",
@@ -38999,7 +39046,7 @@ index 0000000..2bf07d7
 +        entry.title = "暗黑地牢"
 +        // The PC executable lives two folders below the root that holds its relative assets.
 +        entry.workingDirectory = "C:\\\(driveName)"
-+        entry.resolution = DarkestDisplayProfile.ratio.resolution(in: viewport)
++        entry.resolution = DarkestDisplayProfile.resolution.rawValue
 +        entry.display = DisplayMode.aspect.rawValue
 +        entry.fpsMode = 1
 +        return entry
@@ -39091,6 +39138,9 @@ index 0000000..2bf07d7
 +        try fm.createDirectory(at: cache, withIntermediateDirectories: true)
 +        setenv("MADEIRA_GL_BACKEND", "zink", 1)
 +        setenv("MADEIRA_GL_VULKAN", "moltenvk", 1)
++        // Keep Wine's monitor at the selected 16:9 size if a saved fullscreen
++        // setting asks it to program a wider mode.
++        setenv("MADEIRA_VIRTUAL_MODE_SET", "0", 1)
 +        setenv("MESA_SHADER_CACHE_DIR", cache.path, 1)
 +        setenv("MESA_SHADER_CACHE_MAX_SIZE", "256M", 1)
 +        setenv("MVK_CONFIG_LOG_LEVEL", "1", 1)
@@ -39295,12 +39345,12 @@ index 0000000..2bf07d7
 +            if let status = jit.status, jit.busy { ProgressView(status).font(.footnote) }
 +            HStack(spacing: 8) {
 +                NavigationLink {
-+                    Form { DarkestDisplayControls(showRatio: true) }
-+                        .navigationTitle("画面设置")
-+                        .toolbar(.visible, for: .navigationBar)
++                    DarkestLauncherDestination(title: "画面设置") {
++                        Form { DarkestDisplayControls(showResolution: true) }
++                    }
 +                } label: { Label("画面设置", systemImage: "aspectratio") }
 +                NavigationLink {
-+                    fileAndJITSettings
++                    DarkestLauncherDestination(title: "文件与 JIT") { fileAndJITSettings }
 +                } label: { Label("文件与 JIT", systemImage: "folder") }
 +            }
 +            .buttonStyle(DarkestLauncherButtonStyle())
@@ -39315,7 +39365,7 @@ index 0000000..2bf07d7
 +                .foregroundStyle(DarkestLauncherTheme.ivory.opacity(0.70))
 +            if useWorkshop {
 +                NavigationLink {
-+                    DarkestWorkshopView().toolbar(.visible, for: .navigationBar)
++                    DarkestLauncherDestination(title: "Steam 创意工坊") { DarkestWorkshopView() }
 +                } label: { Label("打开创意工坊", systemImage: "square.stack.3d.up") }
 +                    .buttonStyle(DarkestLauncherButtonStyle())
 +            }
@@ -39324,7 +39374,7 @@ index 0000000..2bf07d7
 +        .foregroundStyle(DarkestLauncherTheme.ivory)
 +        .tint(DarkestLauncherTheme.brass)
 +        .background(.black.opacity(0.75))
-+        .overlay { Rectangle().strokeBorder(DarkestLauncherTheme.brass.opacity(0.48)) }
++        .overlay { Rectangle().strokeBorder(DarkestLauncherTheme.brass.opacity(0.48)).allowsHitTesting(false) }
 +    }
 +
 +    private var fileAndJITSettings: some View {
@@ -39362,8 +39412,6 @@ index 0000000..2bf07d7
 +                Text("将每个解压后的 PC 数据 Mod 文件夹放进 DarkestDungeon/mods，结束当前会话后重新启动游戏。存档在 DarkestDungeon/saves，删除应用前请通过「文件」备份。")
 +            }
 +        }
-+        .navigationTitle("文件与 JIT")
-+        .toolbar(.visible, for: .navigationBar)
 +        .fileImporter(isPresented: $showFiles, allowedContentTypes: [UTType(filenameExtension: "exe") ?? .data]) { result in
 +            do {
 +                let url = try result.get()
@@ -39384,6 +39432,33 @@ index 0000000..2bf07d7
 +    static let brass = Color(red: 0.82, green: 0.68, blue: 0.43)
 +}
 +
++struct DarkestLauncherDestination<Content: View>: View {
++    let title: String
++    @ViewBuilder let content: () -> Content
++    @Environment(\.dismiss) private var dismiss
++
++    var body: some View {
++        VStack(spacing: 0) {
++            HStack(spacing: 12) {
++                Button { dismiss() } label: {
++                    Label("返回", systemImage: "chevron.left")
++                        .padding(.horizontal, 13)
++                        .frame(minHeight: 44)
++                        .contentShape(Rectangle())
++                }
++                .buttonStyle(.plain)
++                Text(title).font(.headline).accessibilityAddTraits(.isHeader)
++                Spacer()
++            }
++            .foregroundStyle(DarkestLauncherTheme.ivory)
++            .background(.black)
++            content()
++        }
++        .toolbar(.hidden, for: .navigationBar)
++        .statusBarHidden(true)
++    }
++}
++
 +private struct DarkestLauncherButtonStyle: ButtonStyle {
 +    var primary = false
 +    @Environment(\.isEnabled) private var enabled
@@ -39395,23 +39470,23 @@ index 0000000..2bf07d7
 +            .frame(maxWidth: .infinity, minHeight: primary ? 48 : 44)
 +            .padding(.horizontal, 6)
 +            .background(primary ? Color(red: 0.43, green: 0.11, blue: 0.09) : .white.opacity(0.07))
-+            .overlay { Rectangle().strokeBorder(DarkestLauncherTheme.brass.opacity(primary ? 0.78 : 0.31)) }
++            .overlay { Rectangle().strokeBorder(DarkestLauncherTheme.brass.opacity(primary ? 0.78 : 0.31)).allowsHitTesting(false) }
 +            .contentShape(Rectangle())
 +            .opacity(enabled ? (configuration.isPressed ? 0.72 : 1) : 0.48)
 +    }
 +}
 +
 +struct DarkestDisplayControls: View {
-+    let showRatio: Bool
-+    @AppStorage(DarkestDisplayProfile.ratioKey) private var ratio = DarkestAspectRatio.device
++    let showResolution: Bool
++    @AppStorage(DarkestDisplayProfile.resolutionKey) private var resolution = DarkestRenderResolution.p720
 +    @AppStorage(DarkestDisplayProfile.fillKey) private var fill = false
 +    @AppStorage(DarkestDisplayProfile.zoomKey) private var zoom = 1.0
 +
 +    var body: some View {
 +        Section {
-+            if showRatio {
-+                Picker("游戏输出比例", selection: $ratio) {
-+                    ForEach(DarkestAspectRatio.allCases, id: \.self) { preset in
++            if showResolution {
++                Picker("游戏分辨率（16:9）", selection: $resolution) {
++                    ForEach(DarkestRenderResolution.allCases, id: \.self) { preset in
 +                        Text(preset.label).tag(preset)
 +                    }
 +                }
@@ -39429,7 +39504,7 @@ index 0000000..2bf07d7
 +        } header: {
 +            Text("画面")
 +        } footer: {
-+            Text(showRatio ? "输出比例在下次启动时应用。等比铺满或放大会裁掉超出屏幕的画面。"
++            Text(showResolution ? "分辨率在下次启动时应用。等比铺满或放大会裁掉超出屏幕的画面。"
 +                : "等比铺满或放大会裁掉超出屏幕的画面。")
 +        }
 +        .onChange(of: fill) { _, _ in refresh() }
@@ -39507,53 +39582,29 @@ index 0000000..2bf07d7
 +    }
 +}
 diff --git a/app/Madeira/GuestDisplay.swift b/app/Madeira/GuestDisplay.swift
-index 277db90..d85c78e 100644
+index 277db90..31d9b71 100644
 --- a/app/Madeira/GuestDisplay.swift
 +++ b/app/Madeira/GuestDisplay.swift
-@@ -92,6 +92,57 @@ enum GameSurfaceLayout {
+@@ -92,6 +92,33 @@ enum GameSurfaceLayout {
      }
  }
  
-+enum DarkestAspectRatio: String, CaseIterable {
-+    case device, widescreen, phone, ultrawide, classic
++enum DarkestRenderResolution: String, CaseIterable {
++    case p720 = "1280x720"
++    case p900 = "1600x900"
++    case p1080 = "1920x1080"
 +
-+    var label: String {
-+        switch self {
-+        case .device: return "适配屏幕"
-+        case .widescreen: return "16:9"
-+        case .phone: return "19.5:9"
-+        case .ultrawide: return "21:9"
-+        case .classic: return "4:3"
-+        }
-+    }
-+
-+    func resolution(for screen: ResolutionChoices.Screen = ResolutionChoices.screen) -> String {
-+        switch self {
-+        case .device:
-+            let size = ResolutionChoices.defaultSize(for: screen)
-+            return "\(size.w)x\(size.h)"
-+        case .widescreen: return "1280x720"
-+        case .phone: return "1456x672"
-+        case .ultrawide: return "1512x648"
-+        case .classic: return "1152x864"
-+        }
-+    }
-+
-+    func resolution(in viewport: CGSize?) -> String {
-+        guard let viewport, viewport.width > 0, viewport.height > 0 else { return resolution() }
-+        let landscape = CGSize(width: max(viewport.width, viewport.height), height: min(viewport.width, viewport.height))
-+        return resolution(for: ResolutionChoices.Screen(points: landscape, pixels: .zero))
-+    }
++    var label: String { rawValue.replacingOccurrences(of: "x", with: " × ") }
 +}
 +
 +enum DarkestDisplayProfile {
-+    static let ratioKey = "ddDisplayRatio"
++    static let resolutionKey = "ddDisplayResolution"
 +    static let fillKey = "ddDisplayFill"
 +    static let zoomKey = "ddDisplayZoom"
 +    static let zoomRange = 1.0...1.6
 +
-+    static var ratio: DarkestAspectRatio {
-+        UserDefaults.standard.string(forKey: ratioKey).flatMap(DarkestAspectRatio.init(rawValue:)) ?? .device
++    static var resolution: DarkestRenderResolution {
++        UserDefaults.standard.string(forKey: resolutionKey).flatMap(DarkestRenderResolution.init(rawValue:)) ?? .p720
 +    }
 +
 +    static func frame(guest: CGSize, drawable: CGSize, bounds: CGRect, fill: Bool, zoom: Double) -> CGRect {
@@ -39826,7 +39877,7 @@ index 4dd6b07..4a75a8e 100644
      static var workshopEnabled: Bool { enabled && SteamSignIn.flag("MADEIRA_STEAM_WORKSHOP", default: true) }
      /// Workshop calls use the app's own connection: signed in, and no game
 diff --git a/app/Madeira/SteamWorkshop.swift b/app/Madeira/SteamWorkshop.swift
-index f23fbd1..1f60224 100644
+index f23fbd1..14c5051 100644
 --- a/app/Madeira/SteamWorkshop.swift
 +++ b/app/Madeira/SteamWorkshop.swift
 @@ -41,18 +41,44 @@ final class SteamWorkshopModel: ObservableObject {
@@ -40024,6 +40075,30 @@ index f23fbd1..1f60224 100644
          }
          .task(id: "\(appID) \(steam.workshopReady) \(installed)") { await model.refresh(appID) }
          .alert("Steam Workshop", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
+@@ -532,6 +594,7 @@ struct SteamWorkshopBrowseView: View {
+     let appID: UInt32
+     let title: String
+     @ObservedObject private var model = SteamWorkshopModel.shared
++    @Environment(\.dismiss) private var dismiss
+     @State private var order: SteamWorkshopRequests.Order = .trend
+     @State private var search = ""
+     @State private var items: [SteamWorkshopItem] = []
+@@ -571,6 +634,15 @@ struct SteamWorkshopBrowseView: View {
+             }
+         }
+         .navigationTitle("\(title) Workshop").navigationBarTitleDisplayMode(.inline)
++        .toolbar(appID == DarkestWorkshop.appID ? .visible : .automatic, for: .navigationBar)
++        .navigationBarBackButtonHidden(appID == DarkestWorkshop.appID)
++        .toolbar {
++            if appID == DarkestWorkshop.appID {
++                ToolbarItem(placement: .topBarLeading) {
++                    Button { dismiss() } label: { Label("返回", systemImage: "chevron.left") }
++                }
++            }
++        }
+         .searchable(text: $search, prompt: "Search the Workshop")
+         .onSubmit(of: .search) {
+             // A new order loads through .task(id:); a new search in Search loads here.
 diff --git a/app/Madeira/StikJITHelper.swift b/app/Madeira/StikJITHelper.swift
 index 70fbc8f..83bfd19 100644
 --- a/app/Madeira/StikJITHelper.swift
@@ -40548,10 +40623,10 @@ index 0000000..8268735
 +     {
 diff --git a/tests/host/check-darkest-hud.py b/tests/host/check-darkest-hud.py
 new file mode 100644
-index 0000000..ebd487b
+index 0000000..008c410
 --- /dev/null
 +++ b/tests/host/check-darkest-hud.py
-@@ -0,0 +1,228 @@
+@@ -0,0 +1,236 @@
 +#!/usr/bin/env python3
 +"""Run the Darkest HUD and launch registry checks without UIKit or a game session."""
 +from pathlib import Path
@@ -40681,6 +40756,16 @@ index 0000000..ebd487b
 +precondition(!hud.controlsHidden && hud.hits(keyPoint, in: bounds) && hud.showsGear)
 +print("Darkest HUD legacy layout, visibility, hit testing and held-key release passed")
 +
++hud.press(.pause)
++precondition(pressed.contains(DarkestKey.pause.vk))
++RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
++precondition(!pressed.contains(DarkestKey.pause.vk))
++hud.press(.pause)
++hud.settings = true
++hud.closeSettings()
++precondition(!hud.settings && hud.held.isEmpty && pressed.isEmpty)
++print("Darkest Escape taps persist and returning from settings clears held input")
++
 +let click = DarkestTouchClick()
 +var events: [String] = []
 +click.start(down: { events.append("left down") }, up: { events.append("left up") })
@@ -40739,18 +40824,18 @@ index 0000000..ebd487b
 +} catch is DarkestPort.Failure {}
 +print("Darkest Workshop mounts only completed projects and preserves local mods when turned off")
 +
-+let phone = ResolutionChoices.Screen(points: CGSize(width: 852, height: 393),
-+                                     pixels: CGSize(width: 2556, height: 1179))
-+let ipad = ResolutionChoices.Screen(points: CGSize(width: 1024, height: 768),
-+                                    pixels: CGSize(width: 2048, height: 1536))
-+let unfolded = ResolutionChoices.Screen(points: CGSize(width: 746, height: 634),
-+                                        pixels: CGSize(width: 2238, height: 1902))
-+for screen in [phone, ipad, unfolded] {
-+    let defaultSize = DarkestAspectRatio.device.resolution(for: screen).split(separator: "x").map { Double($0)! }
-+    precondition(abs(defaultSize[0] / defaultSize[1] - screen.points.width / screen.points.height) < 0.015)
-+    precondition(DarkestAspectRatio.device.resolution(in: screen.points) == DarkestAspectRatio.device.resolution(for: screen))
-+    let viewport = CGRect(origin: .zero, size: screen.points)
-+    let guest = CGSize(width: 1512, height: 648)
++for preset in DarkestRenderResolution.allCases {
++    let size = preset.rawValue.split(separator: "x").map { Int($0)! }
++    precondition(size[0] * 9 == size[1] * 16)
++}
++precondition(DarkestRenderResolution(rawValue: "1512x648") == nil)
++let phone = CGSize(width: 852, height: 393)
++let ipad = CGSize(width: 1024, height: 768)
++let duoOuter = CGSize(width: 678, height: 466)
++let duoInner = CGSize(width: 890, height: 626)
++for screen in [phone, ipad, duoOuter, duoInner] {
++    let viewport = CGRect(origin: .zero, size: screen)
++    let guest = CGSize(width: 1280, height: 720)
 +    let drawable = CGSize(width: 1280, height: 720)
 +    let fit = DarkestDisplayProfile.frame(guest: guest, drawable: drawable, bounds: viewport, fill: false, zoom: 1)
 +    let fill = DarkestDisplayProfile.frame(guest: guest, drawable: drawable, bounds: viewport, fill: true, zoom: 1)
@@ -40768,9 +40853,7 @@ index 0000000..ebd487b
 +    }
 +    precondition(abs(zoom.width / fit.width - 1.35) < 0.000001)
 +}
-+precondition(DarkestAspectRatio.ultrawide.resolution() == "1512x648")
-+precondition(DarkestAspectRatio.classic.resolution() == "1152x864")
-+print("Darkest display keeps drawable proportions and touch alignment in phone, tablet and unfolded-size windows")
++print("Darkest uses only 16:9 game resolutions and keeps touch alignment when fitting or cropping")
 +'''
 +
 +with tempfile.TemporaryDirectory(prefix="darkest-hud-") as directory:
