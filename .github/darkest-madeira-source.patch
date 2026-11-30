@@ -41525,7 +41525,7 @@ index 5184340..89b5f28 100644
 +        "Darkest Dungeon opens JIT setup and lets StikDebug handle LiveContainer requests")
  print("check-jit-method: PASS")
 diff --git a/tests/host/check-steam-workshop.py b/tests/host/check-steam-workshop.py
-index 67cb7f0..965621e 100644
+index 67cb7f0..6cc43af 100644
 --- a/tests/host/check-steam-workshop.py
 +++ b/tests/host/check-steam-workshop.py
 @@ -132,6 +132,35 @@ func fields(_ data: Data) throws -> [UInt32: [ProtoWireType]] {
@@ -41564,17 +41564,21 @@ index 67cb7f0..965621e 100644
          // Pages: GetUserFiles puts items at 3, QueryFiles at 2, GetDetails at 1.
          var response = ProtobufEncoder()
          response.writeUInt32(fieldNumber: 1, value: 2)
-@@ -155,6 +184,13 @@ func fields(_ data: Data) throws -> [UInt32: [ProtoWireType]] {
+@@ -154,7 +183,16 @@ func fields(_ data: Data) throws -> [UInt32: [ProtoWireType]] {
+         let sub = try fields(SteamWorkshopRequests.subscription(itemID: 104_479_831, appID: 4000))
          require(sub[1] == [.varint] && sub[2] == [.varint] && sub[3] == [.varint] && sub[4] == [.varint], "Subscribe: item, list, app, notify the client")
          let many = try fields(SteamWorkshopRequests.details(appID: 4000, ids: Array(1...150)))
-         require(many[1]?.count == 100, "GetDetails asks for at most 100 items")
+-        require(many[1]?.count == 100, "GetDetails asks for at most 100 items")
++        require(many[1]?.count == 100 && many[4] == nil && many[8] == [.varint],
++                "GetDetails asks for short descriptions for at most 100 items in an ordinary lookup")
 +        var detailRequest = ProtobufDecoder(SteamWorkshopRequests.details(appID: 4000, ids: [42], full: true))
 +        var options: [UInt32: UInt64] = [:]
 +        while let tag = try detailRequest.readTag() {
 +            if tag.wireType == .varint { options[tag.fieldNumber] = try detailRequest.readVarint() }
 +            else { try detailRequest.skip(wireType: tag.wireType) }
 +        }
-+        require(options[4] == 1 && options[8] == 0, "GetDetails requests children and the full description only on the detail screen")
++        // Valve's short_description defaults to false. The encoder omits false booleans.
++        require(options[4] == 1 && options[8] == nil, "GetDetails requests children and the full description only on the detail screen")
  
          // The record.
          let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("workshop-\(getpid())")
