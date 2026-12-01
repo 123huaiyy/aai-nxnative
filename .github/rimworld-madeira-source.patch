@@ -145,7 +145,7 @@ index 0000000..6c8fdb0
 +
 +真机上用相同存档依次检查主菜单、进地牢、完整战斗、道具拖拽和保存重开。按住 A 或 D 时用另一根手指点击游戏，测试 Shift 锁定、双指轻点、长按阈值和自动隐藏齿轮。修改 HUD 后重开确认读取 `hud_config.json`。云端包使用 Wine 的 C++ 运行库。当游戏报告缺少微软运行库时，可按 [上游说明](tools/fetch-vcruntime.md) 准备用户本地的 VC++ 运行库。
 diff --git a/app/Madeira.xcodeproj/project.pbxproj b/app/Madeira.xcodeproj/project.pbxproj
-index cf86a5a..636ef68 100644
+index cf86a5a..1d4f48e 100644
 --- a/app/Madeira.xcodeproj/project.pbxproj
 +++ b/app/Madeira.xcodeproj/project.pbxproj
 @@ -99,6 +99,8 @@
@@ -217,37 +217,73 @@ index cf86a5a..636ef68 100644
  				CODE_SIGN_IDENTITY = "Apple Development";
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 9;
++				CURRENT_PROJECT_VERSION = 10;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				GENERATE_INFOPLIST_FILE = NO;
  				HEADER_SEARCH_PATHS = (
+@@ -1383,7 +1392,7 @@
+ 					"$(SRCROOT)/../FEX/build-ios/External/SoftFloat-3e",
+ 					"$(SRCROOT)/Madeira",
+ 				);
+-				MARKETING_VERSION = 0.2.0;
++				MARKETING_VERSION = 0.2.1;
+ 				PRODUCT_BUNDLE_IDENTIFIER = "$(MADEIRA_BUNDLE_IDENTIFIER)";
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+ 				PROVISIONING_PROFILE_SPECIFIER = "";
 @@ -1403,7 +1412,7 @@
  				"OTHER_LDFLAGS[sdk=iphoneos*]" = ("$(inherited)", "$(MADEIRA_VULKAN_LDFLAGS)");
  				CODE_SIGN_ENTITLEMENTS = Madeira/Madeira.entitlements;
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 9;
++				CURRENT_PROJECT_VERSION = 10;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				GENERATE_INFOPLIST_FILE = NO;
  				HEADER_SEARCH_PATHS = (
+@@ -1435,7 +1444,7 @@
+ 					"$(SRCROOT)/../FEX/build-ios/External/SoftFloat-3e",
+ 					"$(SRCROOT)/Madeira",
+ 				);
+-				MARKETING_VERSION = 0.2.0;
++				MARKETING_VERSION = 0.2.1;
+ 				PRODUCT_BUNDLE_IDENTIFIER = "$(MADEIRA_BUNDLE_IDENTIFIER)";
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+ 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 @@ -1453,7 +1462,7 @@
  				APPLICATION_EXTENSION_API_ONLY = YES;
  				CODE_SIGN_IDENTITY = "Apple Development";
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 9;
++				CURRENT_PROJECT_VERSION = 10;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(SRCROOT)/Frameworks/StikJIT.xcframework/ios-arm64";
  				GENERATE_INFOPLIST_FILE = NO;
+@@ -1463,7 +1472,7 @@
+ 					"$(inherited)",
+ 					"@executable_path/../../Frameworks",
+ 				);
+-				MARKETING_VERSION = 0.2.0;
++				MARKETING_VERSION = 0.2.1;
+ 				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
+ 					"$(inherited)",
+ 					"-framework",
 @@ -1484,7 +1493,7 @@
  			buildSettings = {
  				APPLICATION_EXTENSION_API_ONLY = YES;
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 9;
++				CURRENT_PROJECT_VERSION = 10;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(SRCROOT)/Frameworks/StikJIT.xcframework/ios-arm64";
  				GENERATE_INFOPLIST_FILE = NO;
+@@ -1494,7 +1503,7 @@
+ 					"$(inherited)",
+ 					"@executable_path/../../Frameworks",
+ 				);
+-				MARKETING_VERSION = 0.2.0;
++				MARKETING_VERSION = 0.2.1;
+ 				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
+ 					"$(inherited)",
+ 					"-framework",
 diff --git a/app/Madeira/Assets.xcassets/DarkestLauncherArt.imageset/AbbeyGate.png b/app/Madeira/Assets.xcassets/DarkestLauncherArt.imageset/AbbeyGate.png
 new file mode 100644
 index 0000000000000000000000000000000000000000..69de16799eff9ef6c5fa8d814654298644c9583d
@@ -85088,6 +85124,56 @@ index 0000000..8ace99a
 + }
 + 
 + fextl::string RecoverGuestProgramFilename(fextl::string Program, bool ExecFDInterp, int ProgramFDFromEnv) {
+diff --git a/build/fex-patches/0003-ios-arm64ec-skip-internal-free-notifications.patch b/build/fex-patches/0003-ios-arm64ec-skip-internal-free-notifications.patch
+new file mode 100644
+index 0000000..6436769
+--- /dev/null
++++ b/build/fex-patches/0003-ios-arm64ec-skip-internal-free-notifications.patch
+@@ -0,0 +1,44 @@
++diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
++index 2a76ec2..bcdc9ba 100644
++--- a/Source/Windows/ARM64EC/Module.cpp
+++++ b/Source/Windows/ARM64EC/Module.cpp
++@@ -1053,9 +1053,9 @@ NTSTATUS ProcessInit() {
++  * __DATE__/__TIME__ below is compiler-generated and therefore the
++  * authoritative identity; if the two disagree, the tag is wrong, not the
++  * build. */
++ #define MADEIRA_REV "ml908"
++-  LogMan::Msg::EFmt("[build-id] xtajit64 rev=" MADEIRA_REV " compiled " __DATE__ " " __TIME__);
+++  LogMan::Msg::EFmt("[build-id] xtajit64 rev=" MADEIRA_REV " internal-free-guard compiled " __DATE__ " " __TIME__);
++ #ifdef FEX_IOS_HOST
++   /* ml751: flush the VA band selector's beacons.
++    *
++    * ios_fex_band_select() runs during rpmalloc init, before the ARM64EC TEB
++diff --git a/Source/Windows/Common/WinAPI/Alloc.cpp b/Source/Windows/Common/WinAPI/Alloc.cpp
++index 95af6f4..3cb19a7 100644
++--- a/Source/Windows/Common/WinAPI/Alloc.cpp
+++++ b/Source/Windows/Common/WinAPI/Alloc.cpp
++@@ -103,8 +103,24 @@ DLLEXPORT_FUNC(void*, VirtualAlloc2,
++   return BaseAddress;
++ }
++ 
++ DLLEXPORT_FUNC(WINBOOL, VirtualFree, (void* lpAddress, SIZE_T dwSize, DWORD dwFreeType)) {
+++#if defined(FEX_IOS_HOST) && defined(_M_ARM64EC)
+++  // This private shim releases FEX's own allocations. When a JIT cache
+++  // erases an entry or retires a code buffer it can free memory with the
+++  // cache locked. Notifying FEX of that free re-enters the cache's locks.
+++  // Use Wine's existing callback guard for this syscall; guest calls to
+++  // kernelbase/ntdll still take the normal memory-notification path.
+++  const auto* Teb = GetCurrentTEB();
+++  auto* CPUArea = Teb ? Teb->ChpeV2CpuAreaInfo : nullptr;
+++  if (CPUArea) {
+++    const auto WasInCallback = CPUArea->InSyscallCallback;
+++    CPUArea->InSyscallCallback = TRUE;
+++    const auto Status = NtFreeVirtualMemory(NtCurrentProcess(), &lpAddress, &dwSize, dwFreeType);
+++    CPUArea->InSyscallCallback = WasInCallback;
+++    return WinAPIReturn(Status);
+++  }
+++#endif
++   return WinAPIReturn(NtFreeVirtualMemory(NtCurrentProcess(), &lpAddress, &dwSize, dwFreeType));
++ }
++ 
++ DLLEXPORT_FUNC(WINBOOL, FlushInstructionCache, (HANDLE hProcess, const void* lpBaseAddress, SIZE_T dwSize)) {
 diff --git a/build/fex-patches/README.md b/build/fex-patches/README.md
 index f7e0fb2..b6406af 100644
 --- a/build/fex-patches/README.md
