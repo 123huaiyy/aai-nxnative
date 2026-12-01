@@ -83424,20 +83424,31 @@ index 9d6179b..56ae231 100644
                              Link("Install StikDebug",
                                   destination: URL(string: "https://github.com/StikDebug/StikDebug/releases/latest")!)
 diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
-index 651c0d2..68e7821 100644
+index 651c0d2..0565882 100644
 --- a/app/Madeira/Library.swift
 +++ b/app/Madeira/Library.swift
-@@ -363,6 +363,9 @@ struct LibraryEntry: Codable, Identifiable {
+@@ -363,6 +363,20 @@ struct LibraryEntry: Codable, Identifiable {
      /// stand for, then its own config, which wins where both set a key.
      var gameConfigText: String? {
          var lines: [String] = []
 +        if DarkestPort.uses(self), MadeiraConfig.get("env.MADEIRA_NLS_EXTRA") == nil {
 +            lines.append("env.MADEIRA_NLS_EXTRA = 1")
 +        }
++        if DarkestPort.isSpire2, DarkestPort.uses(self) {
++            let defaults = [
++                ("pool-split", "1"),
++                ("pool-page-fit", "1"),
++                ("env.DOTNET_GCRegionRange", "100000000"),
++                ("env.DOTNET_EnableWriteXorExecute", "0"),
++            ]
++            for (key, value) in defaults where MadeiraConfig.get(key) == nil {
++                lines.append("\(key) = \(value)")
++            }
++        }
          if let metalFXUpscale { lines.append("metalfx-upscale = \(metalFXUpscale)") }
          if largeReservations == true { lines.append("oversize-reserve = 1") }
          if let config, !config.isEmpty { lines.append(config) }
-@@ -856,6 +859,7 @@ struct LibraryEntry: Codable, Identifiable {
+@@ -856,6 +870,7 @@ struct LibraryEntry: Codable, Identifiable {
          // "The game"'s identity and the launch's working folder, for this launch only
          // (the bridge reads and clears them); every other launch starts without them.
          unsetenv("MADEIRA_STEAM_APPID"); unsetenv("MADEIRA_STEAM_APPPATH"); unsetenv("MADEIRA_WORKDIR"); unsetenv("MADEIRA_NO_STEAM_IDENTITY")
@@ -83445,7 +83456,7 @@ index 651c0d2..68e7821 100644
          if steamAppID != nil {
              // A Steam game through Madeira Dock: Dock has set what starts (ContentView.startDock);
              // the virtual monitor follows this entry's Resolution, as below. "The game" starts
-@@ -883,6 +887,10 @@ struct LibraryEntry: Codable, Identifiable {
+@@ -883,6 +898,10 @@ struct LibraryEntry: Codable, Identifiable {
          // ml2310: a game from another store is not a Steam game. With the bridge's fixed Steam
          // identity its launcher took its Steam path and failed; env.MADEIRA_STORE_STEAM_IDENTITY=1
          // publishes it as before.
@@ -83456,7 +83467,7 @@ index 651c0d2..68e7821 100644
          if epicAppName != nil, MadeiraConfig.get("env.MADEIRA_STORE_STEAM_IDENTITY") != "1" {
              setenv("MADEIRA_NO_STEAM_IDENTITY", "1", 1)
          }
-@@ -1532,6 +1540,12 @@ final class LibraryModel: ObservableObject {
+@@ -1532,6 +1551,12 @@ final class LibraryModel: ObservableObject {
      static func relativeToDrive(_ url: URL) -> String? {
          let path = url.resolvingSymlinksInPath().standardizedFileURL.path
          if path.hasPrefix(drive.path + "/") { return String(path.dropFirst(drive.path.count + 1)) }
@@ -84983,6 +84994,133 @@ index c2f88ad..65e6e7c 100644
              fprintf(stderr, "[iOS env] INCLUDED: %s\n", str);
      }
      *pos = ptr - env;
+diff --git a/build/ntdll-unix/server_ios.c b/build/ntdll-unix/server_ios.c
+index dd92c34..bf80ef1 100644
+--- a/build/ntdll-unix/server_ios.c
++++ b/build/ntdll-unix/server_ios.c
+@@ -3546,7 +3546,7 @@ static int ios_ldst_ea( uint32_t insn, const arm_thread_state64_t *st, uint64_t
+ }
+ 
+ int ios_store_split_crossing( uint32_t insn, arm_thread_state64_t *st, const arm_neon_state64_t *neon,
+-                              uintptr_t rx, uintptr_t rw, size_t sz );   /* ml1289, signal_arm64_ios.c */
++                              uintptr_t rx, uintptr_t rw, size_t sz, uintptr_t *blocked );   /* ml1289, signal_arm64_ios.c */
+ 
+ static void ios_stuck_store_check( void )
+ {
+@@ -3616,7 +3616,7 @@ static void ios_stuck_store_check( void )
+             unsigned hits = ++ios_stuck[slot].hits;
+             int r = ios_store_split_crossing( insn, &st, have_neon ? &neon : NULL,
+                                               (uintptr_t)ios_jit_rx_base_global, (uintptr_t)ios_jit_rw_base_global,
+-                                              ios_jit_pool_size_global );
++                                              ios_jit_pool_size_global, NULL );
+             if (r > 0)
+             {
+                 __darwin_arm_thread_state64_set_pc_fptr( st, (void *)(uintptr_t)(pc + 4) );
+diff --git a/build/ntdll-unix/signal_arm64_ios.c b/build/ntdll-unix/signal_arm64_ios.c
+index 6016b19..60ef586 100644
+--- a/build/ntdll-unix/signal_arm64_ios.c
++++ b/build/ntdll-unix/signal_arm64_ios.c
+@@ -2271,6 +2271,21 @@ static int ios_alias_write( uintptr_t addr, const void *source, size_t size, uin
+     return 1;
+ }
+ 
++/* FEX can emit an unaligned Q store into an anonymous guest code buffer.
++ * The host view is RX even after FEX restores logical guest write access. */
++static int ios_alias_store_q( uint32_t insn, const arm_thread_state64_t *st,
++                              const arm_neon_state64_t *neon, uintptr_t fault )
++{
++    uintptr_t base, address, blocked;
++    unsigned rn = (insn >> 5) & 31, rt = insn & 31;
++
++    if (!neon || (insn & 0xffc00000u) != 0x3d800000u || !ios_write_alias( fault )) return 0;
++    base = rn == 31 ? st->__sp : rn == 30 ? st->__lr : rn == 29 ? st->__fp : st->__x[rn];
++    address = base + 16 * ((insn >> 10) & 0xfff);
++    if (fault < address || fault - address >= 16) return 0;
++    return ios_alias_write( address, &neon->__v[rt], 16, &blocked, 1 );
++}
++
+ /* GPR STP/STNP, including pre/post-index writeback. gpr[31] is SP when
+  * used as a base, but register 31 as a store source is always zero. */
+ static int ios_alias_store_pair( uint32_t insn, uintptr_t addr, uint64_t gpr[32], uintptr_t *blocked,
+@@ -3040,13 +3055,15 @@ static inline void ios_note_guest_delivery( uint64_t thread )
+  * Store-release forms are left alone: a crossing STLR/STLUR is misaligned and
+  * takes the alignment-fault path instead.
+  *
+- * Returns 1 (written), -1 (refused: a page of the store has no alias) or 0
+- * (not a crossing store this helper decodes; the per-encoding cases run).
++ * Returns 1 if written, -1 if refused, or 0 if not a decoded crossing store.
++ * A nonzero blocked address identifies a logical guest protection fault. The
++ * caller delivers it for the blocked page, even if the hardware reported an
++ * address in the preceding page.
+  * ml1292: also called by the thread sampler (server_ios.c) to complete a store
+  * the kernel keeps faulting on, with the thread suspended. */
+ int ios_store_split_crossing( uint32_t insn, arm_thread_state64_t *st,
+                                      const arm_neon_state64_t *neon,
+-                                     uintptr_t rx, uintptr_t rw, size_t sz )
++                                     uintptr_t rx, uintptr_t rw, size_t sz, uintptr_t *blocked )
+ {
+     extern uintptr_t ios_jit_anon_alias_lookup( uintptr_t fault_addr );
+     extern void ios_jit_anon_alias_note_write( unsigned long long );
+@@ -3061,6 +3078,7 @@ int ios_store_split_crossing( uint32_t insn, arm_thread_state64_t *st,
+     unsigned bytes, elem, rt2 = (insn >> 10) & 31, parts = 0, done = 0, i, part_len[2];
+     uintptr_t part_rw[2];
+ 
++    if (blocked) *blocked = 0;
+     if ((insn & 0x3a000000u) == 0x28000000u)                    /* STP/STNP and SIMD&FP pairs */
+     {
+         const unsigned mode = (insn >> 23) & 3;              /* 0 stnp, 1 post, 2 offset, 3 pre */
+@@ -3129,9 +3147,17 @@ int ios_store_split_crossing( uint32_t insn, arm_thread_state64_t *st,
+         if (len > 0x4000 - (a & 0x3fff)) len = 0x4000 - (unsigned)(a & 0x3fff);
+         part_rw[parts] = (rx && rw && len <= sz && a >= rx && a - rx <= sz - len)
+                          ? rw + (a - rx) : ios_write_alias( (uintptr_t)a );
+-        if (part_rw[parts] && (ios_write_alias( a + len - 1 ) != part_rw[parts] + len - 1 ||
+-            (honor_guest_prot && (ios_alias_write_is_trapped( a ) || ios_alias_write_is_trapped( a + len - 1 )))))
++        if (honor_guest_prot && ios_alias_write_is_trapped( a ))
++        {
++            if (blocked) *blocked = a;
+             return -1;
++        }
++        if (honor_guest_prot && ios_alias_write_is_trapped( a + len - 1 ))
++        {
++            if (blocked) *blocked = (a + len - 1) & ~(uintptr_t)0xfff;
++            return -1;
++        }
++        if (part_rw[parts] && ios_write_alias( a + len - 1 ) != part_rw[parts] + len - 1) return -1;
+         if (!part_rw[parts])
+         {
+             /* A page with no alias that is plain writable memory (the aliased page is
+@@ -5246,7 +5272,7 @@ static void *ios_mach_exception_thread( void *arg )
+                     /* ml1289: a store that crosses a 16 KB page is written per page here;
+                      * every other store goes on to its per-encoding case below. */
+                     const int split_r = ios_store_split_crossing( insn, &state, have_neon ? &neon_state : NULL,
+-                                                                  rx, rw, sz );
++                                                                  rx, rw, sz, &alias_fault );
+                     if (split_r)
+                     {
+                         if (split_r > 0) emulated = 1;
+@@ -10009,7 +10035,9 @@ static int ios_mach_deliver_guest_exception_inner( thread_t thread, arm_thread_s
+             if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)pc,
+                                         sizeof(a_insn), (mach_vm_address_t)&a_insn,
+                                         &got ) == KERN_SUCCESS && got == sizeof(a_insn) &&
+-                ios_emulate_unaligned_guest_access( &uc, a_insn, fault_addr ))
++                ((rec.ExceptionInformation[0] == EXCEPTION_WRITE_FAULT &&
++                  ios_alias_store_q( a_insn, &mc.__ss, have_neon ? neon : NULL, fault_addr )) ||
++                 ios_emulate_unaligned_guest_access( &uc, a_insn, fault_addr )))
+             {
+                 PC_sig(&uc) += 4;
+                 *state = mc.__ss;
+@@ -15976,7 +16004,10 @@ static void bus_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+                  * only the log lines are rate-limited, and every line carries
+                  * the totals so silence can never be mistaken for zero. */
+                 static unsigned long ua_emu_n, ua_simd_n, ua_other_n;
+-                if (ios_emulate_unaligned_guest_access(bus_ctx, a_insn, (uintptr_t)siginfo->si_addr))
++                if ((vrec.ExceptionInformation[0] == EXCEPTION_WRITE_FAULT &&
++                     ios_alias_store_q( a_insn, &bus_ctx->uc_mcontext->__ss, &bus_ctx->uc_mcontext->__ns,
++                                        (uintptr_t)siginfo->si_addr )) ||
++                    ios_emulate_unaligned_guest_access(bus_ctx, a_insn, (uintptr_t)siginfo->si_addr))
+                 {
+                     if (++ua_emu_n <= 16 || (ua_emu_n % 4096) == 0)
+                         ERR("[unaligned-guest] emulated insn=0x%08x addr=%p pc=%p "
 diff --git a/build/windows-runtime/build.sh b/build/windows-runtime/build.sh
 index 1307e2e..8dc832a 100755
 --- a/build/windows-runtime/build.sh
@@ -85305,6 +85443,64 @@ index 0000000..cc4c667
 +                           "enum SteamInstallScripts {", keys, "}", registry, "}", checks])
 +    main.write_text(assembled, encoding="utf-8")
 +    subprocess.run([os.environ.get("SWIFT", "swift"), str(main), directory], check=True)
+diff --git a/tests/host/check-jit-alias-write-fault.py b/tests/host/check-jit-alias-write-fault.py
+index 26bd349..81a51cc 100644
+--- a/tests/host/check-jit-alias-write-fault.py
++++ b/tests/host/check-jit-alias-write-fault.py
+@@ -85,6 +85,7 @@ code += function('static uintptr_t ios_write_alias( uintptr_t addr )')
+ code += function('static int ios_mach_emulate_casp(uint32_t insn, uintptr_t rw_addr, uint64_t gpr[29])')
+ code += function('static int ios_alias_write_is_trapped( uintptr_t addr )')
+ code += function('static int ios_alias_write( uintptr_t addr, const void *source, size_t size, uintptr_t *blocked,\n                            int honor_guest_prot )')
++code += function('static int ios_alias_store_q( uint32_t insn, const arm_thread_state64_t *st,')
+ code += function('static int ios_alias_store_pair( uint32_t insn, uintptr_t addr, uint64_t gpr[32], uintptr_t *blocked,\n                                 int honor_guest_prot )')
+ code += function('int ios_store_split_crossing( uint32_t insn, arm_thread_state64_t *st,')
+ code += r'''
+@@ -251,16 +252,42 @@ int main(void)
+     uint32_t pair = stp(1, 1, 2, 29, 30, 31);
+     trapped_page = second_rx;
+     memset(backing, 0x5a, 3 * 0x4000);
+-    assert(ios_store_split_crossing(pair, &state, NULL, 0, 0, 0) == -1);
++    assert(ios_store_split_crossing(pair, &state, NULL, 0, 0, 0, &blocked) == -1);
+     assert(backing[0x3fff] == 0x5a && state.__sp == second_rx - 8);
+     trapped_page = 0;
+-    assert(ios_store_split_crossing(pair, &state, NULL, 0, 0, 0) == 1);
++    assert(ios_store_split_crossing(pair, &state, NULL, 0, 0, 0, &blocked) == 1);
+     assert(state.__sp == second_rx + 8);
+     assert(*(uint64_t *)(backing + 0x4000 - 8) == 11 && *(uint64_t *)(backing + 0x8000) == 22);
+     state.__fp = second_rx - 8; state.__x[0] = 33; state.__x[1] = 44;
+-    assert(ios_store_split_crossing(stp(1, 1, 2, 0, 1, 29), &state, NULL, 0, 0, 0) == 1);
++    assert(ios_store_split_crossing(stp(1, 1, 2, 0, 1, 29), &state, NULL, 0, 0, 0, &blocked) == 1);
+     assert(state.__fp == second_rx + 8 && state.__lr == 22);
+     assert(*(uint64_t *)(backing + 0x4000 - 8) == 33 && *(uint64_t *)(backing + 0x8000) == 44);
++    /* A CoreCLR STUR X22, [X6] spans the last three bytes of one alias and
++       the first five of the next. Dispatch SMC to the blocked second page. */
++    memset(backing, 0x5a, 3 * 0x4000);
++    state.__x[6] = second_rx - 3;
++    state.__x[22] = 0x0807060504030201ull;
++    trapped_page = second_rx;
++    assert(ios_store_split_crossing(0xf80000d6u, &state, NULL, 0, 0, 0, &blocked) == -1);
++    assert(blocked == second_rx && backing[0x3ffd] == 0x5a && backing[0x8000] == 0x5a);
++    trapped_page = 0;
++    assert(ios_store_split_crossing(0xf80000d6u, &state, NULL, 0, 0, 0, &blocked) == 1);
++    assert(!blocked && state.__x[6] == second_rx - 3);
++    const unsigned char coreclr_bytes[] = {1, 2, 3, 4, 5, 6, 7, 8};
++    assert(!memcmp(backing + 0x3ffd, coreclr_bytes, 3) &&
++           !memcmp(backing + 0x8000, coreclr_bytes + 3, 5));
++    /* STR Q1, [X0] must copy the NEON value and honor logical guest RX. */
++    arm_neon_state64_t neon = {0};
++    state.__x[0] = second_rx + 0x29fc;
++    memset(&neon.__v[1], 0xa5, sizeof(neon.__v[1]));
++    trapped_page = second_rx + 0x2000;
++    assert(!ios_alias_store_q(0x3d800001u, &state, &neon, state.__x[0]));
++    assert(backing[0xa9fc] == 0x5a);
++    trapped_page = 0;
++    assert(!ios_alias_store_q(0x3dc00001u, &state, &neon, state.__x[0]));
++    assert(!ios_alias_store_q(0x3d800001u, &state, &neon, state.__x[0] + 16));
++    assert(ios_alias_store_q(0x3d800001u, &state, &neon, state.__x[0]));
++    assert(!memcmp(backing + 0xa9fc, &neon.__v[1], 16));
+     /* Low pool views use the main pool's alias distance, with their own bounds. */
+     ios_jit_rx_base_global = (void *)(anon_rx + 0x100000);
+     ios_jit_rw_base_global = (void *)((uintptr_t)backing + 0x100000);
 diff --git a/tests/host/check-jit-method.py b/tests/host/check-jit-method.py
 index 5184340..89b5f28 100644
 --- a/tests/host/check-jit-method.py
