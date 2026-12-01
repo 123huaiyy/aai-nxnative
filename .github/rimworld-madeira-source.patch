@@ -85316,7 +85316,7 @@ index 0000000..8268735
 +     {
 diff --git a/tests/host/check-darkest-hud.py b/tests/host/check-darkest-hud.py
 new file mode 100644
-index 0000000..def6b67
+index 0000000..0ee6251
 --- /dev/null
 +++ b/tests/host/check-darkest-hud.py
 @@ -0,0 +1,268 @@
@@ -85574,8 +85574,8 @@ index 0000000..def6b67
 +let about = rimMod.appendingPathComponent("About")
 +try fm.createDirectory(at: about, withIntermediateDirectories: true)
 +try Data("<ModMetaData/>".utf8).write(to: about.appendingPathComponent("About.xml"))
-+precondition(DarkestWorkshop.modFolder(in: rimItem) == rimMod)
-+precondition(DarkestWorkshop.modFolder(in: rimMod) == rimMod)
++precondition(DarkestWorkshop.modFolder(in: rimItem)?.standardizedFileURL.path == rimMod.standardizedFileURL.path)
++precondition(DarkestWorkshop.modFolder(in: rimMod)?.standardizedFileURL.path == rimMod.standardizedFileURL.path)
 +precondition(DarkestWorkshop.modFolder(in: about) == nil)
 +print("RimWorld active controls and About/About.xml Workshop imports verified")
 +
