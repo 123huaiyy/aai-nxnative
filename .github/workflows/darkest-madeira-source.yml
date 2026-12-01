@@ -50,7 +50,7 @@ jobs:
         run: |
           test "$CONFIGURATION" = Release || test "$CONFIGURATION" = Debug
           plutil -lint app/Madeira/Info.plist app/Madeira.xcodeproj/project.pbxproj
-          xcrun swiftc -frontend -parse app/Madeira/DarkestPort.swift app/Madeira/DarkestHUD.swift
+          xcrun swiftc -frontend -parse app/Madeira/DarkestPort.swift app/Madeira/DarkestHUD.swift app/Madeira/DarkestFontCompat.swift app/Madeira/DarkestModCompat.swift app/Madeira/DarkestWorkshopHub.swift
       - name: Check Steam connection recovery
         if: hashFiles('tests/host/check-steam-cm-transport.py') != ''
         run: python3 tests/host/check-steam-cm-transport.py
