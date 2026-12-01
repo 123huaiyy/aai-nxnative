@@ -85126,60 +85126,10 @@ index 0000000..8ace99a
 + fextl::string RecoverGuestProgramFilename(fextl::string Program, bool ExecFDInterp, int ProgramFDFromEnv) {
 diff --git a/build/fex-patches/0003-ios-arm64ec-skip-internal-free-notifications.patch b/build/fex-patches/0003-ios-arm64ec-skip-internal-free-notifications.patch
 new file mode 100644
-index 0000000..6436769
+index 0000000..67d5edb
 --- /dev/null
 +++ b/build/fex-patches/0003-ios-arm64ec-skip-internal-free-notifications.patch
-@@ -0,0 +1,44 @@
-+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-+index 2a76ec2..bcdc9ba 100644
-+--- a/Source/Windows/ARM64EC/Module.cpp
-++++ b/Source/Windows/ARM64EC/Module.cpp
-+@@ -1053,9 +1053,9 @@ NTSTATUS ProcessInit() {
-+  * __DATE__/__TIME__ below is compiler-generated and therefore the
-+  * authoritative identity; if the two disagree, the tag is wrong, not the
-+  * build. */
-+ #define MADEIRA_REV "ml908"
-+-  LogMan::Msg::EFmt("[build-id] xtajit64 rev=" MADEIRA_REV " compiled " __DATE__ " " __TIME__);
-++  LogMan::Msg::EFmt("[build-id] xtajit64 rev=" MADEIRA_REV " internal-free-guard compiled " __DATE__ " " __TIME__);
-+ #ifdef FEX_IOS_HOST
-+   /* ml751: flush the VA band selector's beacons.
-+    *
-+    * ios_fex_band_select() runs during rpmalloc init, before the ARM64EC TEB
-+diff --git a/Source/Windows/Common/WinAPI/Alloc.cpp b/Source/Windows/Common/WinAPI/Alloc.cpp
-+index 95af6f4..3cb19a7 100644
-+--- a/Source/Windows/Common/WinAPI/Alloc.cpp
-++++ b/Source/Windows/Common/WinAPI/Alloc.cpp
-+@@ -103,8 +103,24 @@ DLLEXPORT_FUNC(void*, VirtualAlloc2,
-+   return BaseAddress;
-+ }
-+ 
-+ DLLEXPORT_FUNC(WINBOOL, VirtualFree, (void* lpAddress, SIZE_T dwSize, DWORD dwFreeType)) {
-++#if defined(FEX_IOS_HOST) && defined(_M_ARM64EC)
-++  // This private shim releases FEX's own allocations. When a JIT cache
-++  // erases an entry or retires a code buffer it can free memory with the
-++  // cache locked. Notifying FEX of that free re-enters the cache's locks.
-++  // Use Wine's existing callback guard for this syscall; guest calls to
-++  // kernelbase/ntdll still take the normal memory-notification path.
-++  const auto* Teb = GetCurrentTEB();
-++  auto* CPUArea = Teb ? Teb->ChpeV2CpuAreaInfo : nullptr;
-++  if (CPUArea) {
-++    const auto WasInCallback = CPUArea->InSyscallCallback;
-++    CPUArea->InSyscallCallback = TRUE;
-++    const auto Status = NtFreeVirtualMemory(NtCurrentProcess(), &lpAddress, &dwSize, dwFreeType);
-++    CPUArea->InSyscallCallback = WasInCallback;
-++    return WinAPIReturn(Status);
-++  }
-++#endif
-+   return WinAPIReturn(NtFreeVirtualMemory(NtCurrentProcess(), &lpAddress, &dwSize, dwFreeType));
-+ }
-+ 
-+ DLLEXPORT_FUNC(WINBOOL, FlushInstructionCache, (HANDLE hProcess, const void* lpBaseAddress, SIZE_T dwSize)) {
-diff --git a/build/fex-patches/0004-ios-arm64ec-isolate-native-cache-flushes.patch b/build/fex-patches/0004-ios-arm64ec-isolate-native-cache-flushes.patch
-new file mode 100644
-index 0000000..a692ec4
---- /dev/null
-+++ b/build/fex-patches/0004-ios-arm64ec-isolate-native-cache-flushes.patch
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,226 @@
 +diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +index 24b4b1d..6ae4216 100644
 +--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
@@ -85315,7 +85265,7 @@ index 0000000..a692ec4
 + #endif
 + }
 +diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-+index bcdc9ba..3434ee1 100644
++index 2a76ec2..3434ee1 100644
 +--- a/Source/Windows/ARM64EC/Module.cpp
 ++++ b/Source/Windows/ARM64EC/Module.cpp
 +@@ -1053,9 +1053,9 @@ NTSTATUS ProcessInit() {
@@ -85323,7 +85273,7 @@ index 0000000..a692ec4
 +  * authoritative identity; if the two disagree, the tag is wrong, not the
 +  * build. */
 + #define MADEIRA_REV "ml908"
-+-  LogMan::Msg::EFmt("[build-id] xtajit64 rev=" MADEIRA_REV " internal-free-guard compiled " __DATE__ " " __TIME__);
++-  LogMan::Msg::EFmt("[build-id] xtajit64 rev=" MADEIRA_REV " compiled " __DATE__ " " __TIME__);
 ++  LogMan::Msg::EFmt("[build-id] xtajit64 rev=" MADEIRA_REV " internal-free-guard native-icache-guard compiled " __DATE__ " " __TIME__);
 + #ifdef FEX_IOS_HOST
 +   /* ml751: flush the VA band selector's beacons.
@@ -85352,29 +85302,15 @@ index 0000000..a692ec4
 +       log_hex("[FEX-iOS]   scan-patched broken sites: count=", (uint64_t)patched);
 +       log_hex("[FEX-iOS]   scan-skipped already-ok pair-0 sites: count=", (uint64_t)already_ok);
 +diff --git a/Source/Windows/Common/WinAPI/Alloc.cpp b/Source/Windows/Common/WinAPI/Alloc.cpp
-+index 3cb19a7..9e62492 100644
++index 95af6f4..9e62492 100644
 +--- a/Source/Windows/Common/WinAPI/Alloc.cpp
 ++++ b/Source/Windows/Common/WinAPI/Alloc.cpp
-+@@ -102,29 +102,50 @@ DLLEXPORT_FUNC(void*, VirtualAlloc2,
++@@ -102,13 +102,50 @@ DLLEXPORT_FUNC(void*, VirtualAlloc2,
 +   }
 +   return BaseAddress;
 + }
 + 
-+-DLLEXPORT_FUNC(WINBOOL, VirtualFree, (void* lpAddress, SIZE_T dwSize, DWORD dwFreeType)) {
-+ #if defined(FEX_IOS_HOST) && defined(_M_ARM64EC)
-+-  // This private shim releases FEX's own allocations. When a JIT cache
-+-  // erases an entry or retires a code buffer it can free memory with the
-+-  // cache locked. Notifying FEX of that free re-enters the cache's locks.
-+-  // Use Wine's existing callback guard for this syscall; guest calls to
-+-  // kernelbase/ntdll still take the normal memory-notification path.
-+-  const auto* Teb = GetCurrentTEB();
-+-  auto* CPUArea = Teb ? Teb->ChpeV2CpuAreaInfo : nullptr;
-+-  if (CPUArea) {
-+-    const auto WasInCallback = CPUArea->InSyscallCallback;
-+-    CPUArea->InSyscallCallback = TRUE;
-+-    const auto Status = NtFreeVirtualMemory(NtCurrentProcess(), &lpAddress, &dwSize, dwFreeType);
-+-    CPUArea->InSyscallCallback = WasInCallback;
-+-    return WinAPIReturn(Status);
+++#if defined(FEX_IOS_HOST) && defined(_M_ARM64EC)
 ++namespace {
 ++// These private shims operate on FEX's own memory. A block delinker flushes
 ++// a translated ARM64 branch while CodeBufferListLock is held. Reflecting that
@@ -85390,7 +85326,7 @@ index 0000000..a692ec4
 ++      Previous = Area->InSyscallCallback;
 ++      Area->InSyscallCallback = TRUE;
 ++    }
-+   }
+++  }
 ++
 ++  ~ScopedNativeMemoryOperation() {
 ++    if (Area) {
@@ -85405,10 +85341,10 @@ index 0000000..a692ec4
 ++} // namespace
 ++#endif
 ++
-++DLLEXPORT_FUNC(WINBOOL, VirtualFree, (void* lpAddress, SIZE_T dwSize, DWORD dwFreeType)) {
++ DLLEXPORT_FUNC(WINBOOL, VirtualFree, (void* lpAddress, SIZE_T dwSize, DWORD dwFreeType)) {
 ++#if defined(FEX_IOS_HOST) && defined(_M_ARM64EC)
 ++  const ScopedNativeMemoryOperation Guard;
-+ #endif
+++#endif
 +   return WinAPIReturn(NtFreeVirtualMemory(NtCurrentProcess(), &lpAddress, &dwSize, dwFreeType));
 + }
 + 
