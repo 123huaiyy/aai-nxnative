@@ -145,7 +145,7 @@ index 0000000..6c8fdb0
 +
 +真机上用相同存档依次检查主菜单、进地牢、完整战斗、道具拖拽和保存重开。按住 A 或 D 时用另一根手指点击游戏，测试 Shift 锁定、双指轻点、长按阈值和自动隐藏齿轮。修改 HUD 后重开确认读取 `hud_config.json`。云端包使用 Wine 的 C++ 运行库。当游戏报告缺少微软运行库时，可按 [上游说明](tools/fetch-vcruntime.md) 准备用户本地的 VC++ 运行库。
 diff --git a/app/Madeira.xcodeproj/project.pbxproj b/app/Madeira.xcodeproj/project.pbxproj
-index cf86a5a..1d4f48e 100644
+index cf86a5a..4cba823 100644
 --- a/app/Madeira.xcodeproj/project.pbxproj
 +++ b/app/Madeira.xcodeproj/project.pbxproj
 @@ -99,6 +99,8 @@
@@ -217,7 +217,7 @@ index cf86a5a..1d4f48e 100644
  				CODE_SIGN_IDENTITY = "Apple Development";
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 10;
++				CURRENT_PROJECT_VERSION = 11;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				GENERATE_INFOPLIST_FILE = NO;
  				HEADER_SEARCH_PATHS = (
@@ -226,7 +226,7 @@ index cf86a5a..1d4f48e 100644
  					"$(SRCROOT)/Madeira",
  				);
 -				MARKETING_VERSION = 0.2.0;
-+				MARKETING_VERSION = 0.2.1;
++				MARKETING_VERSION = 0.2.2;
  				PRODUCT_BUNDLE_IDENTIFIER = "$(MADEIRA_BUNDLE_IDENTIFIER)";
  				PRODUCT_NAME = "$(TARGET_NAME)";
  				PROVISIONING_PROFILE_SPECIFIER = "";
@@ -235,7 +235,7 @@ index cf86a5a..1d4f48e 100644
  				CODE_SIGN_ENTITLEMENTS = Madeira/Madeira.entitlements;
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 10;
++				CURRENT_PROJECT_VERSION = 11;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				GENERATE_INFOPLIST_FILE = NO;
  				HEADER_SEARCH_PATHS = (
@@ -244,7 +244,7 @@ index cf86a5a..1d4f48e 100644
  					"$(SRCROOT)/Madeira",
  				);
 -				MARKETING_VERSION = 0.2.0;
-+				MARKETING_VERSION = 0.2.1;
++				MARKETING_VERSION = 0.2.2;
  				PRODUCT_BUNDLE_IDENTIFIER = "$(MADEIRA_BUNDLE_IDENTIFIER)";
  				PRODUCT_NAME = "$(TARGET_NAME)";
  				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -253,7 +253,7 @@ index cf86a5a..1d4f48e 100644
  				CODE_SIGN_IDENTITY = "Apple Development";
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 10;
++				CURRENT_PROJECT_VERSION = 11;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(SRCROOT)/Frameworks/StikJIT.xcframework/ios-arm64";
  				GENERATE_INFOPLIST_FILE = NO;
@@ -262,7 +262,7 @@ index cf86a5a..1d4f48e 100644
  					"@executable_path/../../Frameworks",
  				);
 -				MARKETING_VERSION = 0.2.0;
-+				MARKETING_VERSION = 0.2.1;
++				MARKETING_VERSION = 0.2.2;
  				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
  					"$(inherited)",
  					"-framework",
@@ -271,7 +271,7 @@ index cf86a5a..1d4f48e 100644
  				APPLICATION_EXTENSION_API_ONLY = YES;
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 10;
++				CURRENT_PROJECT_VERSION = 11;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(SRCROOT)/Frameworks/StikJIT.xcframework/ios-arm64";
  				GENERATE_INFOPLIST_FILE = NO;
@@ -280,7 +280,7 @@ index cf86a5a..1d4f48e 100644
  					"@executable_path/../../Frameworks",
  				);
 -				MARKETING_VERSION = 0.2.0;
-+				MARKETING_VERSION = 0.2.1;
++				MARKETING_VERSION = 0.2.2;
  				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
  					"$(inherited)",
  					"-framework",
@@ -85174,6 +85174,241 @@ index 0000000..6436769
 + }
 + 
 + DLLEXPORT_FUNC(WINBOOL, FlushInstructionCache, (HANDLE hProcess, const void* lpBaseAddress, SIZE_T dwSize)) {
+diff --git a/build/fex-patches/0004-ios-arm64ec-isolate-native-cache-flushes.patch b/build/fex-patches/0004-ios-arm64ec-isolate-native-cache-flushes.patch
+new file mode 100644
+index 0000000..b95d7b2
+--- /dev/null
++++ b/build/fex-patches/0004-ios-arm64ec-isolate-native-cache-flushes.patch
+@@ -0,0 +1,229 @@
++diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++index 24b4b1d..ed12d05 100644
++--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++@@ -22,13 +22,22 @@ $end_info$
++ // synchronization. The old inline dc/ic asm only broadcast the cache
++ // maintenance — a core already executing near the target kept stale
++ // icache lines (prefill NOPs) and slid into block-tail data: every
++ // Thumper-desktop ILL pc was exactly 64-byte cache-line aligned.
+++#if defined(ARCHITECTURE_arm64ec) && defined(_WIN32)
+++// Use CommonWindowsRuntime's private WinAPI shim in the translator DLL.
+++extern "C" __declspec(dllimport) int FlushInstructionCache(void* Process, const void* Address, unsigned long long Size);
+++#else
++ extern "C" long NtFlushInstructionCache(void* Handle, const void* Addr, unsigned long long Size);
+++#endif
++ namespace {
++-inline void IOSFlushOneInstr(void* RWAddr, void* RXAddr) {
++-  (void)RWAddr; // dcache clean by RX VA reaches the same physical lines (PIPT)
++-  NtFlushInstructionCache(reinterpret_cast<void*>(~0ull), RXAddr, 4);
+++inline void IOSFlushNativeCode(const void* RXAddr, std::size_t Size) {
+++  // Dcache clean by RX VA reaches the same physical lines (PIPT).
+++#if defined(ARCHITECTURE_arm64ec) && defined(_WIN32)
+++  FlushInstructionCache(reinterpret_cast<void*>(~0ull), RXAddr, Size);
+++#else
+++  NtFlushInstructionCache(reinterpret_cast<void*>(~0ull), RXAddr, Size);
+++#endif
++ }
++ }  // namespace
++ #endif
++ 
++@@ -538,10 +547,9 @@ static void DirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record,
++   __builtin___clear_cache(reinterpret_cast<char*>(FEXCore::DualMap::WriteAddr(reinterpret_cast<uint8_t*>(CallerAddress))),
++                           reinterpret_cast<char*>(FEXCore::DualMap::WriteAddr(reinterpret_cast<uint8_t*>(CallerAddress))) + 4);
++   sys_icache_invalidate(reinterpret_cast<void*>(CallerAddress), 4);
++ #elif defined(FEX_IOS_HOST)
++-  IOSFlushOneInstr(FEXCore::DualMap::WriteAddr(reinterpret_cast<void*>(CallerAddress)),
++-                   reinterpret_cast<void*>(CallerAddress));
+++  IOSFlushNativeCode(reinterpret_cast<void*>(CallerAddress), 4);
++ #else
++   ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
++ #endif
++ }
++@@ -558,10 +566,9 @@ static void IndirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record
++   __builtin___clear_cache(reinterpret_cast<char*>(FEXCore::DualMap::WriteAddr(reinterpret_cast<uint8_t*>(JumpThunkStartAddress))),
++                           reinterpret_cast<char*>(FEXCore::DualMap::WriteAddr(reinterpret_cast<uint8_t*>(JumpThunkStartAddress))) + 4);
++   sys_icache_invalidate(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
++ #elif defined(FEX_IOS_HOST)
++-  IOSFlushOneInstr(FEXCore::DualMap::WriteAddr(reinterpret_cast<void*>(JumpThunkStartAddress)),
++-                   reinterpret_cast<void*>(JumpThunkStartAddress));
+++  IOSFlushNativeCode(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
++ #else
++   ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
++ #endif
++ 
++@@ -667,10 +674,9 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
++     __builtin___clear_cache(reinterpret_cast<char*>(FEXCore::DualMap::WriteAddr(reinterpret_cast<uint8_t*>(CallerAddress))),
++                             reinterpret_cast<char*>(FEXCore::DualMap::WriteAddr(reinterpret_cast<uint8_t*>(CallerAddress))) + 4);
++     sys_icache_invalidate(reinterpret_cast<void*>(CallerAddress), 4);
++ #elif defined(FEX_IOS_HOST)
++-    IOSFlushOneInstr(FEXCore::DualMap::WriteAddr(reinterpret_cast<void*>(CallerAddress)),
++-                     reinterpret_cast<void*>(CallerAddress));
+++    IOSFlushNativeCode(reinterpret_cast<void*>(CallerAddress), 4);
++ #else
++     ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
++ #endif
++   } else {
++@@ -689,10 +695,9 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
++     __builtin___clear_cache(reinterpret_cast<char*>(FEXCore::DualMap::WriteAddr(reinterpret_cast<uint8_t*>(JumpThunkStartAddress))),
++                             reinterpret_cast<char*>(FEXCore::DualMap::WriteAddr(reinterpret_cast<uint8_t*>(JumpThunkStartAddress))) + 4);
++     sys_icache_invalidate(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
++ #elif defined(FEX_IOS_HOST)
++-    IOSFlushOneInstr(FEXCore::DualMap::WriteAddr(reinterpret_cast<void*>(JumpThunkStartAddress)),
++-                     reinterpret_cast<void*>(JumpThunkStartAddress));
+++    IOSFlushNativeCode(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
++ #else
++     ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
++ #endif
++ 
++@@ -1439,9 +1444,9 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
++   // icache lines slid into the block tail and ILL'd at a 64-byte line
++   // boundary. The kernel IPI in the blessed flush closes that window;
++   // dcache clean by RX VA reaches the physical lines dirtied via the
++   // RW alias (PIPT). Pool RX pages are readable, so dc-by-RX is safe.
++-  NtFlushInstructionCache(reinterpret_cast<void*>(~0ull), CodeBegin, CodeOnlySize);
+++  IOSFlushNativeCode(CodeBegin, CodeOnlySize);
++ #else
++   ClearICache(CodeBegin, CodeOnlySize);
++ #endif
++ 
++diff --git a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
++index 1172b1a..2259e9e 100644
++--- a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+++++ b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
++@@ -15,10 +15,15 @@
++ #include <cstdint>
++ #include <cstdlib>
++ 
++ #if defined(FEX_IOS_HOST) && !defined(__APPLE__)
+++#if defined(ARCHITECTURE_arm64ec) && defined(_WIN32)
+++// Use CommonWindowsRuntime's private WinAPI shim in the translator DLL.
+++extern "C" __declspec(dllimport) int FlushInstructionCache(void* Process, const void* Address, unsigned long long Size);
+++#else
++ extern "C" long NtFlushInstructionCache(void* Handle, const void* Addr, unsigned long long Size);
++ #endif
+++#endif
++ 
++ namespace FEXCore::ArchHelpers::Arm64 {
++ constexpr uint32_t CASPAL_MASK = 0xBF'E0'FC'00;
++ constexpr uint32_t CASPAL_INST = 0x08'60'FC'00;
++@@ -128,9 +133,13 @@ static constexpr uint32_t GetRmReg(uint32_t Instr) {
++ /* Backpatches can race another thread executing the same code block. On iOS,
++  * use the same kernel-coordinated RX-view flush as JIT.cpp after RW stores. */
++ static void ClearICache(void* Begin, std::size_t Length) {
++ #if defined(FEX_IOS_HOST) && !defined(__APPLE__)
+++#if defined(ARCHITECTURE_arm64ec) && defined(_WIN32)
+++  FlushInstructionCache(reinterpret_cast<void*>(~0ull), Begin, Length);
+++#else
++   NtFlushInstructionCache(reinterpret_cast<void*>(~0ull), Begin, Length);
+++#endif
++ #else
++   __builtin___clear_cache(static_cast<char*>(Begin), static_cast<char*>(Begin) + Length);
++ #endif
++ }
++diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
++index bcdc9ba..3434ee1 100644
++--- a/Source/Windows/ARM64EC/Module.cpp
+++++ b/Source/Windows/ARM64EC/Module.cpp
++@@ -1053,9 +1053,9 @@ NTSTATUS ProcessInit() {
++  * __DATE__/__TIME__ below is compiler-generated and therefore the
++  * authoritative identity; if the two disagree, the tag is wrong, not the
++  * build. */
++ #define MADEIRA_REV "ml908"
++-  LogMan::Msg::EFmt("[build-id] xtajit64 rev=" MADEIRA_REV " internal-free-guard compiled " __DATE__ " " __TIME__);
+++  LogMan::Msg::EFmt("[build-id] xtajit64 rev=" MADEIRA_REV " internal-free-guard native-icache-guard compiled " __DATE__ " " __TIME__);
++ #ifdef FEX_IOS_HOST
++   /* ml751: flush the VA band selector's beacons.
++    *
++    * ios_fex_band_select() runs during rpmalloc init, before the ARM64EC TEB
++@@ -2324,9 +2324,9 @@ NTSTATUS ThreadInit() {
++         if (site.nop_after_pair7) {
++           patch_rw[7] = kNopInstr;
++           flush_size += sizeof(kNopInstr);
++         }
++-        NtFlushInstructionCache(NtCurrentProcess(), patch_rx, flush_size);
+++        FlushInstructionCache(NtCurrentProcess(), patch_rx, flush_size);
++       } else {
++         log_hex("[FEX-iOS]   already OK at pair-1 offset=", site.pair1_offset);
++       }
++     }
++@@ -2376,9 +2376,9 @@ NTSTATUS ThreadInit() {
++         uint32_t* rw_base = reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(&base[i + 1]) + kRwOffset);
++         for (int j = 0; j < 7; j++) {
++           rw_base[j] = expected[j];
++         }
++-        NtFlushInstructionCache(NtCurrentProcess(), &base[i + 1], sizeof(expected));
+++        FlushInstructionCache(NtCurrentProcess(), &base[i + 1], sizeof(expected));
++         patched++;
++       }
++       log_hex("[FEX-iOS]   scan-patched broken sites: count=", (uint64_t)patched);
++       log_hex("[FEX-iOS]   scan-skipped already-ok pair-0 sites: count=", (uint64_t)already_ok);
++diff --git a/Source/Windows/Common/WinAPI/Alloc.cpp b/Source/Windows/Common/WinAPI/Alloc.cpp
++index 3cb19a7..9e62492 100644
++--- a/Source/Windows/Common/WinAPI/Alloc.cpp
+++++ b/Source/Windows/Common/WinAPI/Alloc.cpp
++@@ -102,29 +102,50 @@ DLLEXPORT_FUNC(void*, VirtualAlloc2,
++   }
++   return BaseAddress;
++ }
++ 
++-DLLEXPORT_FUNC(WINBOOL, VirtualFree, (void* lpAddress, SIZE_T dwSize, DWORD dwFreeType)) {
++ #if defined(FEX_IOS_HOST) && defined(_M_ARM64EC)
++-  // This private shim releases FEX's own allocations. When a JIT cache
++-  // erases an entry or retires a code buffer it can free memory with the
++-  // cache locked. Notifying FEX of that free re-enters the cache's locks.
++-  // Use Wine's existing callback guard for this syscall; guest calls to
++-  // kernelbase/ntdll still take the normal memory-notification path.
++-  const auto* Teb = GetCurrentTEB();
++-  auto* CPUArea = Teb ? Teb->ChpeV2CpuAreaInfo : nullptr;
++-  if (CPUArea) {
++-    const auto WasInCallback = CPUArea->InSyscallCallback;
++-    CPUArea->InSyscallCallback = TRUE;
++-    const auto Status = NtFreeVirtualMemory(NtCurrentProcess(), &lpAddress, &dwSize, dwFreeType);
++-    CPUArea->InSyscallCallback = WasInCallback;
++-    return WinAPIReturn(Status);
+++namespace {
+++// These private shims operate on FEX's own memory. A block delinker flushes
+++// a translated ARM64 branch while CodeBufferListLock is held. Reflecting that
+++// native flush back as a guest invalidation reenters the same lock. The syscall
+++// still runs, including its cross-core cache maintenance.
+++class ScopedNativeMemoryOperation {
+++public:
+++  explicit ScopedNativeMemoryOperation(bool Enabled = true) {
+++    if (const auto* Teb = Enabled ? GetCurrentTEB() : nullptr) {
+++      Area = Teb->ChpeV2CpuAreaInfo;
+++    }
+++    if (Area) {
+++      Previous = Area->InSyscallCallback;
+++      Area->InSyscallCallback = TRUE;
+++    }
++   }
+++
+++  ~ScopedNativeMemoryOperation() {
+++    if (Area) {
+++      Area->InSyscallCallback = Previous;
+++    }
+++  }
+++
+++private:
+++  CHPE_V2_CPU_AREA_INFO* Area {};
+++  BOOLEAN Previous {};
+++};
+++} // namespace
+++#endif
+++
+++DLLEXPORT_FUNC(WINBOOL, VirtualFree, (void* lpAddress, SIZE_T dwSize, DWORD dwFreeType)) {
+++#if defined(FEX_IOS_HOST) && defined(_M_ARM64EC)
+++  const ScopedNativeMemoryOperation Guard;
++ #endif
++   return WinAPIReturn(NtFreeVirtualMemory(NtCurrentProcess(), &lpAddress, &dwSize, dwFreeType));
++ }
++ 
++ DLLEXPORT_FUNC(WINBOOL, FlushInstructionCache, (HANDLE hProcess, const void* lpBaseAddress, SIZE_T dwSize)) {
+++#if defined(FEX_IOS_HOST) && defined(_M_ARM64EC)
+++  const ScopedNativeMemoryOperation Guard { hProcess == NtCurrentProcess() && lpBaseAddress && dwSize != 0 };
+++#endif
++   return WinAPIReturn(NtFlushInstructionCache(hProcess, const_cast<void*>(lpBaseAddress), dwSize));
++ }
++ 
++ DLLEXPORT_FUNC(DWORD, FlsAlloc, (PFLS_CALLBACK_FUNCTION lpCallback)) {
 diff --git a/build/fex-patches/README.md b/build/fex-patches/README.md
 index f7e0fb2..b6406af 100644
 --- a/build/fex-patches/README.md
