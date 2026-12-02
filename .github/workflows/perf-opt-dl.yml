@@ -1,0 +1,63 @@
+name: Perf Opt Dying Light
+
+on:
+  push:
+    branches: ['perf/opt-dl-20261202-180328']
+    paths: ['.github/workflows/perf-opt-dl.yml']
+
+permissions:
+  contents: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+
+jobs:
+  shell:
+    name: perf-dyinglight
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: ci
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: seedds/nxnative
+          ref: f3ec8fc81e49744d178379a38ceae0fc1cba04d0
+          path: nxnative
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.14'
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          xcodebuild -downloadComponent MetalToolchain
+          command -v xcodegen || brew install xcodegen
+          python3 -m pip install fonttools
+      - name: Apply optimization patch and unified iOS enhancements
+        run: |
+          git -C nxnative apply --check --whitespace=nowarn "$GITHUB_WORKSPACE/ci/patches/dyinglight-ultimate.patch"
+          git -C nxnative apply --whitespace=nowarn "$GITHUB_WORKSPACE/ci/patches/dyinglight-ultimate.patch"
+          python3 "$GITHUB_WORKSPACE/ci/ios_enhance/apply_ios_enhancements.py" nxnative
+      - name: Layout
+        env:
+          LAYOUT: "eyJnYW1lIjogIjAxMDA4QzgwMTI5MjAwMDAiLCAiZ2FtZV90c3YiOiAiIyBQcm92aXNpb25hbCBnYW1lIHByb2ZpbGUgKGdlbmVyYXRlZCBieSBzY3JpcHRzL2J1aWxkX2lwYV9mcm9tX25zcC5weSBmcm9tIHRoZSBzdXJ2ZXkgd2l0aCBkbS9nYW1lcy9wcm9maWxlX2d1ZXNzLnB5LCBub3QgY2hlY2tlZCBieSBoYW5kKVxuIyBEeWluZy1MaWdodCwgU0RLIDEyLCBzdXJ2ZXkgbG9jYWwgUm9tRlMgaW1hZ2VcblxuIyAtLS0tIElkZW50aXR5IC0tLS1cbnRpdGxlX2lkXHQwMTAwOEM4MDEyOTIwMDAwXG5wcm9ncmFtX2lkXHQwMTAwOEM4MDEyOTIwMDAwXG5cbiMgLS0tLSBBcHAgLS0tLVxubmFtZVx0RHlpbmctTGlnaHRcbmlwYVx0RHlpbmdMaWdodC5pcGFcbmFwcF9jYXRlZ29yeVx0cHVibGljLmFwcC1jYXRlZ29yeS5nYW1lc1xuXG4jIC0tLS0gVmVyc2lvbnMgLS0tLVxuYnVpbGRcdHYzMjc2ODBcdDEuMC41XHRtYWluPThjOTNiOTMwMzQ4Yzk3ODcwOGFlOWU2YmMwYzljY2E5XHRzdWJzZGswPTQzNDcyOTcxOWJmYWNhZGEzYmQwZWQ0ODQyYTEwZTU1XHRzZGs9ZGZhMTJiNzAxOWZmZmJlNzI1ZmE0YjRmMTMzNTk4OGNcbnBhY2thZ2VcdHYzMjc2ODBcbnNoYWRlcl92ZXJzaW9uc1x0djMyNzY4MFxuXG4jIC0tLS0gRmlsZXMgLS0tLVxuIyBldmVyeSBtb2R1bGUgbWFpbiBpbXBvcnRzIGZyb21cbm1vZHVsZXNcdG1haW4gc3Vic2RrMCBzZGtcbnJvbWZzX21hcmtlclx0RFdcXERhdGFcXG11c2ljXzIuY3NiXG56aXBfc3RvcmVcdC5jc2I6Lm1wOi5tcDQ6LnBhazoucnBhY2s6LnJwYWN6Oi5tZXRhbGxpYlxuXG4jIC0tLS0gTWVtb3J5IC0tLS1cbiMgdGhlIE5QRE0gZGVjbGFyZXMgMTIgTUIgb2Ygc3lzdGVtIHJlc291cmNlICh2aXJ0dWFsIGFkZHJlc3MgbWVtb3J5KSBhbmQgbWFpbiBuZXZlciBzZXRzIGEgaGVhcDogYSA1IEdCIGJsb2NrIHdpdGggYSA0LjM3NSBHQiBhbGlhcyByZWdpb24sIHdoZXJlIHRoZSBnYW1lIG1hcHMgaXRzIG1lbW9yeSBpdHNlbGZcbm1lbV9yZXNlcnZlXHQweDE0MDAwMDAwMFxubWVtX2FsaWFzXHQweDExODAwMDAwMFxubWVtX3N0YWNrXHQweDEwMDAwMDAwXG5hcHBfcG9vbFx0MHhDRDUwMDAwMFxuIyB0aGUgTlBETSBkZWNsYXJlcyAxMiBNQiBvZiBzeXN0ZW0gcmVzb3VyY2VcbnN5c19yZXNvdXJjZVx0MHhjMDAwMDBcblxuIyAtLS0tIFNoYWRlciBzcGxpdCAtLS0tXG5zaGFkZXJfZ3JvdXBzXHQvPXJvbWZzXG5zaGFkZXJfbm90ZVx0RHlpbmctTGlnaHQgc2hhZGVyc1xuIiwgImRpc3BsYXlfbmFtZSI6ICLmtojpgJ3nmoTlhYnoipIiLCAidmVyc2lvbiI6ICIxLjAuNSIsICJsYW5ndWFnZSI6ICJ6aC1IYW5zIiwgImFwcF9jYXRlZ29yeSI6ICJwdWJsaWMuYXBwLWNhdGVnb3J5LmFjdGlvbi1nYW1lcyIsICJtb2R1bGVzIjogW3sibmFtZSI6ICJtYWluIiwgInNpemUiOiA2OTAyMjg3MiwgImhlYWRlciI6IHsiUEFUQ0hfT0ZGIjogIjB4NDEyMDAwMCIsICJLRVlfUEFHRV9PRkYiOiAiMHg0MTE0MDAwIiwgIktFWV9QQUdFX1NJWkUiOiAiMHg0MDAwIiwgIlRFWFRfRU5EIjogIjB4MWVmMmE3MCJ9fSwgeyJuYW1lIjogInN1YnNkazAiLCAic2l6ZSI6IDczODQzNjQsICJoZWFkZXIiOiB7IlBBVENIX09GRiI6ICIweDZhMDAwMCIsICJLRVlfUEFHRV9PRkYiOiAiMHg2OWMwMDAiLCAiS0VZX1BBR0VfU0laRSI6ICIweDQwMDAiLCAiVEVYVF9FTkQiOiAiMHgzM2ZhNDAifX0sIHsibmFtZSI6ICJzZGsiLCAic2l6ZSI6IDE0NDQ0OTUyLCAiaGVhZGVyIjogeyJQQVRDSF9PRkYiOiAiMHhkNTAwMDAiLCAiS0VZX1BBR0VfT0ZGIjogIjB4ZDRjMDAwIiwgIktFWV9QQUdFX1NJWkUiOiAiMHg0MDAwIiwgIlRFWFRfRU5EIjogIjB4NThmNmQwIn19XX0="
+        run: |
+          echo "$LAYOUT" | base64 --decode > "$RUNNER_TEMP/layout.json"
+      - name: Build the app
+        run: python3 ci/ci/build_shell.py --repo nxnative --layout "$RUNNER_TEMP/layout.json" --output "$RUNNER_TEMP/shell"
+      - name: Archive
+        run: |
+          cd "$RUNNER_TEMP/shell/out"
+          ditto -c -k --sequesterRsrc --keepParent DmIOS.app "$GITHUB_WORKSPACE/DmIOS-shell.zip"
+          cp shell.json "$GITHUB_WORKSPACE/shell.json"
+          ls -la "$GITHUB_WORKSPACE/DmIOS-shell.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: perf-opt-dyinglight
+          path: |
+            DmIOS-shell.zip
+            shell.json
+          retention-days: 14
