@@ -145,7 +145,7 @@ index 0000000..6c8fdb0
 +
 +真机上用相同存档依次检查主菜单、进地牢、完整战斗、道具拖拽和保存重开。按住 A 或 D 时用另一根手指点击游戏，测试 Shift 锁定、双指轻点、长按阈值和自动隐藏齿轮。修改 HUD 后重开确认读取 `hud_config.json`。云端包使用 Wine 的 C++ 运行库。当游戏报告缺少微软运行库时，可按 [上游说明](tools/fetch-vcruntime.md) 准备用户本地的 VC++ 运行库。
 diff --git a/app/Madeira.xcodeproj/project.pbxproj b/app/Madeira.xcodeproj/project.pbxproj
-index cf86a5a..04e3727 100644
+index cf86a5a..154316e 100644
 --- a/app/Madeira.xcodeproj/project.pbxproj
 +++ b/app/Madeira.xcodeproj/project.pbxproj
 @@ -99,6 +99,10 @@
@@ -225,7 +225,7 @@ index cf86a5a..04e3727 100644
  				CODE_SIGN_IDENTITY = "Apple Development";
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 13;
++				CURRENT_PROJECT_VERSION = 14;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				GENERATE_INFOPLIST_FILE = NO;
  				HEADER_SEARCH_PATHS = (
@@ -243,7 +243,7 @@ index cf86a5a..04e3727 100644
  				CODE_SIGN_ENTITLEMENTS = Madeira/Madeira.entitlements;
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 13;
++				CURRENT_PROJECT_VERSION = 14;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				GENERATE_INFOPLIST_FILE = NO;
  				HEADER_SEARCH_PATHS = (
@@ -261,7 +261,7 @@ index cf86a5a..04e3727 100644
  				CODE_SIGN_IDENTITY = "Apple Development";
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 13;
++				CURRENT_PROJECT_VERSION = 14;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(SRCROOT)/Frameworks/StikJIT.xcframework/ios-arm64";
  				GENERATE_INFOPLIST_FILE = NO;
@@ -279,7 +279,7 @@ index cf86a5a..04e3727 100644
  				APPLICATION_EXTENSION_API_ONLY = YES;
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 13;
++				CURRENT_PROJECT_VERSION = 14;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(SRCROOT)/Frameworks/StikJIT.xcframework/ios-arm64";
  				GENERATE_INFOPLIST_FILE = NO;
@@ -83797,10 +83797,10 @@ index 9d6179b..56ae231 100644
                              Link("Install StikDebug",
                                   destination: URL(string: "https://github.com/StikDebug/StikDebug/releases/latest")!)
 diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
-index 651c0d2..830e15a 100644
+index 651c0d2..0a91cda 100644
 --- a/app/Madeira/Library.swift
 +++ b/app/Madeira/Library.swift
-@@ -363,6 +363,43 @@ struct LibraryEntry: Codable, Identifiable {
+@@ -363,6 +363,44 @@ struct LibraryEntry: Codable, Identifiable {
      /// stand for, then its own config, which wins where both set a key.
      var gameConfigText: String? {
          var lines: [String] = []
@@ -83819,6 +83819,7 @@ index 651c0d2..830e15a 100644
 +            }
 +            if DarkestPort.isRimWorld {
 +                let rimWorldDefaults = [
++                    ("env.MADEIRA_INPUT_FOREGROUND", "1"),
 +                    ("env.MADEIRA_X64_RWX_PLAIN", "1"),
 +                    ("env.MADEIRA_X64_IMAGE_NOCOPY", "1"),
 +                    ("env.MADEIRA_SRV_FGETPATH", "1"),
@@ -83844,7 +83845,7 @@ index 651c0d2..830e15a 100644
          if let metalFXUpscale { lines.append("metalfx-upscale = \(metalFXUpscale)") }
          if largeReservations == true { lines.append("oversize-reserve = 1") }
          if let config, !config.isEmpty { lines.append(config) }
-@@ -856,6 +893,7 @@ struct LibraryEntry: Codable, Identifiable {
+@@ -856,6 +894,7 @@ struct LibraryEntry: Codable, Identifiable {
          // "The game"'s identity and the launch's working folder, for this launch only
          // (the bridge reads and clears them); every other launch starts without them.
          unsetenv("MADEIRA_STEAM_APPID"); unsetenv("MADEIRA_STEAM_APPPATH"); unsetenv("MADEIRA_WORKDIR"); unsetenv("MADEIRA_NO_STEAM_IDENTITY")
@@ -83852,7 +83853,7 @@ index 651c0d2..830e15a 100644
          if steamAppID != nil {
              // A Steam game through Madeira Dock: Dock has set what starts (ContentView.startDock);
              // the virtual monitor follows this entry's Resolution, as below. "The game" starts
-@@ -883,6 +921,10 @@ struct LibraryEntry: Codable, Identifiable {
+@@ -883,6 +922,10 @@ struct LibraryEntry: Codable, Identifiable {
          // ml2310: a game from another store is not a Steam game. With the bridge's fixed Steam
          // identity its launcher took its Steam path and failed; env.MADEIRA_STORE_STEAM_IDENTITY=1
          // publishes it as before.
@@ -83863,7 +83864,7 @@ index 651c0d2..830e15a 100644
          if epicAppName != nil, MadeiraConfig.get("env.MADEIRA_STORE_STEAM_IDENTITY") != "1" {
              setenv("MADEIRA_NO_STEAM_IDENTITY", "1", 1)
          }
-@@ -1532,6 +1574,12 @@ final class LibraryModel: ObservableObject {
+@@ -1532,6 +1575,12 @@ final class LibraryModel: ObservableObject {
      static func relativeToDrive(_ url: URL) -> String? {
          let path = url.resolvingSymlinksInPath().standardizedFileURL.path
          if path.hasPrefix(drive.path + "/") { return String(path.dropFirst(drive.path.count + 1)) }
@@ -83876,7 +83877,7 @@ index 651c0d2..830e15a 100644
          for root in ExternalDrives.shared.roots {
              if path == root.path { return "External/" + root.name }
              if path.hasPrefix(root.path + "/") {
-@@ -1711,6 +1759,10 @@ final class LibraryModel: ObservableObject {
+@@ -1711,6 +1760,10 @@ final class LibraryModel: ObservableObject {
          LibraryController.shared.configure(enabled: enabled, ownsInput: false)
          Self.sessionsThisRun += 1
          launchPresent = madeira_frame_count(); launchStarted = Date(); launchSlow = false; launchLogs = entry.liveLogs
@@ -83887,7 +83888,7 @@ index 651c0d2..830e15a 100644
          launchSurface = winios_surface_present_count()
          MetalBackedView.presentCountAtLaunch = launchPresent; laidOutAfterFirstPresent = false
          preparing = nil; launching = true; overlayFields = entry.overlayFields ?? ["FPS", "Frame time", "RAM", "Battery"]
-@@ -1827,6 +1879,10 @@ final class LibraryModel: ObservableObject {
+@@ -1827,6 +1880,10 @@ final class LibraryModel: ObservableObject {
          if launching && !launchDismissLogged {
              launchDismissLogged = true
              fputs("[launch-view] dismissed reason=\(reason) logs=\(launchLogs ? 1 : 0)\n", stderr)
@@ -83898,7 +83899,7 @@ index 651c0d2..830e15a 100644
          }
          LogStore.shared.setDisplayActive(liveLogs)
          var transaction = Transaction(); transaction.disablesAnimations = true
-@@ -1906,8 +1962,19 @@ final class LibraryModel: ObservableObject {
+@@ -1906,8 +1963,19 @@ final class LibraryModel: ObservableObject {
          }
      }
      private func finish() {
@@ -89934,7 +89935,7 @@ index 928bc67..a7fb54a 100644
                  "note": "Passed into the game's environment and read by a bundled Java runtime (e.g. -XX:-UseZGC to leave a garbage "
                          "collector off that cannot map its heap here)."},
 diff --git a/build/win32u-unix/vulkan_ios.c b/build/win32u-unix/vulkan_ios.c
-index 886b91f..71d4bcf 100644
+index 886b91f..a28a772 100644
 --- a/build/win32u-unix/vulkan_ios.c
 +++ b/build/win32u-unix/vulkan_ios.c
 @@ -65,6 +65,8 @@ static int ios_vulkan_close(void *handle)
@@ -89968,22 +89969,35 @@ index 886b91f..71d4bcf 100644
      if (!(handle = ios_vulkan_open( path, flags )))
          dprintf( 2, "[winios-vk] cannot load %s: %s\n", path, dlerror() );
      else
-@@ -122,3 +130,132 @@ static void *madeira_vulkan_dlopen( const char *name, int flags )
+@@ -122,3 +130,221 @@ static void *madeira_vulkan_dlopen( const char *name, int flags )
  
  
  #include "vulkan_surface_ios.c"
 +
 +extern void madeira_note_vulkan_present(const void *layer);
 +
-+/* Intercept vkQueuePresentKHR across both dynamic Vulkan ICDs (MoltenVK /
-+ * KosmicKrisp) and static MoltenVK. Wine's win32u/vulkan.c presents directly
-+ * to the CAMetalLayer via vkQueuePresentKHR; hooking the ICD entry point here
-+ * guarantees every real Vulkan present increments madeira_frame_count() and
-+ * records a frame-time mark exactly once, driving launch-screen auto-dismiss,
-+ * FPS telemetry, drawableAspect(), and early debugger detach. */
++/* Intercept WSI swapchain entry points across both dynamic Vulkan ICDs
++ * (MoltenVK / KosmicKrisp) and static MoltenVK:
++ * 1. vkQueuePresentKHR: guarantee every real Vulkan present increments
++ *    madeira_frame_count() and records a frame-time mark exactly once, driving
++ *    launch-screen auto-dismiss, FPS telemetry, drawableAspect(), and early
++ *    debugger detach.
++ * 2. vkAcquireNextImageKHR / vkAcquireNextImage2KHR: apply the same ml1390
++ *    ignore_host_suboptimal() rule that win32u_vkQueuePresentKHR uses. On iOS,
++ *    MoltenVK compares drawableSize (e.g. 1280x720) with CAMetalLayer bounds *
++ *    contentsScale (e.g. 2868x1320) inside MVKSwapchain::acquireNextImage and
++ *    returns VK_SUBOPTIMAL_KHR even when the swapchain already matches Wine's
++ *    client rect. Engines that treat acquire VK_SUBOPTIMAL_KHR as a frame
++ *    failure (such as Waylith / RimWorld 1.7) otherwise loop rebuilding the
++ *    swapchain forever and never reach vkQueuePresentKHR. Converting host
++ *    VK_SUBOPTIMAL_KHR to VK_SUCCESS here still lets win32u_vkAcquireNextImage*
++ *    run its own Wine client-rect check so genuine window resizes continue to
++ *    report VK_SUBOPTIMAL_KHR. */
 +static PFN_vkGetInstanceProcAddr ios_vk_real_get_instance_proc_addr;
 +static PFN_vkGetDeviceProcAddr ios_vk_real_get_device_proc_addr;
 +static PFN_vkCreateSwapchainKHR ios_vk_real_create_swapchain;
++static PFN_vkAcquireNextImageKHR ios_vk_real_acquire_next_image;
++static PFN_vkAcquireNextImage2KHR ios_vk_real_acquire_next_image2;
 +static PFN_vkQueuePresentKHR ios_vk_real_queue_present;
 +
 +static void ios_vulkan_reset_present_hooks(void)
@@ -89991,6 +90005,8 @@ index 886b91f..71d4bcf 100644
 +    __atomic_store_n(&ios_vk_real_get_instance_proc_addr, NULL, __ATOMIC_RELEASE);
 +    __atomic_store_n(&ios_vk_real_get_device_proc_addr, NULL, __ATOMIC_RELEASE);
 +    __atomic_store_n(&ios_vk_real_create_swapchain, NULL, __ATOMIC_RELEASE);
++    __atomic_store_n(&ios_vk_real_acquire_next_image, NULL, __ATOMIC_RELEASE);
++    __atomic_store_n(&ios_vk_real_acquire_next_image2, NULL, __ATOMIC_RELEASE);
 +    __atomic_store_n(&ios_vk_real_queue_present, NULL, __ATOMIC_RELEASE);
 +}
 +
@@ -90013,14 +90029,58 @@ index 886b91f..71d4bcf 100644
 +    return result;
 +}
 +
++static VkResult ios_vk_normalize_acquire_result(const char *fn_name, VkResult result, const uint32_t *index)
++{
++    static unsigned suboptimal_logs, error_logs;
++    if (result == VK_SUBOPTIMAL_KHR && ignore_host_suboptimal())
++    {
++        if (suboptimal_logs < 4)
++        {
++            suboptimal_logs++;
++            dprintf(2, "[vk-icd] %s host VK_SUBOPTIMAL_KHR -> VK_SUCCESS (img=%u)\n",
++                    fn_name, index ? *index : 0);
++        }
++        return VK_SUCCESS;
++    }
++    if (result < 0 && error_logs < 16)
++    {
++        error_logs++;
++        dprintf(2, "[vk-icd] %s result=%d\n", fn_name, result);
++    }
++    return result;
++}
++
++static VkResult VKAPI_CALL ios_vk_acquire_next_image(VkDevice device, VkSwapchainKHR swapchain,
++        uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t *index)
++{
++    PFN_vkAcquireNextImageKHR fn = __atomic_load_n(&ios_vk_real_acquire_next_image, __ATOMIC_ACQUIRE);
++    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
++    return ios_vk_normalize_acquire_result("vkAcquireNextImageKHR",
++            fn(device, swapchain, timeout, semaphore, fence, index), index);
++}
++
++static VkResult VKAPI_CALL ios_vk_acquire_next_image2(VkDevice device,
++        const VkAcquireNextImageInfoKHR *info, uint32_t *index)
++{
++    PFN_vkAcquireNextImage2KHR fn = __atomic_load_n(&ios_vk_real_acquire_next_image2, __ATOMIC_ACQUIRE);
++    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
++    return ios_vk_normalize_acquire_result("vkAcquireNextImage2KHR", fn(device, info, index), index);
++}
++
 +static VkResult VKAPI_CALL ios_vk_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
 +{
 +    PFN_vkQueuePresentKHR fn = __atomic_load_n(&ios_vk_real_queue_present, __ATOMIC_ACQUIRE);
 +    VkResult result;
++    static unsigned present_err_logs;
 +    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
 +    result = fn(queue, info);
 +    if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)
 +        madeira_note_vulkan_present(NULL);
++    else if (result < 0 && present_err_logs < 8)
++    {
++        present_err_logs++;
++        dprintf(2, "[vk-icd] vkQueuePresentKHR result=%d\n", result);
++    }
 +    return result;
 +}
 +
@@ -90036,6 +90096,16 @@ index 886b91f..71d4bcf 100644
 +        {
 +            __atomic_store_n(&ios_vk_real_create_swapchain, (PFN_vkCreateSwapchainKHR)proc, __ATOMIC_RELEASE);
 +            return (PFN_vkVoidFunction)ios_vk_create_swapchain;
++        }
++        if (!strcmp(name, "vkAcquireNextImageKHR"))
++        {
++            __atomic_store_n(&ios_vk_real_acquire_next_image, (PFN_vkAcquireNextImageKHR)proc, __ATOMIC_RELEASE);
++            return (PFN_vkVoidFunction)ios_vk_acquire_next_image;
++        }
++        if (!strcmp(name, "vkAcquireNextImage2KHR"))
++        {
++            __atomic_store_n(&ios_vk_real_acquire_next_image2, (PFN_vkAcquireNextImage2KHR)proc, __ATOMIC_RELEASE);
++            return (PFN_vkVoidFunction)ios_vk_acquire_next_image2;
 +        }
 +        if (!strcmp(name, "vkQueuePresentKHR"))
 +        {
@@ -90063,6 +90133,16 @@ index 886b91f..71d4bcf 100644
 +        {
 +            __atomic_store_n(&ios_vk_real_create_swapchain, (PFN_vkCreateSwapchainKHR)proc, __ATOMIC_RELEASE);
 +            return (PFN_vkVoidFunction)ios_vk_create_swapchain;
++        }
++        if (!strcmp(name, "vkAcquireNextImageKHR"))
++        {
++            __atomic_store_n(&ios_vk_real_acquire_next_image, (PFN_vkAcquireNextImageKHR)proc, __ATOMIC_RELEASE);
++            return (PFN_vkVoidFunction)ios_vk_acquire_next_image;
++        }
++        if (!strcmp(name, "vkAcquireNextImage2KHR"))
++        {
++            __atomic_store_n(&ios_vk_real_acquire_next_image2, (PFN_vkAcquireNextImage2KHR)proc, __ATOMIC_RELEASE);
++            return (PFN_vkVoidFunction)ios_vk_acquire_next_image2;
 +        }
 +        if (!strcmp(name, "vkQueuePresentKHR"))
 +        {
@@ -90092,6 +90172,16 @@ index 886b91f..71d4bcf 100644
 +        {
 +            __atomic_store_n(&ios_vk_real_create_swapchain, (PFN_vkCreateSwapchainKHR)sym, __ATOMIC_RELEASE);
 +            return (void *)ios_vk_create_swapchain;
++        }
++        if (!strcmp(name, "vkAcquireNextImageKHR"))
++        {
++            __atomic_store_n(&ios_vk_real_acquire_next_image, (PFN_vkAcquireNextImageKHR)sym, __ATOMIC_RELEASE);
++            return (void *)ios_vk_acquire_next_image;
++        }
++        if (!strcmp(name, "vkAcquireNextImage2KHR"))
++        {
++            __atomic_store_n(&ios_vk_real_acquire_next_image2, (PFN_vkAcquireNextImage2KHR)sym, __ATOMIC_RELEASE);
++            return (void *)ios_vk_acquire_next_image2;
 +        }
 +        if (!strcmp(name, "vkQueuePresentKHR"))
 +        {
@@ -90209,10 +90299,10 @@ index 0000000..8268735
 +     {
 diff --git a/tests/host/check-darkest-hud.py b/tests/host/check-darkest-hud.py
 new file mode 100644
-index 0000000..3fdd9c2
+index 0000000..796ee48
 --- /dev/null
 +++ b/tests/host/check-darkest-hud.py
-@@ -0,0 +1,296 @@
+@@ -0,0 +1,300 @@
 +#!/usr/bin/env python3
 +"""Run the Darkest HUD and launch registry checks without UIKit or a game session."""
 +from pathlib import Path
@@ -90237,10 +90327,14 @@ index 0000000..3fdd9c2
 +library_swift = (app / "Library.swift").read_text(encoding="utf-8")
 +assert "ios_vk_queue_present" in vk_ios and "madeira_note_vulkan_present(" in vk_ios, \
 +    "Vulkan ICD vkQueuePresentKHR hook must notify Madeira frame counter"
++assert "ios_vk_acquire_next_image" in vk_ios and "ignore_host_suboptimal()" in vk_ios, \
++    "Vulkan ICD vkAcquireNextImage* hooks must suppress spurious host VK_SUBOPTIMAL_KHR"
 +assert "void madeira_note_vulkan_present(" in winios_gl and "vk_present_count" in winios_gl, \
 +    "madeira_frame_count must count direct Vulkan presents"
 +assert "MADEIRA_X64_RWX_PLAIN" in virtual_ios and "MADEIRA_X64_RWX_PLAIN" in library_swift, \
 +    "RimWorld plain x64 RWX optimization must be wired"
++assert "MADEIRA_INPUT_FOREGROUND" in library_swift, \
++    "RimWorld must enable MADEIRA_INPUT_FOREGROUND so Waylith receives focus"
 +assert "MADEIRA_X64_IMAGE_NOCOPY" in library_swift and "MADEIRA_SRV_FGETPATH" in library_swift, \
 +    "RimWorld startup optimizations must be enabled by default"
 +display = (app / "GuestDisplay.swift").read_text(encoding="utf-8")
