@@ -83914,7 +83914,7 @@ index db4248b..b224c5a 100644
                  let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
 diff --git a/app/Madeira/RimWorldModCompat.swift b/app/Madeira/RimWorldModCompat.swift
 new file mode 100644
-index 0000000..d236538
+index 0000000..fcebffb
 --- /dev/null
 +++ b/app/Madeira/RimWorldModCompat.swift
 @@ -0,0 +1,747 @@
@@ -84218,7 +84218,7 @@ index 0000000..d236538
 +    static let quickCrashDefaultsKey = "rimworldLastQuickCrash"
 +
 +    /// Official RimWorld DLC folders in game/Data mapped to (Display Name, Steam AppID, packageId).
-+    static let officialDLCs: [(folder: String, title: String, appID: Int, packageId: String)] = [
++    static let officialDLCs: [(folder: String, title: String, appID: UInt32, packageId: String)] = [
 +        ("Core", "本体 Core", 294100, "ludeon.rimworld"),
 +        ("Royalty", "皇权 Royalty", 1149640, "ludeon.rimworld.royalty"),
 +        ("Ideology", "文化 Ideology", 1392840, "ludeon.rimworld.ideology"),
@@ -84339,7 +84339,7 @@ index 0000000..d236538
 +        return text.trimmingCharacters(in: .whitespacesAndNewlines)
 +    }
 +
-+    static func installedDLCs() -> [(folder: String, title: String, appID: Int, packageId: String)] {
++    static func installedDLCs() -> [(folder: String, title: String, appID: UInt32, packageId: String)] {
 +        let fm = FileManager.default
 +        let dataDir = gameFolder().appendingPathComponent("Data", isDirectory: true)
 +        return officialDLCs.filter { dlc in
@@ -84347,7 +84347,7 @@ index 0000000..d236538
 +        }
 +    }
 +
-+    static func installedDLCAppIDs() -> Set<Int> {
++    static func installedDLCAppIDs() -> Set<UInt32> {
 +        Set(installedDLCs().map(\.appID))
 +    }
 +
