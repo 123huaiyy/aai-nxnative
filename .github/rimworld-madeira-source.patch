@@ -89934,28 +89934,28 @@ index 928bc67..a7fb54a 100644
                  "note": "Passed into the game's environment and read by a bundled Java runtime (e.g. -XX:-UseZGC to leave a garbage "
                          "collector off that cannot map its heap here)."},
 diff --git a/build/win32u-unix/vulkan_ios.c b/build/win32u-unix/vulkan_ios.c
-index 886b91f..0c5257d 100644
+index 886b91f..71d4bcf 100644
 --- a/build/win32u-unix/vulkan_ios.c
 +++ b/build/win32u-unix/vulkan_ios.c
-@@ -50,15 +50,8 @@ static void *ios_vulkan_open(const char *name, int flags)
-     return &ios_vulkan_token;
- #endif
+@@ -65,6 +65,8 @@ static int ios_vulkan_close(void *handle)
  }
--static void *ios_vulkan_sym(void *handle, const char *name)
--{
--    if (handle != &ios_vulkan_token) return dlsym(handle, name);
--#if MADEIRA_MOLTENVK
--    return madeira_vulkan_symbol(name);
--#else
--    return NULL;
--#endif
--}
-+static void *ios_vulkan_sym(void *handle, const char *name);
-+static void ios_vulkan_reset_present_hooks(void);
- static int ios_vulkan_close(void *handle)
- {
-     return handle == &ios_vulkan_token ? 0 : dlclose(handle);
-@@ -112,6 +105,12 @@ static void *madeira_vulkan_dlopen( const char *name, int flags )
+ 
+ static void *madeira_vulkan_dlopen( const char *name, int flags );
++static void *madeira_vulkan_dlsym( void *handle, const char *name );
++static void ios_vulkan_reset_present_hooks( void );
+ static int madeira_vulkan_pthread_once( pthread_once_t *once, void (*init)(void) );
+ 
+ /* config_ios.h #undefs it for every translation unit; this one loads the library
+@@ -72,7 +74,7 @@ static int madeira_vulkan_pthread_once( pthread_once_t *once, void (*init)(void)
+ #undef SONAME_LIBVULKAN
+ #define SONAME_LIBVULKAN "MADEIRA_VULKAN_LIBRARY"
+ #define dlopen( name, flags ) madeira_vulkan_dlopen( name, flags )
+-#define dlsym ios_vulkan_sym
++#define dlsym( handle, name ) madeira_vulkan_dlsym( handle, name )
+ #define dlclose ios_vulkan_close
+ #define pthread_once( once, init ) madeira_vulkan_pthread_once( once, init )
+ #include "../../wine/dlls/win32u/vulkan.c"
+@@ -112,6 +114,12 @@ static void *madeira_vulkan_dlopen( const char *name, int flags )
      }
      /* MoltenVK: errors only, as for Zink (opengl_ios.c); madeira.cfg env.MVK_* wins */
      setenv( "MVK_CONFIG_LOG_LEVEL", "1", 0 );
@@ -89968,7 +89968,7 @@ index 886b91f..0c5257d 100644
      if (!(handle = ios_vulkan_open( path, flags )))
          dprintf( 2, "[winios-vk] cannot load %s: %s\n", path, dlerror() );
      else
-@@ -122,3 +121,144 @@ static void *madeira_vulkan_dlopen( const char *name, int flags )
+@@ -122,3 +130,132 @@ static void *madeira_vulkan_dlopen( const char *name, int flags )
  
  
  #include "vulkan_surface_ios.c"
@@ -90073,21 +90073,9 @@ index 886b91f..0c5257d 100644
 +    return proc;
 +}
 +
-+static void *ios_vulkan_sym(void *handle, const char *name)
++static void *madeira_vulkan_dlsym(void *handle, const char *name)
 +{
-+    void *sym;
-+    if (handle == &ios_vulkan_token)
-+    {
-+#if MADEIRA_MOLTENVK
-+        sym = madeira_vulkan_symbol(name);
-+#else
-+        sym = NULL;
-+#endif
-+    }
-+    else
-+    {
-+        sym = dlsym(handle, name);
-+    }
++    void *sym = ios_vulkan_sym(handle, name);
 +    if (sym && name)
 +    {
 +        if (!strcmp(name, "vkGetInstanceProcAddr"))
