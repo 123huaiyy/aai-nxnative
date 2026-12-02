@@ -145,7 +145,7 @@ index 0000000..6c8fdb0
 +
 +真机上用相同存档依次检查主菜单、进地牢、完整战斗、道具拖拽和保存重开。按住 A 或 D 时用另一根手指点击游戏，测试 Shift 锁定、双指轻点、长按阈值和自动隐藏齿轮。修改 HUD 后重开确认读取 `hud_config.json`。云端包使用 Wine 的 C++ 运行库。当游戏报告缺少微软运行库时，可按 [上游说明](tools/fetch-vcruntime.md) 准备用户本地的 VC++ 运行库。
 diff --git a/app/Madeira.xcodeproj/project.pbxproj b/app/Madeira.xcodeproj/project.pbxproj
-index cf86a5a..b5f3a61 100644
+index cf86a5a..04e3727 100644
 --- a/app/Madeira.xcodeproj/project.pbxproj
 +++ b/app/Madeira.xcodeproj/project.pbxproj
 @@ -99,6 +99,10 @@
@@ -225,7 +225,7 @@ index cf86a5a..b5f3a61 100644
  				CODE_SIGN_IDENTITY = "Apple Development";
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 12;
++				CURRENT_PROJECT_VERSION = 13;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				GENERATE_INFOPLIST_FILE = NO;
  				HEADER_SEARCH_PATHS = (
@@ -243,7 +243,7 @@ index cf86a5a..b5f3a61 100644
  				CODE_SIGN_ENTITLEMENTS = Madeira/Madeira.entitlements;
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 12;
++				CURRENT_PROJECT_VERSION = 13;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				GENERATE_INFOPLIST_FILE = NO;
  				HEADER_SEARCH_PATHS = (
@@ -261,7 +261,7 @@ index cf86a5a..b5f3a61 100644
  				CODE_SIGN_IDENTITY = "Apple Development";
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 12;
++				CURRENT_PROJECT_VERSION = 13;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(SRCROOT)/Frameworks/StikJIT.xcframework/ios-arm64";
  				GENERATE_INFOPLIST_FILE = NO;
@@ -279,7 +279,7 @@ index cf86a5a..b5f3a61 100644
  				APPLICATION_EXTENSION_API_ONLY = YES;
  				CODE_SIGN_STYLE = Automatic;
 -				CURRENT_PROJECT_VERSION = 5;
-+				CURRENT_PROJECT_VERSION = 12;
++				CURRENT_PROJECT_VERSION = 13;
  				DEVELOPMENT_TEAM = V8NU3FX3TL;
  				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(SRCROOT)/Frameworks/StikJIT.xcframework/ios-arm64";
  				GENERATE_INFOPLIST_FILE = NO;
@@ -81519,6 +81519,26 @@ DC2N_c
 literal 0
 HcmV?d00001
 
+diff --git a/app/Madeira/ConfigCatalog.generated.swift b/app/Madeira/ConfigCatalog.generated.swift
+index effb09a..b2b6c89 100644
+--- a/app/Madeira/ConfigCatalog.generated.swift
++++ b/app/Madeira/ConfigCatalog.generated.swift
+@@ -545,6 +545,7 @@ extension ConfigCatalog {
+         ConfigOption(key: "env.MADEIRA_WSEX_MINCORE", title: "", kind: .text, defaultValue: "", category: "Memory & JIT pool", note: "1: QueryWorkingSetEx's Valid bit from mincore() (iOS has no /proc pagemap); unset/0: every page reads as not resident, as before", choices: [], sources: ["build/ntdll-unix/virtual_ios.c", "madeira-d3d12/src/pe/madeira_d3d12.c"]),
+         ConfigOption(key: "env.MADEIRA_X18_TRAMP_ALIGN", title: "x18 trampolines on their own page", kind: .bool, defaultValue: "1", category: "Memory & JIT pool", note: "1 (default): an image whose .data was shifted to a 16 KB page gets its x18 trampolines on the page after it, not on its last .data page (mapped without exec). 0: the old offsets.", choices: [], sources: ["build/ntdll-unix/virtual_ios.c"]),
+         ConfigOption(key: "env.MADEIRA_X64_IMAGE_NOCOPY", title: "Pure-x64 images without a JIT-pool copy", kind: .bool, defaultValue: "0", category: "Memory & JIT pool", note: "Default off. 1: an x64-only image (not ARM64EC hybrid, not a Wine builtin) in a 64-bit process is not copied into the JIT pool; the emulator runs its code from the loaded image, as 32-bit programs already do, and its executable protections are applied without EXEC. Frees the pool for hybrid DLL copies and code buffers. Hybrid images keep their copy. Set it in the game's own file; restart the session after changing it.", choices: [], sources: ["build/ntdll-unix/virtual_ios.c"]),
++        ConfigOption(key: "env.MADEIRA_X64_RWX_PLAIN", title: "64-bit anonymous RWX memory as plain read/write", kind: .bool, defaultValue: "0", category: "Memory & JIT pool", note: "Default off. 1: 64-bit anonymous RWX VirtualAlloc regions (>= 64 KB, non-EC, non-image) stay plain host read/write memory instead of allocating JIT-pool RX aliases. Eliminates millions of emulated-store Mach faults on managed 64-bit x86-64 JIT code heaps (such as .NET CoreCLR); FEX still enforces SMC per 16 KB host page via NtProtectVirtualMemory.", choices: [], sources: ["build/ntdll-unix/virtual_ios.c"]),
+         ConfigOption(key: "exe-window-mb", title: "Executable window size (MB)", kind: .int, defaultValue: "128", category: "Memory & JIT pool", note: "The address range at 0x140000000 kept for a game exe without relocations, which can only run there. Unset: 128 MB, or for a Madeira Dock launch the size of the largest such exe in the game's folder (The Adventures of Elliot: 473 MB -> 480). The JIT pool then starts above it and is that much smaller, so a large one also needs env.MADEIRA_X64_IMAGE_NOCOPY = 1 and pool-split = 1. A number sets it (129 to 960); 128 or less keeps 128 MB. Read at launch, the game's own file wins.", choices: [], sources: ["app/Madeira/StikJITHelper.swift"]),
+         ConfigOption(key: "fft-arena-patch", title: "", kind: .bool, defaultValue: "0", category: "Memory & JIT pool", note: "ml1299: Final Fantasy Tactics - The Ivalice Chronicles: shrink its 64 GB arena to the real part of oversize-reserve-mb", choices: [], sources: ["build/ntdll-unix/virtual_ios.c"]),
+         ConfigOption(key: "iat-noexec", title: "", kind: .bool, defaultValue: "0", category: "Memory & JIT pool", note: "ml1095: madeira.cfg iat-noexec = 1", choices: [], sources: ["build/ntdll-unix/virtual_ios.c"]),
+@@ -713,6 +714,7 @@ extension ConfigCatalog {
+         ConfigOption(key: "env._JAVA_OPTIONS", title: "Java runtime options", kind: .text, defaultValue: "", category: "Wine core (ntdll)", note: "Passed into the game's environment and read by a bundled Java runtime (e.g. -XX:-UseZGC to leave a garbage collector off that cannot map its heap here).", choices: [], sources: []),
+         ConfigOption(key: "env.DOTNET_EnableWriteXorExecute", title: ".NET runtime: W^X mapping", kind: .text, defaultValue: "", category: "Wine core (ntdll)", note: "Passed into the game's environment and read by the .NET (CoreCLR) runtime itself. 0 turns off its write-xor-execute double mapping of JIT code, for a .NET game whose JIT stops at start.", choices: [], sources: []),
+         ConfigOption(key: "env.DOTNET_GCRegionRange", title: ".NET runtime: GC region reservation", kind: .text, defaultValue: "", category: "Wine core (ntdll)", note: "Passed into the game's environment and read by the .NET runtime: the size (hex bytes) of the address range its regions GC reserves at start, for a .NET game whose default reservation fails.", choices: [], sources: []),
++        ConfigOption(key: "env.DOTNET_TieredPGO", title: ".NET runtime: tiered PGO", kind: .text, defaultValue: "", category: "Wine core (ntdll)", note: "Passed into the game's environment and read by the .NET (CoreCLR) runtime. 0 disables dynamic profile-guided optimization instrumentation and redundant Tier-1 recompiles during startup.", choices: [], sources: []),
+         ConfigOption(key: "env.LC_ALL", title: "Wine's locale for this game", kind: .text, defaultValue: "", category: "Wine core (ntdll)", note: "Empty: Wine takes the user locale from the device's language. en_US.UTF-8 gives the game an English system and user locale, for a game that fails right after loading a non-English OEM code page. Read at session start.", choices: [], sources: []),
+         ConfigOption(key: "env.MADEIRA_AFD_EVENT_HANDLE", title: "", kind: .text, defaultValue: "", category: "Wine core (ntdll)", note: "", choices: [], sources: ["wine/dlls/ntdll/unix/socket.c"]),
+         ConfigOption(key: "env.MADEIRA_APP_DLL_SHADOW", title: "Ignore these DLLs in the game's folder", kind: .text, defaultValue: "", category: "Wine core (ntdll)", note: "Default empty. DLL names separated by ';' (e.g. vcruntime140.dll): a plain x64 copy of one of them outside C:\\windows (the game's own folder) is reported as not loadable, so the loader binds the system's, as it already does for ucrtbase.dll. For a game that ships Microsoft's x64 vcruntime140.dll but not msvcp140.dll: Wine's msvcp140 cannot call that x64 copy (Crysis 3 Remastered: \"MSVCP140.dll failed to initialize\", c000001d). Logged as [app-dll-shadow]. Read at every DLL load.", choices: [], sources: ["build/ntdll-unix/virtual_ios.c"]),
 diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
 index 0c85315..9ca5456 100644
 --- a/app/Madeira/ContentView.swift
@@ -83777,10 +83797,10 @@ index 9d6179b..56ae231 100644
                              Link("Install StikDebug",
                                   destination: URL(string: "https://github.com/StikDebug/StikDebug/releases/latest")!)
 diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
-index 651c0d2..827b89f 100644
+index 651c0d2..830e15a 100644
 --- a/app/Madeira/Library.swift
 +++ b/app/Madeira/Library.swift
-@@ -363,6 +363,31 @@ struct LibraryEntry: Codable, Identifiable {
+@@ -363,6 +363,43 @@ struct LibraryEntry: Codable, Identifiable {
      /// stand for, then its own config, which wins where both set a key.
      var gameConfigText: String? {
          var lines: [String] = []
@@ -83798,6 +83818,18 @@ index 651c0d2..827b89f 100644
 +                lines.append("\(key) = \(value)")
 +            }
 +            if DarkestPort.isRimWorld {
++                let rimWorldDefaults = [
++                    ("env.MADEIRA_X64_RWX_PLAIN", "1"),
++                    ("env.MADEIRA_X64_IMAGE_NOCOPY", "1"),
++                    ("env.MADEIRA_SRV_FGETPATH", "1"),
++                    ("env.MADEIRA_SRV_DIRECT", "1"),
++                    ("env.MADEIRA_LEAN_DIAG", "1"),
++                    ("env.MADEIRA_JIT_DUMP", "0"),
++                    ("env.DOTNET_TieredPGO", "0"),
++                ]
++                for (key, value) in rimWorldDefaults where MadeiraConfig.get(key) == nil {
++                    lines.append("\(key) = \(value)")
++                }
 +                if MadeiraConfig.get("vulkan") == nil {
 +                    let chosen = UserDefaults.standard.string(forKey: "rimworldVulkanBackend") ?? "moltenvk"
 +                    let backend = (chosen == "kosmickrisp") ? "kosmickrisp" : "moltenvk"
@@ -83812,7 +83844,7 @@ index 651c0d2..827b89f 100644
          if let metalFXUpscale { lines.append("metalfx-upscale = \(metalFXUpscale)") }
          if largeReservations == true { lines.append("oversize-reserve = 1") }
          if let config, !config.isEmpty { lines.append(config) }
-@@ -856,6 +881,7 @@ struct LibraryEntry: Codable, Identifiable {
+@@ -856,6 +893,7 @@ struct LibraryEntry: Codable, Identifiable {
          // "The game"'s identity and the launch's working folder, for this launch only
          // (the bridge reads and clears them); every other launch starts without them.
          unsetenv("MADEIRA_STEAM_APPID"); unsetenv("MADEIRA_STEAM_APPPATH"); unsetenv("MADEIRA_WORKDIR"); unsetenv("MADEIRA_NO_STEAM_IDENTITY")
@@ -83820,7 +83852,7 @@ index 651c0d2..827b89f 100644
          if steamAppID != nil {
              // A Steam game through Madeira Dock: Dock has set what starts (ContentView.startDock);
              // the virtual monitor follows this entry's Resolution, as below. "The game" starts
-@@ -883,6 +909,10 @@ struct LibraryEntry: Codable, Identifiable {
+@@ -883,6 +921,10 @@ struct LibraryEntry: Codable, Identifiable {
          // ml2310: a game from another store is not a Steam game. With the bridge's fixed Steam
          // identity its launcher took its Steam path and failed; env.MADEIRA_STORE_STEAM_IDENTITY=1
          // publishes it as before.
@@ -83831,7 +83863,7 @@ index 651c0d2..827b89f 100644
          if epicAppName != nil, MadeiraConfig.get("env.MADEIRA_STORE_STEAM_IDENTITY") != "1" {
              setenv("MADEIRA_NO_STEAM_IDENTITY", "1", 1)
          }
-@@ -1532,6 +1562,12 @@ final class LibraryModel: ObservableObject {
+@@ -1532,6 +1574,12 @@ final class LibraryModel: ObservableObject {
      static func relativeToDrive(_ url: URL) -> String? {
          let path = url.resolvingSymlinksInPath().standardizedFileURL.path
          if path.hasPrefix(drive.path + "/") { return String(path.dropFirst(drive.path.count + 1)) }
@@ -83844,7 +83876,7 @@ index 651c0d2..827b89f 100644
          for root in ExternalDrives.shared.roots {
              if path == root.path { return "External/" + root.name }
              if path.hasPrefix(root.path + "/") {
-@@ -1711,6 +1747,10 @@ final class LibraryModel: ObservableObject {
+@@ -1711,6 +1759,10 @@ final class LibraryModel: ObservableObject {
          LibraryController.shared.configure(enabled: enabled, ownsInput: false)
          Self.sessionsThisRun += 1
          launchPresent = madeira_frame_count(); launchStarted = Date(); launchSlow = false; launchLogs = entry.liveLogs
@@ -83855,7 +83887,7 @@ index 651c0d2..827b89f 100644
          launchSurface = winios_surface_present_count()
          MetalBackedView.presentCountAtLaunch = launchPresent; laidOutAfterFirstPresent = false
          preparing = nil; launching = true; overlayFields = entry.overlayFields ?? ["FPS", "Frame time", "RAM", "Battery"]
-@@ -1827,6 +1867,10 @@ final class LibraryModel: ObservableObject {
+@@ -1827,6 +1879,10 @@ final class LibraryModel: ObservableObject {
          if launching && !launchDismissLogged {
              launchDismissLogged = true
              fputs("[launch-view] dismissed reason=\(reason) logs=\(launchLogs ? 1 : 0)\n", stderr)
@@ -83866,7 +83898,7 @@ index 651c0d2..827b89f 100644
          }
          LogStore.shared.setDisplayActive(liveLogs)
          var transaction = Transaction(); transaction.disablesAnimations = true
-@@ -1906,8 +1950,19 @@ final class LibraryModel: ObservableObject {
+@@ -1906,8 +1962,19 @@ final class LibraryModel: ObservableObject {
          }
      }
      private func finish() {
@@ -88974,10 +89006,10 @@ index d528ab5..1ed81de 100644
          unsetenv("MADEIRA_GPU_VENDOR"); unsetenv("MADEIRA_GPU_DEVICE"); unsetenv("MADEIRA_GPU_NAME");
          /* madeira-bcd: the server's per-launch switches end with the session */
 diff --git a/app/Madeira/Winios/WiniosGL.m b/app/Madeira/Winios/WiniosGL.m
-index 75e3330..fd93fe8 100644
+index 75e3330..86e557e 100644
 --- a/app/Madeira/Winios/WiniosGL.m
 +++ b/app/Madeira/Winios/WiniosGL.m
-@@ -277,15 +277,27 @@ static BOOL pipeline_ensure(MadeiraGLPresenter *p, MTLPixelFormat format) {
+@@ -277,15 +277,35 @@ static BOOL pipeline_ensure(MadeiraGLPresenter *p, MTLPixelFormat format) {
      return YES;
  }
  
@@ -88992,15 +89024,23 @@ index 75e3330..fd93fe8 100644
 +static _Atomic uint64_t vk_present_count;
  extern uint64_t madeira_get_present_count(void);
  extern void madeira_frame_mark(const void *layer);   // Winios.m: the overlay's frame times
- 
++extern void *madeira_vulkan_layer_acquire(void *hwnd);
++extern void madeira_vulkan_layer_release(void *layer);
++
 +void madeira_note_vulkan_present(const void *layer) {
 +    uint64_t count = atomic_fetch_add_explicit(&vk_present_count, 1, memory_order_relaxed) + 1;
++    void *acquired = NULL;
++    if (!layer) {
++        acquired = madeira_vulkan_layer_acquire(NULL);
++        layer = acquired;
++    }
 +    if (count <= 3) {
 +        fprintf(stderr, "[vk-present] frame #%llu layer=%p\n", (unsigned long long)count, layer);
 +    }
 +    if (layer) madeira_frame_mark(layer);
++    if (acquired) madeira_vulkan_layer_release(acquired);
 +}
-+
+ 
  uint64_t madeira_frame_count(void) {
 -    return madeira_get_present_count() + atomic_load_explicit(&gl_present_count, memory_order_relaxed);
 +    return madeira_get_present_count()
@@ -89621,7 +89661,7 @@ index dd92c34..bf80ef1 100644
              {
                  __darwin_arm_thread_state64_set_pc_fptr( st, (void *)(uintptr_t)(pc + 4) );
 diff --git a/build/ntdll-unix/signal_arm64_ios.c b/build/ntdll-unix/signal_arm64_ios.c
-index 6016b19..60ef586 100644
+index 6016b19..e26e350 100644
 --- a/build/ntdll-unix/signal_arm64_ios.c
 +++ b/build/ntdll-unix/signal_arm64_ios.c
 @@ -2271,6 +2271,21 @@ static int ios_alias_write( uintptr_t addr, const void *source, size_t size, uin
@@ -89682,18 +89722,40 @@ index 6016b19..60ef586 100644
 +        if (honor_guest_prot && ios_alias_write_is_trapped( a ))
 +        {
 +            if (blocked) *blocked = a;
-             return -1;
++            return -1;
 +        }
 +        if (honor_guest_prot && ios_alias_write_is_trapped( a + len - 1 ))
 +        {
 +            if (blocked) *blocked = (a + len - 1) & ~(uintptr_t)0xfff;
-+            return -1;
+             return -1;
 +        }
 +        if (part_rw[parts] && ios_write_alias( a + len - 1 ) != part_rw[parts] + len - 1) return -1;
          if (!part_rw[parts])
          {
              /* A page with no alias that is plain writable memory (the aliased page is
-@@ -5246,7 +5272,7 @@ static void *ios_mach_exception_thread( void *arg )
+@@ -4792,11 +4818,16 @@ static void *ios_mach_exception_thread( void *arg )
+                             if (mach_vm_read_overwrite( mach_task_self(), addr, 1u << Size,
+                                                         (mach_vm_address_t)&cur, &got ) == KERN_SUCCESS
+                                 && got == (1u << Size)
+-                                && (cur & szmask) == (ios_excl_mon[mi].val & szmask)
+-                                && mach_vm_write( mach_task_self(), addr,
+-                                                  (vm_offset_t)(uintptr_t)&stval,
+-                                                  1u << Size ) == KERN_SUCCESS)
+-                                status = 0;
++                                && (cur & szmask) == (ios_excl_mon[mi].val & szmask))
++                            {
++                                kern_return_t wr = mach_vm_write( mach_task_self(), addr,
++                                                                  (vm_offset_t)(uintptr_t)&stval,
++                                                                  1u << Size );
++                                if (wr == KERN_SUCCESS)
++                                    status = 0;
++                                else if (wr == KERN_PROTECTION_FAILURE)
++                                    goto skip_unaligned_backpatch;  /* SMC-armed plain page: let FEX untrap */
++                            }
+                         }
+                         else if (mi < IOS_EXCL_MON_SLOTS)
+                             ios_excl_mon[mi].valid = 0;
+@@ -5246,7 +5277,7 @@ static void *ios_mach_exception_thread( void *arg )
                      /* ml1289: a store that crosses a 16 KB page is written per page here;
                       * every other store goes on to its per-encoding case below. */
                      const int split_r = ios_store_split_crossing( insn, &state, have_neon ? &neon_state : NULL,
@@ -89702,7 +89764,7 @@ index 6016b19..60ef586 100644
                      if (split_r)
                      {
                          if (split_r > 0) emulated = 1;
-@@ -10009,7 +10035,9 @@ static int ios_mach_deliver_guest_exception_inner( thread_t thread, arm_thread_s
+@@ -10009,7 +10040,9 @@ static int ios_mach_deliver_guest_exception_inner( thread_t thread, arm_thread_s
              if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)pc,
                                          sizeof(a_insn), (mach_vm_address_t)&a_insn,
                                          &got ) == KERN_SUCCESS && got == sizeof(a_insn) &&
@@ -89713,7 +89775,58 @@ index 6016b19..60ef586 100644
              {
                  PC_sig(&uc) += 4;
                  *state = mc.__ss;
-@@ -15976,7 +16004,10 @@ static void bus_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+@@ -10037,14 +10070,42 @@ static int ios_mach_deliver_guest_exception_inner( thread_t thread, arm_thread_s
+                 return 1;
+             }
+ 
+-            rec.ExceptionCode = EXCEPTION_DATATYPE_MISALIGNMENT;
+-            rec.NumberParameters = 0;
+-            if (++ua_fex <= 32 || (ua_fex % 4096) == 0)
+-                dprintf( 2, "[unaligned-atomic] mach-path pc=0x%llx insn=0x%08x addr=0x%llx "
+-                            "handed to FEX as 80000002 (was c0000005 before 2026-09-19) "
+-                            "emu=%lu to-fex=%lu\n",
+-                         (unsigned long long)pc, a_insn, (unsigned long long)fault_addr,
+-                         ua_emu, ua_fex );
++            /* If an unaligned atomic write hit a read-only (SMC-armed) plain page,
++             * keep EXCEPTION_ACCESS_VIOLATION (WRITE) so FEX's HandleRWXAccessViolation
++             * invalidates and unprotects the 16 KB host page first; retrying the
++             * instruction then lands on a writable page for alignment emulation. */
++            int align_write_ro = 0;
++            if (rec.ExceptionInformation[0] == EXCEPTION_WRITE_FAULT)
++            {
++                mach_vm_address_t ra = (mach_vm_address_t)fault_addr;
++                mach_vm_size_t rs = 0;
++                vm_region_basic_info_data_64_t ri;
++                mach_msg_type_number_t rc = VM_REGION_BASIC_INFO_COUNT_64;
++                mach_port_t ro = MACH_PORT_NULL;
++                if (mach_vm_region( mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64,
++                                    (vm_region_info_t)&ri, &rc, &ro ) == KERN_SUCCESS &&
++                    !(ri.protection & VM_PROT_WRITE))
++                    align_write_ro = 1;
++            }
++            if (!align_write_ro)
++            {
++                rec.ExceptionCode = EXCEPTION_DATATYPE_MISALIGNMENT;
++                rec.NumberParameters = 0;
++                if (++ua_fex <= 32 || (ua_fex % 4096) == 0)
++                    dprintf( 2, "[unaligned-atomic] mach-path pc=0x%llx insn=0x%08x addr=0x%llx "
++                                "handed to FEX as 80000002 (was c0000005 before 2026-09-19) "
++                                "emu=%lu to-fex=%lu\n",
++                             (unsigned long long)pc, a_insn, (unsigned long long)fault_addr,
++                             ua_emu, ua_fex );
++            }
++            else
++            {
++                static unsigned long ua_smc;
++                if (++ua_smc <= 16 || (ua_smc % 1024) == 0)
++                    dprintf( 2, "[unaligned-atomic] mach-path pc=0x%llx insn=0x%08x addr=0x%llx "
++                                "write on RO page -> keeping c0000005 WRITE for FEX SMC untrap (#%lu)\n",
++                             (unsigned long long)pc, a_insn, (unsigned long long)fault_addr, ua_smc );
++            }
+         }
+ 
+         /* iOS-Madeira ml613 [av-detail]: THE THREE-WAY DISCRIMINATOR.
+@@ -15976,7 +16037,10 @@ static void bus_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                   * only the log lines are rate-limited, and every line carries
                   * the totals so silence can never be mistaken for zero. */
                  static unsigned long ua_emu_n, ua_simd_n, ua_other_n;
@@ -89725,11 +89838,124 @@ index 6016b19..60ef586 100644
                  {
                      if (++ua_emu_n <= 16 || (ua_emu_n % 4096) == 0)
                          ERR("[unaligned-guest] emulated insn=0x%08x addr=%p pc=%p "
+diff --git a/build/ntdll-unix/virtual_ios.c b/build/ntdll-unix/virtual_ios.c
+index 5719b45..d21c658 100644
+--- a/build/ntdll-unix/virtual_ios.c
++++ b/build/ntdll-unix/virtual_ios.c
+@@ -18338,6 +18338,39 @@ static int ios_wow_rwx_view_ok( const struct file_view *view )
+     return 1;
+ }
+ 
++/* Opt-in 64-bit anonymous RWX memory as plain read/write host memory (env.MADEIRA_X64_RWX_PLAIN = 1).
++ *
++ * Managed 64-bit x86-64 runtimes (.NET CoreCLR in RimWorld 1.7 / Waylith) allocate
++ * multi-megabyte anonymous RWX JIT code heaps. Through the JIT-pool RX alias every
++ * emitted instruction traps into the Mach exception handler (~4.4M emulated stores /
++ * ~18s single-thread handler time during RimWorld startup). The ARM64 host never
++ * executes x86-64 JIT bytes; FEX decodes them as data and enforces SMC coherence per
++ * 16 KB host page via NtProtectVirtualMemory (PAGE_EXECUTE_READ -> PROT_READ; write
++ * fault -> invalidate -> PAGE_EXECUTE_READWRITE -> PROT_READ|PROT_WRITE). Native
++ * ARM64EC allocations (ios_alloc_ec_code / VPROT_ARM64EC), images, file mappings,
++ * JIT-pool ranges, existing aliases, and small (< 64 KB) views keep the pool path.
++ * Default off. */
++static int ios_x64_rwx_plain_enabled(void)
++{
++    static int cached = -1;
++    if (cached < 0)
++    {
++        const char *s = getenv( "MADEIRA_X64_RWX_PLAIN" );
++        cached = (s && s[0] == '1' && !s[1]) ? 1 : 0;
++        if (cached && !ios_in_mach_exc)
++            dprintf( 2, "[x64-rwx] MADEIRA_X64_RWX_PLAIN=1 -> 64-bit anonymous RWX memory (>=64KB, non-EC) is plain read/write\n" );
++    }
++    return cached;
++}
++
++static int ios_x64_rwx_view_ok( const struct file_view *view )
++{
++    if (!is_view_valloc( view )) return 0;
++    if (view->protect & (SEC_IMAGE | SEC_FILE | VPROT_ARM64EC | VPROT_SYSTEM)) return 0;
++    if (view->size < 0x10000) return 0;
++    return 1;
++}
++
+ /* The range is host-page rounded (16 KB) and can run past the end of a guest
+  * allocation (0x41000 -> 0x44000), so every view it touches must qualify. */
+ static int ios_guest_anon_rwx_is_host_data( const void *base, size_t size )
+@@ -18368,6 +18401,23 @@ static int ios_guest_anon_rwx_is_host_data( const void *base, size_t size )
+         any = 0;
+     }
+ 
++    if (ios_x64_rwx_plain_enabled() && !ios_alloc_ec_code && arm64ec_view && e > b &&
++        !ios_wow_in_window( base ) &&
++        !(rx && e > rx && b < rx + ios_jit_pool_size_global) &&
++        !ios_jit_anon_alias_find_cover( (void *)base, size, &cov_rw, &cov_rx ))
++    {
++        for (a = b; a < e; )
++        {
++            struct file_view *view = find_view( (const void *)a, 1 );
++            if (!view) { a = (a + 0x1000) & ~(uintptr_t)0xfff; continue; }   /* rounding gap */
++            if (!ios_x64_rwx_view_ok( view )) { any = -1; break; }
++            any = 1;
++            a = (uintptr_t)view->base + view->size;
++        }
++        if (any == 1) return 1;
++        any = 0;
++    }
++
+     if (!ios_guest_rwx_data_enabled() || ios_alloc_ec_code || !arm64ec_view) return 0;
+     if (e <= b) return 0;
+     if (rx && e > rx && b < rx + ios_jit_pool_size_global) return 0;
+diff --git a/build/tools/gen-config-catalog.py b/build/tools/gen-config-catalog.py
+index 928bc67..a7fb54a 100644
+--- a/build/tools/gen-config-catalog.py
++++ b/build/tools/gen-config-catalog.py
+@@ -143,6 +143,12 @@ OVERLAY = {
+                         "image, as 32-bit programs already do, and its executable protections are applied without "
+                         "EXEC. Frees the pool for hybrid DLL copies and code buffers. Hybrid images keep their "
+                         "copy. Set it in the game's own file; restart the session after changing it."},
++    "env.MADEIRA_X64_RWX_PLAIN": {"category": "Memory & JIT pool", "title": "64-bit anonymous RWX memory as plain read/write",
++                "kind": "bool", "default": "0",
++                "note": "Default off. 1: 64-bit anonymous RWX VirtualAlloc regions (>= 64 KB, non-EC, non-image) stay "
++                        "plain host read/write memory instead of allocating JIT-pool RX aliases. Eliminates "
++                        "millions of emulated-store Mach faults on managed 64-bit x86-64 JIT code heaps (such as "
++                        ".NET CoreCLR); FEX still enforces SMC per 16 KB host page via NtProtectVirtualMemory."},
+     "env.MADEIRA_FIXED_BASE_GUARD": {"category": "Memory & JIT pool", "title": "Keep 0x140000000 for a fixed-base game",
+                 "kind": "bool", "default": "0",
+                 "note": "Default off. 1: a resource-only image view (a version or resource query, e.g. the Rockstar "
+@@ -1348,6 +1354,9 @@ OVERLAY = {
+     "env.DOTNET_GCRegionRange": {"category": "Wine core (ntdll)", "title": ".NET runtime: GC region reservation", "kind": "text", "default": "",
+                 "note": "Passed into the game's environment and read by the .NET runtime: the size (hex bytes) of the address "
+                         "range its regions GC reserves at start, for a .NET game whose default reservation fails."},
++    "env.DOTNET_TieredPGO": {"category": "Wine core (ntdll)", "title": ".NET runtime: tiered PGO", "kind": "text", "default": "",
++                "note": "Passed into the game's environment and read by the .NET (CoreCLR) runtime. 0 disables dynamic "
++                        "profile-guided optimization instrumentation and redundant Tier-1 recompiles during startup."},
+     "env._JAVA_OPTIONS": {"category": "Wine core (ntdll)", "title": "Java runtime options", "kind": "text", "default": "",
+                 "note": "Passed into the game's environment and read by a bundled Java runtime (e.g. -XX:-UseZGC to leave a garbage "
+                         "collector off that cannot map its heap here)."},
 diff --git a/build/win32u-unix/vulkan_ios.c b/build/win32u-unix/vulkan_ios.c
-index 886b91f..e77d37a 100644
+index 886b91f..0c5257d 100644
 --- a/build/win32u-unix/vulkan_ios.c
 +++ b/build/win32u-unix/vulkan_ios.c
-@@ -112,6 +112,11 @@ static void *madeira_vulkan_dlopen( const char *name, int flags )
+@@ -50,15 +50,8 @@ static void *ios_vulkan_open(const char *name, int flags)
+     return &ios_vulkan_token;
+ #endif
+ }
+-static void *ios_vulkan_sym(void *handle, const char *name)
+-{
+-    if (handle != &ios_vulkan_token) return dlsym(handle, name);
+-#if MADEIRA_MOLTENVK
+-    return madeira_vulkan_symbol(name);
+-#else
+-    return NULL;
+-#endif
+-}
++static void *ios_vulkan_sym(void *handle, const char *name);
++static void ios_vulkan_reset_present_hooks(void);
+ static int ios_vulkan_close(void *handle)
+ {
+     return handle == &ios_vulkan_token ? 0 : dlclose(handle);
+@@ -112,6 +105,12 @@ static void *madeira_vulkan_dlopen( const char *name, int flags )
      }
      /* MoltenVK: errors only, as for Zink (opengl_ios.c); madeira.cfg env.MVK_* wins */
      setenv( "MVK_CONFIG_LOG_LEVEL", "1", 0 );
@@ -89738,37 +89964,172 @@ index 886b91f..e77d37a 100644
 +             getenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS") ?: "(default)",
 +             getenv("MVK_CONFIG_RESUME_LOST_DEVICE") ?: "(default)",
 +             getenv("MVK_CONFIG_RESIDENCY_SETS") ?: "(default)" );
++    ios_vulkan_reset_present_hooks();
      if (!(handle = ios_vulkan_open( path, flags )))
          dprintf( 2, "[winios-vk] cannot load %s: %s\n", path, dlerror() );
      else
+@@ -122,3 +121,144 @@ static void *madeira_vulkan_dlopen( const char *name, int flags )
+ 
+ 
+ #include "vulkan_surface_ios.c"
++
++extern void madeira_note_vulkan_present(const void *layer);
++
++/* Intercept vkQueuePresentKHR across both dynamic Vulkan ICDs (MoltenVK /
++ * KosmicKrisp) and static MoltenVK. Wine's win32u/vulkan.c presents directly
++ * to the CAMetalLayer via vkQueuePresentKHR; hooking the ICD entry point here
++ * guarantees every real Vulkan present increments madeira_frame_count() and
++ * records a frame-time mark exactly once, driving launch-screen auto-dismiss,
++ * FPS telemetry, drawableAspect(), and early debugger detach. */
++static PFN_vkGetInstanceProcAddr ios_vk_real_get_instance_proc_addr;
++static PFN_vkGetDeviceProcAddr ios_vk_real_get_device_proc_addr;
++static PFN_vkCreateSwapchainKHR ios_vk_real_create_swapchain;
++static PFN_vkQueuePresentKHR ios_vk_real_queue_present;
++
++static void ios_vulkan_reset_present_hooks(void)
++{
++    __atomic_store_n(&ios_vk_real_get_instance_proc_addr, NULL, __ATOMIC_RELEASE);
++    __atomic_store_n(&ios_vk_real_get_device_proc_addr, NULL, __ATOMIC_RELEASE);
++    __atomic_store_n(&ios_vk_real_create_swapchain, NULL, __ATOMIC_RELEASE);
++    __atomic_store_n(&ios_vk_real_queue_present, NULL, __ATOMIC_RELEASE);
++}
++
++static VkResult VKAPI_CALL ios_vk_create_swapchain(VkDevice device,
++        const VkSwapchainCreateInfoKHR *info, const VkAllocationCallbacks *allocator,
++        VkSwapchainKHR *swapchain)
++{
++    PFN_vkCreateSwapchainKHR fn = __atomic_load_n(&ios_vk_real_create_swapchain, __ATOMIC_ACQUIRE);
++    VkResult result;
++    static unsigned swap_logs;
++    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
++    result = fn(device, info, allocator, swapchain);
++    if (swap_logs < 4 || result < 0)
++    {
++        swap_logs++;
++        dprintf(2, "[vk-icd] vkCreateSwapchainKHR extent=%ux%u images=%u presentMode=%u result=%d\n",
++                info ? info->imageExtent.width : 0, info ? info->imageExtent.height : 0,
++                info ? info->minImageCount : 0, info ? (unsigned)info->presentMode : 0, result);
++    }
++    return result;
++}
++
++static VkResult VKAPI_CALL ios_vk_queue_present(VkQueue queue, const VkPresentInfoKHR *info)
++{
++    PFN_vkQueuePresentKHR fn = __atomic_load_n(&ios_vk_real_queue_present, __ATOMIC_ACQUIRE);
++    VkResult result;
++    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
++    result = fn(queue, info);
++    if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)
++        madeira_note_vulkan_present(NULL);
++    return result;
++}
++
++static PFN_vkVoidFunction VKAPI_CALL ios_vk_get_device_proc_addr(VkDevice device, const char *name)
++{
++    PFN_vkGetDeviceProcAddr fn = __atomic_load_n(&ios_vk_real_get_device_proc_addr, __ATOMIC_ACQUIRE);
++    PFN_vkVoidFunction proc;
++    if (!fn) return NULL;
++    proc = fn(device, name);
++    if (proc && name)
++    {
++        if (!strcmp(name, "vkCreateSwapchainKHR"))
++        {
++            __atomic_store_n(&ios_vk_real_create_swapchain, (PFN_vkCreateSwapchainKHR)proc, __ATOMIC_RELEASE);
++            return (PFN_vkVoidFunction)ios_vk_create_swapchain;
++        }
++        if (!strcmp(name, "vkQueuePresentKHR"))
++        {
++            __atomic_store_n(&ios_vk_real_queue_present, (PFN_vkQueuePresentKHR)proc, __ATOMIC_RELEASE);
++            return (PFN_vkVoidFunction)ios_vk_queue_present;
++        }
++    }
++    return proc;
++}
++
++static PFN_vkVoidFunction VKAPI_CALL ios_vk_get_instance_proc_addr(VkInstance instance, const char *name)
++{
++    PFN_vkGetInstanceProcAddr fn = __atomic_load_n(&ios_vk_real_get_instance_proc_addr, __ATOMIC_ACQUIRE);
++    PFN_vkVoidFunction proc;
++    if (!fn) return NULL;
++    proc = fn(instance, name);
++    if (proc && name)
++    {
++        if (!strcmp(name, "vkGetDeviceProcAddr"))
++        {
++            __atomic_store_n(&ios_vk_real_get_device_proc_addr, (PFN_vkGetDeviceProcAddr)proc, __ATOMIC_RELEASE);
++            return (PFN_vkVoidFunction)ios_vk_get_device_proc_addr;
++        }
++        if (!strcmp(name, "vkCreateSwapchainKHR"))
++        {
++            __atomic_store_n(&ios_vk_real_create_swapchain, (PFN_vkCreateSwapchainKHR)proc, __ATOMIC_RELEASE);
++            return (PFN_vkVoidFunction)ios_vk_create_swapchain;
++        }
++        if (!strcmp(name, "vkQueuePresentKHR"))
++        {
++            __atomic_store_n(&ios_vk_real_queue_present, (PFN_vkQueuePresentKHR)proc, __ATOMIC_RELEASE);
++            return (PFN_vkVoidFunction)ios_vk_queue_present;
++        }
++    }
++    return proc;
++}
++
++static void *ios_vulkan_sym(void *handle, const char *name)
++{
++    void *sym;
++    if (handle == &ios_vulkan_token)
++    {
++#if MADEIRA_MOLTENVK
++        sym = madeira_vulkan_symbol(name);
++#else
++        sym = NULL;
++#endif
++    }
++    else
++    {
++        sym = dlsym(handle, name);
++    }
++    if (sym && name)
++    {
++        if (!strcmp(name, "vkGetInstanceProcAddr"))
++        {
++            __atomic_store_n(&ios_vk_real_get_instance_proc_addr, (PFN_vkGetInstanceProcAddr)sym, __ATOMIC_RELEASE);
++            return (void *)ios_vk_get_instance_proc_addr;
++        }
++        if (!strcmp(name, "vkGetDeviceProcAddr"))
++        {
++            __atomic_store_n(&ios_vk_real_get_device_proc_addr, (PFN_vkGetDeviceProcAddr)sym, __ATOMIC_RELEASE);
++            return (void *)ios_vk_get_device_proc_addr;
++        }
++        if (!strcmp(name, "vkCreateSwapchainKHR"))
++        {
++            __atomic_store_n(&ios_vk_real_create_swapchain, (PFN_vkCreateSwapchainKHR)sym, __ATOMIC_RELEASE);
++            return (void *)ios_vk_create_swapchain;
++        }
++        if (!strcmp(name, "vkQueuePresentKHR"))
++        {
++            __atomic_store_n(&ios_vk_real_queue_present, (PFN_vkQueuePresentKHR)sym, __ATOMIC_RELEASE);
++            return (void *)ios_vk_queue_present;
++        }
++    }
++    return sym;
++}
 diff --git a/build/win32u-unix/vulkan_surface_ios.c b/build/win32u-unix/vulkan_surface_ios.c
-index 879e180..516dbdd 100644
+index 879e180..c6d0d4e 100644
 --- a/build/win32u-unix/vulkan_surface_ios.c
 +++ b/build/win32u-unix/vulkan_surface_ios.c
-@@ -5,6 +5,7 @@
-  */
- extern void *madeira_vulkan_layer_acquire(void *hwnd);
- extern void madeira_vulkan_layer_release(void *layer);
-+extern void madeira_note_vulkan_present(const void *layer);
- 
- struct ios_vulkan_client_surface
- {
-@@ -35,9 +36,12 @@ static void ios_vulkan_surface_update(struct client_surface *client)
+@@ -35,7 +35,10 @@ static void ios_vulkan_surface_update(struct client_surface *client)
  
  static void ios_vulkan_surface_present(struct client_surface *client, HDC hdc)
  {
 -    /* MoltenVK presents to the native layer; no CPU/GDI copy or fake present. */
--    (void)client;
-+    /* MoltenVK / KosmicKrisp presents directly to the CAMetalLayer. Notify Madeira's
-+     * frame counter and frame-time ring so the loading screen dismisses, early debugger
-+     * detach triggers, drawableAspect updates, and the FPS meter works for Vulkan titles. */
-+    struct ios_vulkan_client_surface *surface = (void *)client;
++    /* MoltenVK / KosmicKrisp presents directly to the CAMetalLayer. Present
++     * counting and frame-time marks are recorded directly from the ICD
++     * vkQueuePresentKHR wrapper in vulkan_ios.c so we count every real
++     * Vulkan present exactly once without depending on client_surface hooks. */
+     (void)client;
      (void)hdc;
-+    madeira_note_vulkan_present(surface ? surface->layer : NULL);
  }
- 
- static const struct client_surface_funcs ios_vulkan_client_funcs =
-@@ -84,7 +88,11 @@ static VkBool32 ios_vulkan_presentation_support(struct vulkan_physical_device *p
+@@ -84,7 +87,11 @@ static VkBool32 ios_vulkan_presentation_support(struct vulkan_physical_device *p
      void *layer;
      if (!instance->p_vkCreateMetalSurfaceEXT || !instance->p_vkGetPhysicalDeviceSurfaceSupportKHR ||
          !instance->p_vkDestroySurfaceKHR) return VK_FALSE;
@@ -89781,7 +90142,7 @@ index 879e180..516dbdd 100644
      VkMetalSurfaceCreateInfoEXT info = {.sType=VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT, .pLayer=layer};
      result = instance->p_vkCreateMetalSurfaceEXT(instance->host.instance, &info, NULL, &surface);
      if (result == VK_SUCCESS)
-@@ -92,6 +100,11 @@ static VkBool32 ios_vulkan_presentation_support(struct vulkan_physical_device *p
+@@ -92,6 +99,11 @@ static VkBool32 ios_vulkan_presentation_support(struct vulkan_physical_device *p
          result = instance->p_vkGetPhysicalDeviceSurfaceSupportKHR(physical->host.physical_device, queue, surface, &supported);
          instance->p_vkDestroySurfaceKHR(instance->host.instance, surface, NULL);
      }
@@ -89860,10 +90221,10 @@ index 0000000..8268735
 +     {
 diff --git a/tests/host/check-darkest-hud.py b/tests/host/check-darkest-hud.py
 new file mode 100644
-index 0000000..cd8c04b
+index 0000000..3fdd9c2
 --- /dev/null
 +++ b/tests/host/check-darkest-hud.py
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,296 @@
 +#!/usr/bin/env python3
 +"""Run the Darkest HUD and launch registry checks without UIKit or a game session."""
 +from pathlib import Path
@@ -89882,11 +90243,18 @@ index 0000000..cd8c04b
 +assert info["UISupportedInterfaceOrientations~ipad"][:2] == landscape
 +assert (app / "Assets.xcassets/DarkestLauncherArt.imageset/AbbeyGate.png").is_file()
 +assert (app / "Assets.xcassets/Spire2LauncherArt.imageset/DeckAndRoutes.png").is_file()
-+vk_surface = (root / "build/win32u-unix/vulkan_surface_ios.c").read_text(encoding="utf-8")
++vk_ios = (root / "build/win32u-unix/vulkan_ios.c").read_text(encoding="utf-8")
 +winios_gl = (app / "Winios/WiniosGL.m").read_text(encoding="utf-8")
-+assert "madeira_note_vulkan_present(" in vk_surface, "Vulkan presents must notify Madeira frame counter"
++virtual_ios = (root / "build/ntdll-unix/virtual_ios.c").read_text(encoding="utf-8")
++library_swift = (app / "Library.swift").read_text(encoding="utf-8")
++assert "ios_vk_queue_present" in vk_ios and "madeira_note_vulkan_present(" in vk_ios, \
++    "Vulkan ICD vkQueuePresentKHR hook must notify Madeira frame counter"
 +assert "void madeira_note_vulkan_present(" in winios_gl and "vk_present_count" in winios_gl, \
 +    "madeira_frame_count must count direct Vulkan presents"
++assert "MADEIRA_X64_RWX_PLAIN" in virtual_ios and "MADEIRA_X64_RWX_PLAIN" in library_swift, \
++    "RimWorld plain x64 RWX optimization must be wired"
++assert "MADEIRA_X64_IMAGE_NOCOPY" in library_swift and "MADEIRA_SRV_FGETPATH" in library_swift, \
++    "RimWorld startup optimizations must be enabled by default"
 +display = (app / "GuestDisplay.swift").read_text(encoding="utf-8")
 +source = (root / "app/Madeira/DarkestHUD.swift").read_text(encoding="utf-8")
 +model = source[source.index("enum DarkestKey:"):source.index("/// A touch belongs")]
