@@ -1,0 +1,1216 @@
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 1b01589..53c3835 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -373,13 +373,31 @@ static id<MTLTexture> rh_texture(const tex_t *t, MTLTextureDescriptor *d) {
+     return mt;
+ }
+ // When a submission begins: heaps that waited RH_IDLE_NS, and the oldest past RH_CAP bytes, leave the residency set and are freed
+-static void rh_trim(void) {
++static _Atomic bool g_mem_trim_pending;
++static void dl_pressure_watch(void) {
++#if TARGET_OS_IPHONE
++    const char *mode = getenv("DM_NVN_MEM_PRESSURE");
++    if (mode && !strcmp(mode, "0")) return;
++    static dispatch_source_t source;
++    source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
++                                    DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
++                                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
++    if (!source) return;
++    dispatch_source_set_event_handler(source, ^{
++        atomic_store_explicit(&g_mem_trim_pending, true, memory_order_relaxed);
++    });
++    dispatch_activate(source);
++#endif
++}
++static void rh_trim(bool force) {
+     if (!g_rh_n) return;
+     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC); void *drop[64]; unsigned nd = 0;
++    uint64_t cap = force ? 0 : RH_CAP;
++    uint64_t idle = force ? 0 : RH_IDLE_NS;
+     os_unfair_lock_lock(&g_rh_lk);
+     while (g_rh_n && nd < 64) {
+         unsigned old = 0; for (unsigned i = 1; i < g_rh_n; i++) if (g_rh[i].t < g_rh[old].t) old = i;
+-        if (now - g_rh[old].t < RH_IDLE_NS && g_rh_bytes <= RH_CAP) break;
++        if (now - g_rh[old].t < idle && g_rh_bytes <= cap) break;
+         drop[nd++] = g_rh[old].heap; g_rh_bytes -= g_rh[old].size; g_rh[old] = g_rh[--g_rh_n];
+     }
+     os_unfair_lock_unlock(&g_rh_lk);
+@@ -712,6 +730,7 @@ void mtl_init(void) {
+     g_keep = [NSMutableArray array];
+     g_nvn_deswz_gpu = nvn_deswz_gpu_init(g_dev) == 0;
+     dm_res_report_register(mtl_res_counts);
++    dl_pressure_watch();
+     if (!g_nvn_deswz_gpu) MLOG("[RED] GPU deswizzle init failed; swizzled textures fall back to the CPU");
+     MLOG("Metal device %s", g_dev.name.UTF8String);
+     udc_selftest();
+@@ -1250,12 +1269,12 @@ static int pend_room(int nodes) {
+ // (Fire Emblem Engage writes its query reports into the page of a uniform block); it counts for later submissions while this one runs (gw_commit).
+ // A GPU write over more than SBW_WPAGES pages is kept as an interval instead (overlapping ones merge): a storage buffer bound with size 0 counts as the rest of its Metal buffer (sbw_len)
+ enum { SBW_N = 16384, SBW_WPAGES = 64, SBW_WN = 64 };
+-static struct { uint64_t page; uint32_t gen; uint8_t src; } g_sbwp[SBW_N]; static int g_nsbw, g_sbw_over;   // src: SBW_* bits; pages in the set this submission; over: a write could not be kept (set full, size not known)
++static struct { uint64_t page; uint32_t gen; uint8_t src; } g_sbwp[SBW_N]; static uint16_t g_sbw_list[SBW_N]; static int g_nsbw, g_nsbw_list, g_sbw_over;   // src: SBW_* bits; pages in the set this submission; over: a write could not be kept (set full, size not known)
+ static uint64_t g_sbw_wlo[SBW_WN], g_sbw_whi[SBW_WN]; static int g_nsbw_w;   // the wide writes of this submission
+ static int sbw_slot(uint64_t pg, int add) {   // open addressing; −1 = not there (or no room to add)
+     unsigned h = (unsigned)((pg * 0x9E3779B97F4A7C15ull) >> 50) & (SBW_N - 1);
+     for (int i = 0; i < 64; i++, h = (h + 1) & (SBW_N - 1)) {
+-        if (g_sbwp[h].gen != g_pend_gen) { if (!add) return -1; g_sbwp[h].page = pg; g_sbwp[h].gen = g_pend_gen; g_sbwp[h].src = 0; g_nsbw++; return (int)h; }
++        if (g_sbwp[h].gen != g_pend_gen) { if (!add) return -1; g_sbwp[h].page = pg; g_sbwp[h].gen = g_pend_gen; g_sbwp[h].src = 0; if (g_nsbw_list < SBW_N) g_sbw_list[g_nsbw_list++] = (uint16_t)h; g_nsbw++; return (int)h; }
+         if (g_sbwp[h].page == pg) return (int)h; }
+     return -1;
+ }
+@@ -1285,7 +1304,7 @@ static int sbw_hits(uint64_t lo, uint64_t hi) {
+ // a binding counted as a write anywhere, and every partly covered uniform shadow after it in the submission was refused (BotW shrines: about 240 more passes a frame, GitHub issue #534)
+ static uint64_t sbw_len(uint64_t size, void *mb, uint64_t mo) { if (size) return size; uint64_t len = ((__bridge id<MTLBuffer>)mb).length; return len > mo ? len - mo : 0; }
+ static inline unsigned pend_bucket(uint64_t page) { return (unsigned)((page * 0x9E3779B97F4A7C15ull) >> (64 - PEND_HB_BITS)); }
+-static void pend_reset(void) { g_npend = g_pend_over = g_nupd = g_npnode = g_nwide = g_nsbw = g_nsbw_w = g_sbw_over = 0; if (!++g_pend_gen) { memset(g_pend_hgen, 0, sizeof g_pend_hgen); memset(g_sbwp, 0, sizeof g_sbwp); g_pend_gen = 1; } }
++static void pend_reset(void) { g_npend = g_pend_over = g_nupd = g_npnode = g_nwide = g_nsbw = g_nsbw_list = g_nsbw_w = g_sbw_over = 0; if (!++g_pend_gen) { memset(g_pend_hgen, 0, sizeof g_pend_hgen); memset(g_sbwp, 0, sizeof g_sbwp); g_pend_gen = 1; } }
+ static void vc_gpu_write(uint64_t dst, uint64_t n);   // kept index ranges under the written range are not trusted again (ix_range)
+ static int pend_add(uint64_t dst, uint64_t n, int kind) {
+     vc_gpu_write(dst, n); drw_note(dst, n ? n : 1);
+@@ -1382,7 +1401,9 @@ void mtl_sub_begin(void) {
+     mtl_init(); g_sub_serial++; g_seg = 0; seg_clk_put(g_sclk); g_sclk = NULL;
+     sub_cut_begin();
+     defer_drain();
+-    rh_trim();
++    bool pressure = atomic_load_explicit(&g_mem_trim_pending, memory_order_relaxed) &&
++                    atomic_exchange_explicit(&g_mem_trim_pending, false, memory_order_relaxed);
++    rh_trim(pressure);
+     defer_reset();
+     mtl_prepare();   // done by then in the submit entry; the replay tool (nvn_replay) reaches it here
+     warm_claim();
+@@ -1887,7 +1908,7 @@ static void gw_commit(uint64_t fence) {
+         gw_put_in(g_gw, g_pend_lo[e], g_pend_hi[e], fence, done);
+         if (g_pend_kind[e] == 1 && g_pend_upd[e] && um_on()) { const upd_ent *u = &g_upd[g_pend_upd[e] - 1]; um_put(g_pend_lo[e], g_pend_hi[e], (const uint8_t *)u->buf.contents + u->off + (g_pend_lo[e] - u->lo), fence, done); }
+         else gw_put_in(g_gwx, g_pend_lo[e], g_pend_hi[e], fence, done); }
+-    if (g_nsbw) for (int i = 0; i < SBW_N; i++) if (g_sbwp[i].gen == g_pend_gen) gw_put(g_sbwp[i].page << 12, (g_sbwp[i].page + 1) << 12, fence, done);
++    for (int k = 0; k < g_nsbw_list; k++) { int i = g_sbw_list[k]; gw_put(g_sbwp[i].page << 12, (g_sbwp[i].page + 1) << 12, fence, done); }
+     for (int i = 0; i < g_nsbw_w; i++) gw_put(g_sbw_wlo[i], g_sbw_whi[i], fence, done);
+ }
+ // Whether um_overlay lays a remembered byte over [lo, hi): ubp_get then copies that shadow here, since the overlay waits for its copy (queued and waited for at once, on every such shadow)
+@@ -8959,9 +8980,23 @@ static MTL4FunctionDescriptor *pre_fn(id<MTLLibrary> lib, NSString *name) {   //
+     MTL4SpecializedFunctionDescriptor *sd = [MTL4SpecializedFunctionDescriptor new]; sd.functionDescriptor = ld; sd.constantValues = [MTLFunctionConstantValues new]; return sd;
+ }
+ static NSDictionary *pre_json(NSString *key) { NSData *d = msl_data([NSString stringWithFormat:@"%@/%@_b.json", g_msl_dir, key]); return d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil; }
++@interface PreVertexCache : NSObject {
++    @public NSString *key;
++    NSDictionary *reflection;
++    id<MTLLibrary> library;
++}
++@end
++@implementation PreVertexCache @end
+ // The base of one pair as the draws make it (pso_desc_pull / pso_desc), or nil when the pair is left to the draws. Call inside an autorelease pool
+-static MTL4RenderPipelineDescriptor *pre_desc(NSString *vk, NSString *fk, int zero) {
+-    NSDictionary *vj = pre_json(vk), *fj = pre_json(fk);
++static MTL4RenderPipelineDescriptor *pre_desc_cached(NSString *vk, NSString *fk, int zero, PreVertexCache *cache) {
++    NSDictionary *vj;
++    if (cache && [cache->key isEqualToString:vk]) {
++        vj = cache->reflection;
++    } else {
++        vj = pre_json(vk);
++        if (cache) { cache->key = vj ? vk : nil; cache->reflection = vj; cache->library = nil; }
++    }
++    NSDictionary *fj = pre_json(fk);
+     if ((!vj && pre_lib_absent(vk, @"_b.json")) || (!fj && pre_lib_absent(fk, @"_b.json"))) return nil;
+     if (!vj || !fj || ![vj[@"chain"] isEqual:@DMSH_CHAIN] || ![fj[@"chain"] isEqual:@DMSH_CHAIN]) return nil;
+     if (vj[@"mesh_stage"]) return nil;   // a mesh shader's pair (shader_pairs.tsv holds them for its padding): mesh pipelines are built at the draw (nvn_geometry.inc mtk_pso), no base
+@@ -8971,9 +9006,13 @@ static MTL4RenderPipelineDescriptor *pre_desc(NSString *vk, NSString *fk, int ze
+     if ([vj[@"layer_out"] boolValue]) return nil;   // writes the layer (as shader_load takes it): its pipelines take an input primitive class (pso_desc), no pulling pipeline
+     NSDictionary *fr = fj[@"raster"]; if ([fr isKindOfClass:[NSDictionary class]] && [fr[@"primitive_id"] intValue]) return nil;   // reads the primitive ID: its pipelines are built whole (pso_build_ex), no base
+     NSError *e = nil;
+-    if (pre_lib_absent(vk, pull ? @"_bp.metallib" : @"_b.metallib") || pre_lib_absent(fk, @"_b.metallib")) return nil;
+-    id<MTLLibrary> vl = lib_from_file([NSString stringWithFormat:@"%@/%@%@.metallib", g_msl_dir, vk, pull ? @"_bp" : @"_b"], &e);
+-    if (!vl) return nil;
++    id<MTLLibrary> vl = cache ? cache->library : nil;
++    if ((!vl && pre_lib_absent(vk, pull ? @"_bp.metallib" : @"_b.metallib")) || pre_lib_absent(fk, @"_b.metallib")) return nil;
++    if (!vl) {
++        vl = lib_from_file([NSString stringWithFormat:@"%@/%@%@.metallib", g_msl_dir, vk, pull ? @"_bp" : @"_b"], &e);
++        if (!vl) return nil;
++        if (cache) cache->library = vl;
++    }
+     id<MTLLibrary> fl = lib_from_file([NSString stringWithFormat:@"%@/%@_b.metallib", g_msl_dir, fk], &e);
+     MTL4FunctionDescriptor *vf = pre_fn(vl, ventry), *ff = fl ? pre_fn(fl, fentry) : nil;
+     if (!vf || !ff) return nil;
+@@ -8985,10 +9024,13 @@ static MTL4RenderPipelineDescriptor *pre_desc(NSString *vk, NSString *fk, int ze
+         a.rgbBlendOperation = a.alphaBlendOperation = MTLBlendOperationUnspecialized; }
+     return m;
+ }
+-static void pre_pair(NSString *vk, NSString *fk, int zero) {
++static MTL4RenderPipelineDescriptor *pre_desc(NSString *vk, NSString *fk, int zero) {
++    return pre_desc_cached(vk, fk, zero, nil);
++}
++static void pre_pair(NSString *vk, NSString *fk, int zero, PreVertexCache *cache) {
+     @autoreleasepool {
+         if (g_pre_known.count && g_pre_known[[NSString stringWithFormat:@"%@\t%@", vk, fk]]) { g_pre_skipped++; g_pre_known_n++; return; }
+-        MTL4RenderPipelineDescriptor *m = pre_desc(vk, fk, zero);
++        MTL4RenderPipelineDescriptor *m = pre_desc_cached(vk, fk, zero, cache);
+         if (!m) { g_pre_skipped++; return; }
+         if (arch_lookup(m, 0, NULL)) { g_pre_archived++; return; }
+         NSError *e = nil; id ps = arch_capture(m, &e, 0, NULL);
+@@ -9079,7 +9121,7 @@ static int pso_prebuild(int threads, int wait, dispatch_qos_class_t qos) {
+     if (txt2) txt = [txt stringByAppendingString:txt2];
+     int zero = atomic_load(&g_depth_zero);
+     NSString *want = pre_stamp(txt, zero);
+-    NSArray<NSArray<NSString *> *> *pairs = pre_parse(txt);
++    NSArray<NSArray<NSString *> *> *pairs = g_arch_bundle ? pre_parse(txt) : nil;
+     NSString *rp = g_arch_bundle ? [g_bundle_dir stringByAppendingPathComponent:@"rest_pairs.tsv"] : nil, *rest = rp ? [NSString stringWithContentsOfFile:rp encoding:NSUTF8StringEncoding error:nil] : nil;
+     if (g_arch_bundle && pso_bundle_covers(pairs, want, zero, rest)) {   // the archive made offline holds them: only the pairs it left to the device (function constants) are built here
+         if (!rest.length) { g_pre_running = 0; return -1; }
+@@ -9090,17 +9132,19 @@ static int pso_prebuild(int threads, int wait, dispatch_qos_class_t qos) {
+     int other = 0; g_pre_known = pre_fail_load(failp, want, &other); g_pre_fails = [NSMutableArray array]; g_pre_known_n = 0;
+     // done, unless its failures were found on another system build: then they are tried again (the rest are taken from the archive)
+     if (pre_stamp_done([NSString stringWithContentsOfFile:stamp encoding:NSUTF8StringEncoding error:nil], want) && !other) { g_pre_running = 0; return -1; }
++    if (!pairs) pairs = pre_parse(txt);
+     g_pre_nolib = 0; g_pre_nolib_file = nil;
+     int n = (int)pairs.count; uint64_t t0 = bp_now();
+     MLOG("pipeline prebuild: %d shader pairs of %s%s%s, %d workers (%s)", n, pp.UTF8String, txt2 ? " and " : "", txt2 ? pp2.UTF8String : "", threads, wait ? "tool" : prepare_on() ? "prepare step, before the first frame" : "background");
+     atomic_store(&g_pre_next, 0);
+     dispatch_group_t g = dispatch_group_create();
+     for (int t = 0; t < threads; t++) dispatch_group_async(g, dispatch_get_global_queue(qos, 0), ^{
++        PreVertexCache *cache = [PreVertexCache new];
+         for (;;) {
+             int i = atomic_fetch_add(&g_pre_next, 1);
+             // the first worker to find no pair left hands the period over: it is written once the compiles still under way in it return, not after the slowest of all
+             if (i >= n) { if (i == n) arch_flush(); break; }
+-            pre_pair(pairs[(NSUInteger)i][0], pairs[(NSUInteger)i][1], zero);
++            pre_pair(pairs[(NSUInteger)i][0], pairs[(NSUInteger)i][1], zero, cache);
+             int d = ++g_pre_done;
+             if (d % 1000 == 0) {
+                 MLOG("pipeline prebuild: %d of %d pairs, %d built, %d already archived, %d left to the draws, %d failed, %.0f s", d, n, (int)g_pre_built, (int)g_pre_archived, (int)g_pre_skipped, (int)g_pre_failed, (bp_now() - t0) / 1e9);
+@@ -14607,7 +14651,7 @@ int mtl_fps_target(void) { static int env = -2; if (env == -2) { const char *e =
+ // submit returns, and a game may reuse the copy's source right after. Catherine: Full Body's resource thread writes the next texture into the staging block 64 ms after the main thread
+ // recorded a copy from it (main+0x305e64, frame start) and before that frame's submit had even returned: the host was building pipelines inside the submit for 300 ms, and committed the
+ // copy only at its end, so the subtitle band's gradient (BC3, 32x512) came out as the next texture's blocks. Committed at the first pass boundary, the copies run while the host encodes the rest
+-static int cut_draws(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_CUT"); v = e ? atoi(e) : 64; MLOG("segmented submission: a segment is submitted between passes every %d draws (DM_NVN_CUT, 0 = off)", v); } return v; }
++static int cut_draws(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_CUT"); int def_cut = !strcmp(DM_GAME_ID, "01008C8012920000") ? 256 : 64; v = e ? atoi(e) : def_cut; MLOG("segmented submission: a segment is submitted between passes every %d draws (DM_NVN_CUT, 0 = off)", v); } return v; }
+ static uint64_t g_cut_draw0, g_cuts, g_copy_cuts;
+ // The count starts with the submission (mtl_sub_begin). It used to start at the submission's first sub_cut, which only a render target change reaches (OP_SET_RT): the draws a
+ // submission makes into the target it inherited, before its first target change, were never counted, and the first segment came that many draws late
+diff --git a/dm/ios/Sources/DmGameMenu.h b/dm/ios/Sources/DmGameMenu.h
+index 784727b..6ed0679 100644
+--- a/dm/ios/Sources/DmGameMenu.h
++++ b/dm/ios/Sources/DmGameMenu.h
+@@ -7,9 +7,12 @@
+ extern "C" {
+ #endif
+ void *dm_game_menu(void);   // GameMenu.swift: a retained UIMenu, rebuilt each time it opens
+-int dm_pad_layout(void);   // DmGamepad.m: 0 = 2D, 1 = 3D, 2 = Tap (DM_GAME_PAD_LAYOUT's numbers)
++int dm_pad_layout(void);   // DmGamepad.m: 0 = 2D, 1 = 3D, 2 = Tap, 3 = Game style, 4 = Hidden (0..2 are DM_GAME_PAD_LAYOUT's numbers)
+ bool dm_pad_layout_offered(int layout);   // Tap only in handheld mode
+ void dm_pad_layout_set(int layout);   // releases every touch first, and is saved for the next start
++int dm_pad_size(void);   // 0 = adaptive, 1 = standard, 2 = large, 3 = extra large
++void dm_pad_size_set(int size);
++void dm_pad_edit_start(void);
+ void dm_gamepad_touch_feedback(bool on);   // DM_TOUCH_HAPTICS
+ bool dm_setting_live(const char *env, const char *value);   // front_ios.m: value NULL asks whether the running game takes env at once; otherwise applies it
+ #ifdef __cplusplus
+diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
+index 1f2040e..c00479e 100644
+--- a/dm/ios/Sources/DmGamepad.m
++++ b/dm/ios/Sources/DmGamepad.m
+@@ -1,5 +1,5 @@
+ // Virtual gamepad (Nintendo button positions) + physical controllers (GameController), handed to the host through dm_input_set and dm_pad_set_player (hle_hid.c, bit layout in dm_input.h).
+-//   Two layouts, three in handheld mode, picked in the in-game menu (GameMenu.swift) that the menu button at the top centre (a gear) opens; the choice is kept in NSUserDefaults (each game is its own app, so per game); the first launch uses the game profile's pad_layout (DM_GAME_PAD_LAYOUT).
++//   Five layouts, three of them in handheld mode, picked in the in-game menu (GameMenu.swift) that the menu button at the top centre (a gear) opens; the choice is kept in NSUserDefaults (each game is its own app, so per game); the first launch uses the game profile's pad_layout (DM_GAME_PAD_LAYOUT).
+ //   The menu button stays while a physical controller is connected, so the menu is there in every layout and with every controller.
+ //   Tap (touch): no control but the menu button, every other touch goes to the game's local touch viewport; offered only while the game is in handheld mode, the only one in which it reads the touch screen (Balatro, played by touch).
+ //   2D (simple): top corners ZL above L (one column), ZR above R likewise, teardrops with the tip toward the screen corner; − and + side by side at the top centre; the left stick in the bottom-left corner (fixed ring, tilt measured from the ring centre, small dead zone);
+@@ -7,9 +7,12 @@
+ //   3D (full, Pro Controller style): everything in 2D (left stick and diamond keep their place and size), plus a D-pad (inward of and below the left stick, 8-way), a right stick that is not drawn
+ //     (a touch landing in the right third of the screen on no control holds it: centred where it lands, the centre dragged along once the finger passes the stick radius) and L3 / R3 (small round keys in the top row, inward of ZL / ZR).
+ //     Breath of the Wild crouches with L3 and uses the scope with R3; 3D World and Breath of the Wild turn the camera with the right stick.
++//   Game style: standalone glyphs and small controller labels, with the movement stick and shortcuts on the left,
++//     casting and face buttons on the right, and unclaimed touches on the right controlling the camera.
++//   Hidden: nothing but the menu button, dimmed to a quarter, for a player with a controller on who wants a clean screen. No control takes a touch then: every one goes to the game's touch screen.
+ //   Touch-down ownership: the menu button where it is nearer than a locked key (a view of its own, DmMenuButton), locked keys next (shoulders, − / +, L3 / R3), then whichever of the diamond, the D-pad and the left stick has the smallest distance / grab radius (the left stick's grab circle borders the D-pad),
+ //     then in 3D the right stick for a touch in the right third.
+-//   Everything hugs the edges and corners to leave the picture room; controls sit over the picture, one CAShapeLayer each: a press only swaps the fill, a stick only moves its knob, nothing redraws the whole screen.
++//   Everything hugs the edges and corners to leave the picture room; controls sit over the picture, one layer each (a shape in the pad layouts, a picture in the Game style layout): a press only swaps a fill or brightens a glyph, a stick only moves its knob, nothing redraws the whole screen.
+ //   Touches no control takes (in 3D, those outside the right third) go to the game's touch screen when DmLayout assigns a local game viewport (pushGame; Super Mario Galaxy's pointer in handheld mode).
+ //   The virtual gamepad (all but the menu button) hides while a physical controller is connected and comes back when it is removed; unclaimed touches go to the game only when a local game viewport exists. Physical controllers keep every button (D-pad and right stick included) and map by position: bottom = B, right = A, left = Y, top = X (same positions as on a Switch controller); a Nintendo pad maps by its labels (pad_apple.h).
+ //   Each physical controller is a player of its own (local co-op), as on the Mac: the first one connected is player 1, together with the touch gamepad, the next player 2, and so on up to 8; see "Physical controllers" below.
+@@ -32,6 +35,7 @@
+ #include <stdatomic.h>
+ #import "DmLayout.h"
+ #import "DmGameMenu.h"
++#import "DmPadArt.h"   // dm_pad_art() and DM_ART_*: the Game style layout's glyphs
+ 
+ enum { B_A = 0, B_B, B_X, B_Y, B_LS, B_RS, B_L, B_R, B_ZL, B_ZR, B_PLUS, B_MINUS, B_LEFT, B_UP, B_RIGHT, B_DOWN, B_N };
+ enum { C_NONE = 0, C_STICK, C_DPAD, C_FACE, C_BTN, C_GAME };   // which control a touch holds; C_GAME: none, the touch goes to the game's touch screen (finger slot << 8)
+@@ -128,14 +132,51 @@ static const CGFloat
+     K_DPAD_GRAB = 1.3,                              // D-pad grab radius (times the outer edge)
+     K_RSTICK_R = 60,                                // right stick (not drawn): radius around its centre, the touch-down point
+     K_RSWIPE = 1.0 / 3,                             // right stick area: this fraction of the screen width from the right edge (not in u)
+-    K_CLICK_X = 102, K_CLICK_R = 17;                // L3 / R3: centre from the outer edge (level with ZL / ZR), radius
++    K_CLICK_X = 102, K_CLICK_R = 17,                // L3 / R3: centre from the outer edge (level with ZL / ZR), radius
++    // the Game style layout: the game's own screen furniture instead of a pad. A key is its glyph (DmPadArt.h)
++    // and the binding under it: no disc, no rim, no engraving, because the picture already is the key.
++    K_STYLE_MOVE_X = 112, K_STYLE_MOVE_Y = 104,     // wand ring (the left stick): centre from the left and the bottom
++    K_STYLE_MOVE_R = 58, K_STYLE_KNOB_R = 22,
++    K_STYLE_CAST_X = 126, K_STYLE_CAST_Y = 112,     // spell seal (ZR, the main action): centre from the right and the bottom
++    K_STYLE_CAST_R = 58,                            // its target radius, then the size the glyph itself is drawn at
++    K_STYLE_CAST_ART = 86,
++    K_STYLE_GUARD_DX = 152, K_STYLE_GUARD_DY = 2,   // shield (ZL): inward of the seal and level with it
++    K_STYLE_GUARD_R = 42, K_STYLE_GUARD_ART = 54,
++    K_STYLE_ARC_R = 101, K_STYLE_ARC_STEP = 0.600,  // A / B / X / Y: this far from the seal's centre, the arc's keys this many radians apart
++    K_STYLE_FACE_R = 26, K_STYLE_FACE_ART = 44,     // the target radius, then the glyph's own size
++    K_STYLE_DOSE_X = 245, K_STYLE_DOSE_Y = 135,     // the potion wheel (the D-pad, a game's four tool slots): centre from the left and the bottom
++    K_STYLE_DOSE_R = 36, K_STYLE_DOSE_ART = 29,     // the rim its slots sit on, a flask's size
++    K_STYLE_DOSE_CAP = 10.5,                         // a potion's name: the wheel's four captions, smaller than a key's binding
++    K_STYLE_PILL_W = 76, K_STYLE_PILL_H = 40,       // − / +: the glyph over its sign, a taller target than the pad layouts' pair
++    K_STYLE_PILL_DX = 64, K_STYLE_PILL_Y = 30,      // and that much further out, clear of the menu button between them
++    K_STYLE_PILL_ART = 26,                          // the glyph on the pill
++    K_STYLE_SIDE_X = 44, K_STYLE_SIDE_Y = 46,       // L / R: high on each side, radius
++    K_STYLE_SIDE_R = 22, K_STYLE_SIDE_ART = 34,
++    K_STYLE_CAP = 10.5,                             // the binding under a glyph: small type, a caption and not a label
++    K_STYLE_CAP_GAP = 4,                            // between the glyph's edge and that caption
++    K_STYLE_IDLE = 0.80, K_STYLE_LIT = 1.0,         // a glyph's opacity at rest and under a finger
++    K_STYLE_PRESS = 0.92;                           // and how far it shrinks when pressed
+ static const int k_btns[] = {B_ZL, B_L, B_ZR, B_R, B_MINUS, B_PLUS, B_LS, B_RS};   // keys locked at touch-down (L3 / R3 only in the 3D layout)
+ static NSString *const k_layout_key = @"DmPadLayout";   // NSUserDefaults: 0 = 2D, 1 = 3D, 2 = Tap (DM_GAME_PAD_LAYOUT's numbers)
++static NSString *const k_size_key = @"DmStylePadSize";
++static NSString *const k_custom_key = @"DmStylePadPlacementV1";
++enum { B_MOVE_STICK = B_N };
++static const int k_style_editable[] = {
++    B_MOVE_STICK, B_A, B_B, B_X, B_Y, B_ZL, B_ZR, B_L, B_R,
++    B_MINUS, B_PLUS, B_UP, B_RIGHT, B_DOWN, B_LEFT,
++};
++
++static CGFloat clamp(CGFloat value, CGFloat low, CGFloat high) {
++    return MAX(low, MIN(value, high));
++}
+ int dm_opmode(void);   // hle_oe.c: 0 = handheld
+ 
+-@interface DmGamepad : UIView
++@interface DmGamepad : UIView <UIGestureRecognizerDelegate>
+ - (void)arrange:(DmLayout)layout;
+ - (BOOL)menuTakes:(CGPoint)p;
++- (void)startPadEditor;
++- (void)closePadEditor:(BOOL)save;
++- (CGPoint)styleDropDefault:(int)b;
+ @end
+ // The menu button: a UIButton whose menu is the in-game menu (UIKit draws it and takes the touches while it is open). Its hit circle is larger than the drawn one, and a key nearer
+ // to the touch wins (− / + sit beside it), so it asks the pad
+@@ -153,13 +194,24 @@ static void pads_start(void);   // Physical controllers, below
+     CGPoint _rCentre;                              // the right stick's centre: where its touch landed, dragged along past K_RSTICK_R
+     uint64_t _faceBits, _dpadBits, _btnBits;
+     NSMapTable<UITouch *, NSNumber *> *_faceOf;    // which keys each touch on the diamond currently holds
+-    CAShapeLayer *_key[B_N]; CATextLayer *_label[B_N];   // one layer per key
++    CAShapeLayer *_key[B_N]; CATextLayer *_label[B_N];   // one shape per key (the pad layouts) and its caption
++    CALayer *_art[B_N];                                 // the Game style layout's glyph for that key: a CGImage from DmPadArt.h
++    CALayer *_ringArt, *_knobArt;
++    UIImage *_menuArt;
+     CAShapeLayer *_ring, *_knob;                   // the left stick (the right one is not drawn)
+     DmMenuButton *_menu;                           // opens the in-game menu (GameMenu.swift)
+     UIImpactFeedbackGenerator *_touchFeedback;       // one short feedback per touch-control press edge
+     unsigned _hapticSticks;
+     BOOL _stickShown;                              // the left stick was held at the last refresh
+-    BOOL _full, _tap;                              // the 3D layout / the Tap layout is current
++    BOOL _full, _tap, _style, _hidden;             // the 3D / Tap / Game style / Hidden layout is current
++    int _styleSize;
++    NSMutableDictionary<NSString *, NSDictionary *> *_customPad;
++    UIView *_padEditor;
++    UIStackView *_editorBar;
++    UIButton *_editorSmaller, *_editorLarger;
++    CAShapeLayer *_editorSelection;
++    int _editedControl, _draggedControl;
++    CGPoint _dragOffset;
+     CALayer *_controls;                            // holds every control layer: hidden while a physical controller is connected (the view itself stays, for game touches)
+     BOOL _padOff;                                  // a physical controller is connected: every touch goes to the game
+     DmLayout _layout;
+@@ -167,6 +219,7 @@ static void pads_start(void);   // Physical controllers, below
+ }
+ 
+ static UIColor *k_idle, *k_on, *k_line, *k_ringFill, *k_text, *k_textOn;
++static UIColor *k_sIdle, *k_sOn, *k_sLine, *k_sText, *k_sTextOn;   // the Game style layout: the game's gold on dark
+ static CAShapeLayer *shape(CALayer *parent) {
+     CAShapeLayer *l = [CAShapeLayer layer];
+     l.fillColor = k_idle.CGColor; l.strokeColor = k_line.CGColor; l.lineWidth = 1.5;
+@@ -176,9 +229,106 @@ static CAShapeLayer *shape(CALayer *parent) {
+ static CATextLayer *label(CALayer *parent, NSString *s) {
+     CATextLayer *t = [CATextLayer layer];
+     t.string = s; t.alignmentMode = kCAAlignmentCenter; t.foregroundColor = k_text.CGColor;
++    // pale gold type on a near-white scene is invisible: a short dark shadow is what makes the caption read
++    // on both grounds, and it costs nothing because a caption is drawn once and never again.
++    t.shadowColor = UIColor.blackColor.CGColor; t.shadowOpacity = 0.9; t.shadowRadius = 2.5;
++    t.shadowOffset = CGSizeMake(0, 0.5);
+     [parent addSublayer:t]; return t;
+ }
+ static BOOL fullOnly(int b) { return b == B_LS || b == B_RS || b >= B_LEFT; }   // keys shown only in the 3D layout
++static UIImage *renderArt(UIImage *icon, CGFloat fill) {
++    if (!icon) return nil;
++    const CGFloat longest = MAX(icon.size.width, icon.size.height);
++    if (longest <= 0) return nil;
++    UIColor *gold = [UIColor colorWithRed:0.98 green:0.87 blue:0.62 alpha:1];
++    icon = [icon imageWithTintColor:gold renderingMode:UIImageRenderingModeAlwaysOriginal];
++    CGSize canvas = CGSizeMake(128, 128);
++    CGFloat scale = fill / longest;
++    CGSize draw = CGSizeMake(icon.size.width * scale, icon.size.height * scale);
++    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
++    format.scale = 1;
++    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:canvas format:format];
++    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
++        CGContextSetShadowWithColor(context.CGContext, CGSizeMake(0, 1), 3, UIColor.blackColor.CGColor);
++        [icon drawInRect:CGRectMake((canvas.width - draw.width) / 2, (canvas.height - draw.height) / 2,
++                                      draw.width, draw.height)];
++    }];
++}
++static UIImage *bundledPadImage(NSString *name) {
++    NSString *folder = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"pad"];
++    return [UIImage imageWithContentsOfFile:[folder stringByAppendingPathComponent:[name stringByAppendingPathExtension:@"png"]]];
++}
++// Each application may bundle its own default arrangement and bindings in pad/layout.json.
++static NSString *placementKey(int control);
++static NSDictionary *padProfile(void) {
++    static NSDictionary *profile;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        NSString *path = [NSBundle.mainBundle pathForResource:@"layout" ofType:@"json" inDirectory:@"pad"];
++        NSData *data = path ? [NSData dataWithContentsOfFile:path] : nil;
++        id object = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
++        if ([object isKindOfClass:NSDictionary.class] && [object[@"controls"] isKindOfClass:NSDictionary.class])
++            profile = object;
++    });
++    return profile;
++}
++static NSDictionary *profileControl(int control) {
++    id value = padProfile()[@"controls"][placementKey(control)];
++    return [value isKindOfClass:NSDictionary.class] ? value : nil;
++}
++static uint64_t profileButtonBits(uint64_t bits) {
++    uint64_t output = 0;
++    for (int b = 0; b < B_N; b++) {
++        if (!(bits & (1ull << b))) continue;
++        id chord = profileControl(b)[@"buttons"];
++        if (![chord isKindOfClass:NSArray.class] || ![chord count]) { output |= 1ull << b; continue; }
++        for (id key in chord)
++            if ([key isKindOfClass:NSNumber.class] && [key intValue] >= 0 && [key intValue] < B_N)
++                output |= 1ull << [key intValue];
++    }
++    return output;
++}
++static CALayer *artLayer(CALayer *parent, int button) {
++    static NSString *const assets[B_N] = {
++        [B_A] = @"dodge", [B_B] = @"jump", [B_X] = @"ward", [B_Y] = @"interact",
++        [B_ZR] = @"cast", [B_ZL] = @"aim", [B_L] = @"tools", [B_R] = @"ancient",
++        [B_UP] = @"heal", [B_LEFT] = @"reveal", [B_RIGHT] = @"spells", [B_DOWN] = @"track",
++        [B_MINUS] = @"map", [B_PLUS] = @"pause",
++    };
++    if (padProfile() && !profileControl(button)) return nil;
++    UIImage *image = padProfile() ? bundledPadImage([NSString stringWithFormat:@"button-%d", button])
++                                  : assets[button] ? bundledPadImage(assets[button]) : nil;
++    static NSString *const symbols[B_N] = {
++        [B_ZR] = @"wand.and.stars", [B_ZL] = @"scope", [B_L] = @"flask", [B_R] = @"sparkle",
++        [B_LEFT] = @"eye", [B_RIGHT] = @"book.closed", [B_DOWN] = @"location",
++    };
++    static const int artwork[B_N] = {
++        [B_A] = DM_ART_DODGE + 1, [B_B] = DM_ART_JUMP + 1, [B_X] = DM_ART_WARD + 1,
++        [B_Y] = DM_ART_INTERACT + 1, [B_UP] = DM_ART_VIAL_HEAL + 1,
++        [B_PLUS] = DM_ART_PAUSE + 1, [B_MINUS] = DM_ART_MAP + 1,
++    };
++    if (!image) {
++        UIImage *icon = nil;
++        if (symbols[button]) {
++            UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:80 weight:UIImageSymbolWeightMedium];
++            icon = [UIImage systemImageNamed:symbols[button] withConfiguration:config];
++        }
++        if (!icon && artwork[button]) {
++            CGImageRef original = dm_pad_art(artwork[button] - 1);
++            if (original) icon = [UIImage imageWithCGImage:original];
++        }
++        image = renderArt(icon, symbols[button] ? 100 : 128);
++    }
++    CGImageRef glyph = image.CGImage;
++    if (!glyph) return nil;
++    CALayer *layer = [CALayer layer];
++    layer.contents = (__bridge id)glyph;
++    layer.contentsGravity = kCAGravityResizeAspect;
++    layer.opacity = K_STYLE_IDLE;
++    [parent addSublayer:layer];
++    return layer;
++}
++static void placeArt(CALayer *l, CGPoint c, CGFloat size) { l.bounds = CGRectMake(0, 0, size, size); l.position = c; }   // a glyph of this size, centred on c
+ 
+ - (instancetype)initWithFrame:(CGRect)f {
+     if ((self = [super initWithFrame:f])) {
+@@ -198,16 +348,37 @@ static BOOL fullOnly(int b) { return b == B_LS || b == B_RS || b >= B_LEFT; }
+             // each colour carries its own low opacity instead of lowering the whole view's alpha (that would add an off-screen pass for the full-screen layer)
+             k_idle = [UIColor colorWithWhite:1 alpha:0.14]; k_on = [UIColor colorWithWhite:1 alpha:0.45]; k_line = [UIColor colorWithWhite:1 alpha:0.38];
+             k_ringFill = [UIColor colorWithWhite:1 alpha:0.06]; k_text = [UIColor colorWithWhite:1 alpha:0.6]; k_textOn = [UIColor colorWithWhite:0 alpha:0.7];
++            k_sLine = [UIColor colorWithRed:0.86 green:0.74 blue:0.47 alpha:0.62];
++            k_sIdle = [UIColor colorWithRed:0.72 green:0.62 blue:0.40 alpha:0.14]; k_sOn = [UIColor colorWithRed:1 green:0.90 blue:0.62 alpha:0.52];
++            k_sText = [UIColor colorWithRed:0.95 green:0.89 blue:0.73 alpha:0.85]; k_sTextOn = [UIColor colorWithRed:1 green:0.96 blue:0.80 alpha:1];
+         });
+         _controls = [CALayer layer]; [self.layer addSublayer:_controls];
+         _ring = shape(_controls); _ring.fillColor = k_ringFill.CGColor;
++        UIImage *track = bundledPadImage(@"stick_track");
++        if (track.CGImage) {
++            _ringArt = [CALayer layer];
++            _ringArt.contents = (__bridge id)track.CGImage;
++            _ringArt.contentsGravity = kCAGravityResizeAspect;
++            [_controls addSublayer:_ringArt];
++        }
+         _knob = shape(_controls);
+         CAShapeLayer *in = [CAShapeLayer layer]; in.fillColor = nil; in.strokeColor = k_line.CGColor; in.lineWidth = 1.5;   // inner ring of the knob
+         [_knob addSublayer:in];
+-        static NSString *const names[B_N] = {@"A", @"B", @"X", @"Y", @"L3", @"R3", @"L", @"R", @"ZL", @"ZR", @"+", @"−"};
++        UIImage *knob = bundledPadImage(@"stick");
++        _menuArt = bundledPadImage(@"settings");
++        if (knob.CGImage) {
++            _knobArt = [CALayer layer];
++            _knobArt.contents = (__bridge id)knob.CGImage;
++            _knobArt.contentsGravity = kCAGravityResizeAspect;
++            _knobArt.opacity = K_STYLE_IDLE;
++            [_knob addSublayer:_knobArt];
++        }
++        static NSString *const names[B_N] = {@"A", @"B", @"X", @"Y", @"L3", @"R3", @"L", @"R", @"ZL", @"ZR", @"+", @"−", @"←", @"↑", @"→", @"↓"};
+         for (int b = 0; b < B_N; b++) {
+             _key[b] = shape(_controls);
+-            if (names[b]) _label[b] = label(_key[b], names[b]);   // the D-pad arms carry no label
++            id title = profileControl(b)[@"label"];
++            _label[b] = label(_key[b], [title isKindOfClass:NSString.class] ? title : names[b]);
++            _art[b] = artLayer(_controls, b);
+         }
+         _menu = [DmMenuButton buttonWithType:UIButtonTypeCustom];
+         _menu.backgroundColor = k_idle; _menu.layer.borderColor = k_line.CGColor; _menu.layer.borderWidth = 1.5;
+@@ -218,9 +389,13 @@ static BOOL fullOnly(int b) { return b == B_LS || b == B_RS || b >= B_LEFT; }
+         [_menu addAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; [weakSelf reset]; }] forControlEvents:UIControlEventMenuActionTriggered];   // the menu opens: release every key and touch first
+         [self addSubview:_menu];
+         NSNumber *saved = [NSUserDefaults.standardUserDefaults objectForKey:k_layout_key];
+-        int l = saved ? (int)saved.integerValue : DM_GAME_PAD_LAYOUT;
++        int l = saved ? (int)saved.integerValue : padProfile() ? 3 : DM_GAME_PAD_LAYOUT;
+         if (l == 2 && dm_opmode() != 0) l = 0;   // Tap only in handheld mode (env.txt's DM_OPMODE may have changed it)
+-        _full = l == 1; _tap = l == 2;
++        _full = l == 1; _tap = l == 2; _style = l == 3; _hidden = l == 4;
++        NSInteger storedSize = [NSUserDefaults.standardUserDefaults integerForKey:k_size_key];
++        _styleSize = storedSize >= 0 && storedSize <= 3 ? (int)storedSize : 0;
++        _customPad = [[NSUserDefaults.standardUserDefaults dictionaryForKey:k_custom_key] mutableCopy]
++            ?: [NSMutableDictionary dictionary];
+         [self applyLayout];
+         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+         [nc addObserver:self selector:@selector(padsChanged:) name:GCControllerDidConnectNotification object:nil];
+@@ -234,15 +409,36 @@ static BOOL fullOnly(int b) { return b == B_LS || b == B_RS || b >= B_LEFT; }
+ }
+ - (void)applyLayout {   // show / hide the controls for the current layout
+     [CATransaction begin]; [CATransaction setDisableActions:YES];
+-    for (int b = 0; b < B_N; b++) _key[b].hidden = _tap || (fullOnly(b) && !_full);
++    for (int b = 0; b < B_N; b++) { _key[b].hidden = _tap || (_style && padProfile() && !profileControl(b))
++        || (fullOnly(b) && !_full && !(_style && b >= B_LEFT));   // in the Game style layout the glyph is the key: the shape keeps no path, so only its caption shows
++        if (_style) { _key[b].path = NULL; _key[b].shadowPath = NULL; }   // and the path a previous layout left behind is cleared, not merely hidden
++        if (_art[b]) _art[b].hidden = !_style;           // the glyphs are the Game style layout's alone
++        if (b >= B_LEFT) _label[b].hidden = !_style; }   // the D-pad arms carry no caption; the potion wheel's slots do
+     _ring.hidden = _knob.hidden = _tap;
++    _knob.sublayers.firstObject.hidden = _style;
++    _knobArt.hidden = !_style;
++    _ringArt.hidden = !_style;
++    _menu.backgroundColor = _style ? UIColor.clearColor : k_idle;
++    _menu.layer.borderWidth = _style ? 0 : 1.5;
++    _menu.tintColor = _style ? k_sText : k_text;
+     [CATransaction commit];
++    _controls.hidden = _padOff || _hidden;   // Hidden, or a controller on: the screen shows the game and nothing else
++    _menu.alpha = _hidden ? 0.22 : 1;        // still there and still a touch target: it is the only way back
++}
++- (int)padLayout { return _tap ? 2 : _full ? 1 : _style ? 3 : _hidden ? 4 : 0; }
++- (int)padSize { return _styleSize; }
++- (void)setPadSize:(int)size {
++    if (size < 0 || size > 3 || size == _styleSize) return;
++    [self reset];
++    _styleSize = size;
++    [NSUserDefaults.standardUserDefaults setInteger:size forKey:k_size_key];
++    [self setNeedsLayout];
+ }
+-- (int)padLayout { return _tap ? 2 : _full ? 1 : 0; }
+ - (void)setPadLayout:(int)l {   // the in-game menu's pick: release every touch first (no key stays held), save, lay out again
+     if (l == 2 && dm_opmode() != 0) l = 0;
++    if (_padEditor) [self closePadEditor:NO];
+     [self reset];
+-    _full = l == 1; _tap = l == 2;
++    _full = l == 1; _tap = l == 2; _style = l == 3; _hidden = l == 4;
+     [NSUserDefaults.standardUserDefaults setObject:@(l) forKey:k_layout_key];
+     [self applyLayout]; [self setNeedsLayout];
+ }
+@@ -263,8 +459,47 @@ static BOOL fullOnly(int b) { return b == B_LS || b == B_RS || b >= B_LEFT; }
+     [self setNeedsLayout];
+ }
+ - (CGRect)safe { return CGRectIntersection(_layout.controls, UIEdgeInsetsInsetRect(self.bounds, dm_game_safe_insets(self.bounds, self.safeAreaInsets, _layout.topSafeOnly))); }
+-- (CGRect)corner { if (_layout.separated) return self.safe; UIEdgeInsets i = self.safeAreaInsets; i.left *= K_CORNER_IN; i.right *= K_CORNER_IN; return UIEdgeInsetsInsetRect(self.bounds, i); }   // the rectangle the bottom-corner controls use
+-- (CGFloat)u { if (_layout.separated) { CGRect s = self.safe; return MIN(MIN(s.size.height / 430.0, s.size.width / 700.0), 1.3); } return MIN(self.bounds.size.height / 430.0, 1.3); }   // 1 = 430 points tall (iPhone Pro Max landscape)
++- (CGRect)corner { if (_layout.separated || _style) return self.safe; UIEdgeInsets i = self.safeAreaInsets; i.left *= K_CORNER_IN; i.right *= K_CORNER_IN; return UIEdgeInsetsInsetRect(self.bounds, i); }
++- (CGFloat)u {
++    if (!_layout.separated && !_style) return MIN(self.bounds.size.height / 430.0, 1.3);
++    CGRect s = self.safe;
++    if (CGRectIsEmpty(s)) return 0;
++    CGFloat standard = MIN(MIN(s.size.height / 430.0, s.size.width / 700.0), 1.3);
++    if (!_style) return standard;
++    static const CGFloat growth[] = {0.65, 0.0, 0.84, 1.0};
++    // The action arc, shoulders and both thumb clusters use the same scale. The width limit
++    // keeps a gap between them for camera swipes, and the height limit separates the shoulder row.
++    CGFloat limit = MIN(MIN(s.size.height / 310.0, s.size.width / 665.0), 1.52);
++    return standard + (limit - standard) * growth[_styleSize];
++}
++static NSString *placementKey(int control) {
++    return [NSString stringWithFormat:@"%d", control];
++}
++
++- (CGFloat)styleScale:(int)control {
++    NSNumber *scale = _customPad[placementKey(control)][@"scale"] ?: profileControl(control)[@"scale"];
++    return [scale isKindOfClass:NSNumber.class] && isfinite(scale.doubleValue)
++        ? clamp(scale.doubleValue, 0.65, 1.6) : 1;
++}
++
++- (CGPoint)styleCenter:(int)control fallback:(CGPoint)fallback radius:(CGFloat)radius {
++    NSDictionary *placement = _customPad[placementKey(control)] ?: profileControl(control);
++    CGRect safe = self.safe;
++    if (!placement || CGRectIsEmpty(safe)) return fallback;
++    NSNumber *x = placement[@"x"], *y = placement[@"y"];
++    CGPoint center = fallback;
++    if ([x isKindOfClass:NSNumber.class] && [y isKindOfClass:NSNumber.class] &&
++        isfinite(x.doubleValue) && isfinite(y.doubleValue)) {
++        center = CGPointMake(CGRectGetMinX(safe) + clamp(x.doubleValue, 0, 1) * safe.size.width,
++                             CGRectGetMinY(safe) + clamp(y.doubleValue, 0, 1) * safe.size.height);
++    }
++    // The full glyph and caption stay inside the safe area after a rotation or resize.
++    CGFloat margin = radius * [self styleScale:control] * self.u;
++    CGFloat dx = MIN(margin, safe.size.width / 2), dy = MIN(margin, safe.size.height / 2);
++    return CGPointMake(clamp(center.x, CGRectGetMinX(safe) + dx, CGRectGetMaxX(safe) - dx),
++                       clamp(center.y, CGRectGetMinY(safe) + dy, CGRectGetMaxY(safe) - dy));
++}
++
+ static CGPoint side(CGRect s, int right, CGFloat dx, CGFloat y) { return CGPointMake(right ? CGRectGetMaxX(s) - dx : CGRectGetMinX(s) + dx, y); }
+ - (BOOL)portraitControls { return _layout.separated && self.bounds.size.height > self.bounds.size.width; }
+ - (CGPoint)portraitThumbCenter:(BOOL)right {
+@@ -279,9 +514,23 @@ static CGPoint side(CGRect s, int right, CGFloat dx, CGFloat y) { return CGPoint
+ - (CGFloat)faceGap { return K_FACE_GAP * self.u; }
+ - (CGFloat)faceR { return K_FACE_R * self.u; }
+ - (CGFloat)faceHitR { return MAX(self.faceR * 1.25, _layout.separated ? 22 : 0); }
+-- (CGPoint)facePos:(int)b { CGPoint c = self.faceCenter; CGFloat g = self.faceGap;
++- (CGPoint)facePos:(int)b {
++    if (_style) {   // on an arc over the seal: A nearest the seal's left, then X, Y, B going round toward the screen edge
++        CGPoint s = [self styleDropDefault:B_ZR]; CGFloat r = K_STYLE_ARC_R * self.u;
++        int i = b == B_A ? 0 : b == B_X ? 1 : b == B_Y ? 2 : 3;
++        double a = -M_PI_2 + (i - 1.5) * K_STYLE_ARC_STEP;
++        CGPoint center = CGPointMake(s.x + r * cos(a), s.y + r * sin(a));
++        return [self styleCenter:b fallback:center radius:K_STYLE_FACE_ART / 2 + 13];
++    }
++    CGPoint c = self.faceCenter; CGFloat g = self.faceGap;
+     switch (b) { case B_A: return CGPointMake(c.x + g, c.y); case B_B: return CGPointMake(c.x, c.y + g); case B_X: return CGPointMake(c.x, c.y - g); default: return CGPointMake(c.x - g, c.y); } }
+ - (CGPoint)stickHome {
++    if (_style) {
++        CGRect s = self.corner;
++        CGPoint center = CGPointMake(CGRectGetMinX(s) + K_STYLE_MOVE_X * self.u,
++                                     CGRectGetMaxY(s) - K_STYLE_MOVE_Y * self.u);
++        return [self styleCenter:B_MOVE_STICK fallback:center radius:K_STYLE_MOVE_R];
++    }
+     if (self.portraitControls) {
+         CGPoint p = [self portraitThumbCenter:NO];
+         if (_full) p.x -= self.dpadR + 6 * self.u;
+@@ -291,9 +540,15 @@ static CGPoint side(CGRect s, int right, CGFloat dx, CGFloat y) { return CGPoint
+     return side(s, 0, K_STICK_X * self.u, CGRectGetMaxY(s) - K_PAD_Y * self.u);
+ }
+ - (CGPoint)stickCentre:(int)i { return i ? _rCentre : self.stickHome; }
+-- (CGFloat)stickR:(int)i { return (i ? K_RSTICK_R : K_STICK_R) * self.u; }
+-- (BOOL)inRightArea:(CGPoint)p { CGRect b = _layout.controls; return p.x >= CGRectGetMaxX(b) - b.size.width * K_RSWIPE; }
++- (CGFloat)stickR:(int)i {
++    if (i) return K_RSTICK_R * self.u;
++    return (_style ? K_STYLE_MOVE_R * [self styleScale:B_MOVE_STICK] : K_STICK_R) * self.u;
++}
++- (BOOL)inRightArea:(CGPoint)p {
++    if (_style && padProfile() && ![padProfile()[@"rightStick"] boolValue]) return NO;
++    CGRect b = _layout.controls; return p.x >= CGRectGetMaxX(b) - b.size.width * (_style ? 0.5 : K_RSWIPE); }
+ - (CGPoint)dpadCenter {
++    if (_style) { CGRect s = self.corner; return CGPointMake(CGRectGetMinX(s) + K_STYLE_DOSE_X * self.u, CGRectGetMaxY(s) - K_STYLE_DOSE_Y * self.u); }   // the potion wheel: up the left side from the wand ring
+     if (self.portraitControls) {
+         CGPoint p = [self portraitThumbCenter:NO];
+         p.x += [self stickR:0] + 6 * self.u;
+@@ -302,24 +557,54 @@ static CGPoint side(CGRect s, int right, CGFloat dx, CGFloat y) { return CGPoint
+     CGRect s = self.corner; CGFloat u = self.u;
+     return side(s, 0, K_LOW_X * u, CGRectGetMaxY(s) - K_LOW_Y * u);
+ }
+-- (CGFloat)dpadR { return K_DPAD_R * self.u; }
++- (CGFloat)dpadR { return (_style ? K_STYLE_DOSE_R : K_DPAD_R) * self.u; }
+ static BOOL isDrop(int b) { return b == B_ZL || b == B_L || b == B_ZR || b == B_R; }
+ static BOOL isClick(int b) { return b == B_LS || b == B_RS; }
+-- (CGPoint)dropCenter:(int)b { CGRect s = self.safe; CGFloat u = self.u; BOOL z = b == B_ZL || b == B_ZR;
++- (CGPoint)styleDropDefault:(int)b {
++    CGRect s = self.corner; CGFloat u = self.u;
++    if (b == B_ZR) return CGPointMake(CGRectGetMaxX(s) - K_STYLE_CAST_X * u, CGRectGetMaxY(s) - K_STYLE_CAST_Y * u);
++    if (b == B_ZL) return CGPointMake(CGRectGetMaxX(s) - (K_STYLE_CAST_X + K_STYLE_GUARD_DX) * u, CGRectGetMaxY(s) - (K_STYLE_CAST_Y + K_STYLE_GUARD_DY) * u);
++    return side(s, b == B_R, K_STYLE_SIDE_X * u, CGRectGetMinY(s) + K_STYLE_SIDE_Y * u);
++}
++- (CGPoint)dropCenter:(int)b {
++    if (_style) return [self styleCenter:b fallback:[self styleDropDefault:b] radius:[self dropArtBase:b] / 2 + 13];
++    CGRect s = self.safe; CGFloat u = self.u; BOOL z = b == B_ZL || b == B_ZR;
+     CGFloat edge = _layout.separated ? 22 : 0;
+     return side(s, b == B_ZR || b == B_R, MAX((z ? K_ZL_X : K_L_X) * u, edge), CGRectGetMinY(s) + MAX((z ? K_ZL_Y : K_L_Y) * u, edge)); }
+-- (CGFloat)dropR:(int)b { return (b == B_ZL || b == B_ZR ? K_ZL_R : K_L_R) * self.u; }
++- (CGFloat)dropR:(int)b { if (_style) return (b == B_ZR ? K_STYLE_CAST_R : b == B_ZL ? K_STYLE_GUARD_R : K_STYLE_SIDE_R) * self.u * [self styleScale:b]; return (b == B_ZL || b == B_ZR ? K_ZL_R : K_L_R) * self.u; }
++- (CGFloat)dropArtBase:(int)b { return b == B_ZR ? K_STYLE_CAST_ART : b == B_ZL ? K_STYLE_GUARD_ART : K_STYLE_SIDE_ART; }
+ - (CGPoint)clickCenter:(int)b { CGRect s = self.safe; CGFloat u = self.u; CGFloat edge = _layout.separated ? 22 : 0;
+     return side(s, b == B_RS, MAX(K_CLICK_X * u, edge), CGRectGetMinY(s) + MAX(K_ZL_Y * u, edge)); }
+-- (CGRect)pillRect:(int)b { CGRect s = self.safe; CGFloat u = self.u, w = K_PILL_W * u, h = K_PILL_H * u;
+-    CGPoint c = CGPointMake(CGRectGetMidX(s) + (b == B_PLUS ? K_PILL_DX : -K_PILL_DX) * u, CGRectGetMinY(s) + MAX(K_PILL_Y * u, _layout.separated ? 14 : 0));   // − on the left, + on the right
+-    return CGRectMake(c.x - w / 2, c.y - h / 2, w, h); }
+-- (CGPoint)menuCenter { CGRect s = self.safe; return CGPointMake(CGRectGetMidX(s), CGRectGetMinY(s) + MAX(K_PILL_Y * self.u, _layout.separated ? 14 : 0)); }
++- (CGRect)pillRect:(int)b { CGRect s = self.safe; CGFloat u = self.u;
++    CGFloat w = (_style ? K_STYLE_PILL_W : K_PILL_W) * u, h = (_style ? K_STYLE_PILL_H : K_PILL_H) * u;
++    CGFloat dx = (_style ? K_STYLE_PILL_DX : K_PILL_DX) * u, y = (_style ? K_STYLE_PILL_Y : K_PILL_Y) * u;
++    CGPoint c = CGPointMake(CGRectGetMidX(s) + (b == B_PLUS ? dx : -dx), CGRectGetMinY(s) + MAX(y, _layout.separated ? 14 : 0));   // − on the left, + on the right
++    if (_style) {
++        c = [self styleCenter:b fallback:c radius:K_STYLE_PILL_ART / 2 + 16];
++        CGFloat factor = [self styleScale:b];
++        w *= factor; h *= factor;
++    }
++    return CGRectMake(c.x - w / 2, c.y - h / 2, w, h);
++}
++- (CGPoint)shortcutCenter:(int)b {
++    CGPoint c = self.dpadCenter;
++    CGFloat r = self.dpadR;
++    if (b == B_UP) c.y -= r;
++    else if (b == B_DOWN) c.y += r;
++    else if (b == B_LEFT) c.x -= r;
++    else c.x += r;
++    return [self styleCenter:b fallback:c radius:K_STYLE_DOSE_ART / 2 + 13];
++}
++- (CGPoint)menuCenter { CGRect s = self.safe; CGFloat y = (_style ? K_STYLE_PILL_Y : K_PILL_Y) * self.u; return CGPointMake(CGRectGetMidX(s), CGRectGetMinY(s) + MAX(y, _layout.separated ? 14 : 0)); }
+ 
+ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y); }
+ - (CGFloat)buttonDistance:(int)b point:(CGPoint)p {
+     CGFloat u = self.u;
+-    if (isDrop(b)) return dist(p, [self dropCenter:b]) / MAX([self dropR:b] * 1.35, _layout.separated ? 22 : 0);
++    if (_style && b <= B_Y)
++        return dist(p, [self facePos:b]) / MAX(K_STYLE_FACE_R * u * [self styleScale:b] * 1.3, 22);
++    if (_style && b >= B_LEFT)
++        return dist(p, [self shortcutCenter:b]) / MAX(K_STYLE_DOSE_ART * 0.72 * u * [self styleScale:b], 22);
++    if (isDrop(b)) return dist(p, [self dropCenter:b]) / MAX([self dropR:b] * 1.35, (_layout.separated || _style) ? 22 : 0);
+     if (isClick(b)) return dist(p, [self clickCenter:b]) / MAX(K_CLICK_R * u * 1.35, _layout.separated ? 22 : 0);
+     CGRect r = CGRectInset([self pillRect:b], -8 * u, -8 * u);
+     if (!_layout.separated && !CGRectContainsPoint(r, p)) return CGFLOAT_MAX;
+@@ -328,12 +613,17 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y);
+ }
+ - (int)btnAt:(CGPoint)p {   // Locked at touch-down; nearest normalized target wins overlapping separated-layout hits.
+     int best = -1; CGFloat distance = 1;
++    if (_style) for (int b = B_A; b < B_N; b++) {
++        if ((b > B_Y && b < B_LEFT) || (padProfile() && !profileControl(b))) continue;
++        CGFloat d = [self buttonDistance:b point:p];
++        if (d <= 1 && (best < 0 || d < distance)) { best = b; distance = d; }
++    }
+     for (int i = 0; i < (int)(sizeof k_btns / sizeof *k_btns); i++) { int b = k_btns[i];
+-        if (fullOnly(b) && !_full) continue;
++        if ((fullOnly(b) && !_full) || (_style && padProfile() && !profileControl(b))) continue;
+         CGFloat d = [self buttonDistance:b point:p];
+         if (d <= 1 && (best < 0 || d < distance)) {
+             best = b; distance = d;
+-            if (!_layout.separated) return b;
++            if (!_style && !_layout.separated) return b;
+         }
+     }
+     return best;
+@@ -341,16 +631,16 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y);
+ - (CGFloat)menuDistance:(CGPoint)p { return dist(p, self.menuCenter) / MAX(K_MENU_R * self.u * 1.6, 22); }
+ - (BOOL)menuTakes:(CGPoint)p {   // the menu button takes a touch in its hit circle unless a locked key's target is nearer (the drawn keys are hidden in Tap and with a controller)
+     CGFloat d = [self menuDistance:p]; if (d > 1) return NO;
+-    if (_tap || _padOff || (_layout.separated && !CGRectContainsPoint(_layout.controls, p))) return YES;
++    if (_tap || _padOff || _hidden || (_layout.separated && !CGRectContainsPoint(_layout.controls, p))) return YES;
+     int hit = [self btnAt:p];
+-    return hit < 0 || d < [self buttonDistance:hit point:p];
++    return hit < 0 || (_style && d <= 0.55) || d < [self buttonDistance:hit point:p];
+ }
+ - (uint64_t)faceAt:(CGPoint)p {   // keys under the finger in the diamond (between two keys both count)
+     uint64_t m = 0; CGFloat r = self.faceHitR;
+     for (int b = B_A; b <= B_Y; b++) if (dist(p, [self facePos:b]) <= r) m |= 1ull << b;
+     return m;
+ }
+-- (uint64_t)dpadAt:(CGPoint)p {   // 8 directions: 45° each, diagonals press two keys; a small centre circle counts as none
++- (uint64_t)dpadAt:(CGPoint)p {   // 8 directions: 45° each, diagonals press two keys; a small centre circle counts as none (4 of them on the potion wheel)
+     CGPoint c = self.dpadCenter; CGFloat dx = p.x - c.x, dy = p.y - c.y;
+     if (hypot(dx, dy) < self.dpadR * 0.25) return 0;
+     double a = atan2(-dy, dx) * 180 / M_PI; uint64_t m = 0;
+@@ -390,7 +680,20 @@ static CGFloat dist(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y);
+     _hapticSticks = gripping;
+     _faceBits = face; _dpadBits = dpad; _btnBits = btn;
+     pthread_mutex_lock(&g_mu);
+-    g_touch_btn = face | dpad | btn; g_touch_lx = ax[0]; g_touch_ly = ax[1]; g_touch_rx = ax[2]; g_touch_ry = ax[3];
++    uint64_t buttons = face | dpad | btn;
++    if (_style && padProfile()) {
++        buttons = profileButtonBits(buttons);
++        if ([padProfile()[@"leftStickAsDpad"] boolValue] && _stick[0]) {
++            int32_t x = ax[0], y = ax[1];
++            // An octagonal gate gives useful diagonal zones while keeping the center neutral.
++            if (abs(x) > 2800 && abs(x) * 2 >= abs(y))
++                buttons |= 1ull << (x < 0 ? B_LEFT : B_RIGHT);
++            if (abs(y) > 2800 && abs(y) * 2 >= abs(x))
++                buttons |= 1ull << (y < 0 ? B_DOWN : B_UP);
++            ax[0] = ax[1] = 0;
++        }
++    }
++    g_touch_btn = buttons; g_touch_lx = ax[0]; g_touch_ly = ax[1]; g_touch_rx = ax[2]; g_touch_ry = ax[3];
+     pthread_mutex_unlock(&g_mu);
+     publish();
+     BOOL stick = _stick[0] != nil;   // only the left stick is drawn: the right one needs no refresh
+@@ -420,6 +723,8 @@ int front_web_touch(void);
+     if (_padOff || (_layout.separated && !CGRectContainsPoint(_layout.controls, p))) return NO;
+     if (_tap) return NO;
+     if ([self btnAt:p] >= 0) return YES;
++    if (_style) return dist(p, self.stickHome) / MAX([self stickR:0] * K_STICK_GRAB, _layout.separated ? 22 : 0) <= 1
++        || (!_stick[1] && [self inRightArea:p]);
+     if (dist(p, self.faceCenter) / (self.faceGap + MAX(self.faceR * 1.6, self.faceHitR)) <= 1) return YES;
+     if (_full && dist(p, self.dpadCenter) / MAX(self.dpadR * K_DPAD_GRAB, _layout.separated ? 22 : 0) < 1) return YES;
+     if (!_stick[0] && dist(p, self.stickHome) / MAX([self stickR:0] * K_STICK_GRAB, _layout.separated ? 22 : 0) < 1) return YES;
+@@ -432,7 +737,7 @@ int front_web_touch(void);
+ - (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+     BOOL game = NO;
+     for (UITouch *t in ts) {
+-        if (_padOff) { game |= [self gameBegin:t]; continue; }
++        if (_padOff || _hidden) { game |= [self gameBegin:t]; continue; }
+         CGPoint p = [t locationInView:self];
+         if (_layout.separated && !CGRectContainsPoint(_layout.controls, p)) { game |= [self gameBegin:t]; continue; }
+         int hit = _tap ? -1 : [self btnAt:p];   // the menu button took its own touches (menuTakes)
+@@ -440,10 +745,10 @@ int front_web_touch(void);
+         if (_tap) { game |= [self gameBegin:t]; continue; }
+         // diamond, D-pad, left stick: take the one with the smallest distance / grab radius, if it is <= 1
+         CGFloat best = 1; int kind = C_NONE, idx = 0;
+-        CGFloat f = dist(p, self.faceCenter) / (self.faceGap + MAX(self.faceR * 1.6, self.faceHitR)); if (f <= best) { best = f; kind = C_FACE; }
++        if (!_style) { CGFloat f = dist(p, self.faceCenter) / (self.faceGap + MAX(self.faceR * 1.6, self.faceHitR)); if (f <= best) { best = f; kind = C_FACE; } }
+         if (_full) { CGFloat d = dist(p, self.dpadCenter) / MAX(self.dpadR * K_DPAD_GRAB, _layout.separated ? 22 : 0); if (d < best) { best = d; kind = C_DPAD; } }
+         if (!_stick[0]) { CGFloat s = dist(p, self.stickHome) / MAX([self stickR:0] * K_STICK_GRAB, _layout.separated ? 22 : 0); if (s < best) { best = s; kind = C_STICK; } }
+-        if (kind == C_NONE && _full && !_stick[1] && [self inRightArea:p]) { kind = C_STICK; idx = 1; _rCentre = p; }   // the right stick: centred where the touch lands
++        if (kind == C_NONE && (_full || _style) && !_stick[1] && [self inRightArea:p]) { kind = C_STICK; idx = 1; _rCentre = p; }   // the right stick: centred where the touch lands
+         if (kind == C_FACE) { [_owner setObject:@(C_FACE) forKey:t]; [_faceOf setObject:@([self faceAt:p]) forKey:t]; }
+         else if (kind == C_DPAD) [_owner setObject:@(C_DPAD) forKey:t];
+         else if (kind == C_STICK) { [_owner setObject:@(C_STICK | (uint64_t)idx << 8) forKey:t]; _stick[idx] = t; _stickNow[idx] = p; }
+@@ -457,6 +762,12 @@ int front_web_touch(void);
+     for (UITouch *t in ts) {
+         uint64_t v = [_owner objectForKey:t].unsignedLongLongValue; int c = (int)(v & 0xff); CGPoint p = [t locationInView:self];
+         if (c == C_FACE) [_faceOf setObject:@([self faceAt:p]) forKey:t];
++        else if (_style && !padProfile() && c == C_BTN && (v >> 8) == B_ZR) {
++            // Keep ZR held while this finger selects a spell slot. The normal release path clears both.
++            int hit = [self btnAt:p];
++            if (hit >= B_A && hit <= B_Y) [_faceOf setObject:@(1ull << hit) forKey:t];
++            else [_faceOf removeObjectForKey:t];
++        }
+         else if (c == C_STICK) { _stickNow[v >> 8] = p;
+             if ((v >> 8) == 1) { CGFloat d = dist(p, _rCentre), R = [self stickR:1];   // the right stick's centre follows a finger past its radius, so turning back responds at once
+                 if (d > R) _rCentre = CGPointMake(p.x - (p.x - _rCentre.x) * R / d, p.y - (p.y - _rCentre.y) * R / d); } }
+@@ -481,6 +792,8 @@ int front_web_touch(void);
+ 
+ // ---- Shapes ----
+ static CGPathRef circlePath(CGPoint c, CGFloat r) { return CGPathCreateWithEllipseInRect(CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r), NULL); }
++// (the engraving's strokes stood here: ticks round the wand ring, runs round the seal, the shield's and the
++//  hexagon's outlines. The glyphs are pictures now and carry all of that in the art, so they are gone.)
+ static CGPathRef dropPath(CGPoint c, CGFloat r, CGFloat tipAngle, CGFloat round) {   // teardrop: circle + two tangents meeting at the tip, tip slightly rounded
+     CGFloat d = r * K_DROP_TIP, th = acos(r / d);
+     CGPoint tip = CGPointMake(c.x + d * cos(tipAngle), c.y + d * sin(tipAngle));
+@@ -508,6 +821,7 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
+     t.frame = CGRectMake(c.x - w / 2, c.y - h / 2, w, h);
+     CFRelease(f);
+ }
++static void placeLabelAt(CATextLayer *t, CGPoint c, CGFloat fs, CGFloat dy) { placeLabel(t, CGPointMake(c.x, c.y + dy), fs); }   // a caption under a glyph
+ 
+ - (void)layoutSubviews {
+     [super layoutSubviews];
+@@ -519,40 +833,270 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
+         _label[b].contentsScale = scale; [_label[b] setNeedsDisplay];
+     }
+     _controls.frame = self.layer.bounds;
+-    for (int b = B_A; b <= B_Y; b++) { CGPoint c = [self facePos:b]; setPath(_key[b], circlePath(c, self.faceR)); placeLabel(_label[b], c, 20 * u); }
++    for (int b = B_A; b <= B_Y; b++) { CGPoint c = [self facePos:b];
++        if (_style) {   // the glyph, and under it the button that does it (on a Switch pad A dodges and B jumps)
++            CGFloat keyUnit = u * [self styleScale:b];
++            placeArt(_art[b], c, K_STYLE_FACE_ART * keyUnit);
++            placeLabelAt(_label[b], c, MAX(K_STYLE_CAP * keyUnit, 9), (K_STYLE_FACE_ART / 2 + K_STYLE_CAP_GAP) * keyUnit);
++        } else {
++            setPath(_key[b], circlePath(c, self.faceR));
++            placeLabel(_label[b], c, 20 * u);
++        } }
+     for (int i = 0; i < (int)(sizeof k_btns / sizeof *k_btns); i++) { int b = k_btns[i];
+-        if (isDrop(b)) {
++        if (_style && isDrop(b)) {   // the seal, the shield and the shoulders: a glyph, its binding under it
++            CGPoint c = [self dropCenter:b];
++            CGFloat keyUnit = u * [self styleScale:b], art = [self dropArtBase:b] * keyUnit;
++            placeArt(_art[b], c, art);
++            placeLabelAt(_label[b], c, MAX(K_STYLE_CAP * keyUnit, 9), art / 2 + K_STYLE_CAP_GAP * keyUnit);
++        } else if (isDrop(b)) {
+             BOOL right = b == B_ZR || b == B_R; CGPoint c = [self dropCenter:b];
+             setPath(_key[b], dropPath(c, [self dropR:b], right ? -M_PI_4 : -3 * M_PI_4, 4 * u)); placeLabel(_label[b], c, 16 * u);   // tip toward the near top corner
+         } else if (isClick(b)) {
+             CGPoint c = [self clickCenter:b]; setPath(_key[b], circlePath(c, K_CLICK_R * u)); placeLabel(_label[b], c, 13 * u);
+         } else {
+             CGRect rc = [self pillRect:b];
+-            setPath(_key[b], CGPathCreateWithRoundedRect(rc, rc.size.height / 2, rc.size.height / 2, NULL)); placeLabel(_label[b], CGPointMake(CGRectGetMidX(rc), CGRectGetMidY(rc)), 18 * u);
++            if (_style) {   // map / pause: the glyph over the sign it stands for, both inside the pill's target
++                CGFloat my = CGRectGetMidY(rc);
++                CGFloat keyUnit = u * [self styleScale:b];
++                placeArt(_art[b], CGPointMake(CGRectGetMidX(rc), my - 0.18 * rc.size.height), K_STYLE_PILL_ART * keyUnit);
++                placeLabel(_label[b], CGPointMake(CGRectGetMidX(rc), my + 0.26 * rc.size.height), MAX(11 * keyUnit, 9));
++            } else {
++                setPath(_key[b], CGPathCreateWithRoundedRect(rc, rc.size.height / 2, rc.size.height / 2, NULL));
++                placeLabel(_label[b], CGPointMake(CGRectGetMidX(rc), CGRectGetMidY(rc)), 18 * u);
++            }
++        } }
++    if (!_style) {   // the D-pad: the 3D layout only
++        static const struct { int b; CGFloat angle; } arms[] = {{B_UP, 0}, {B_RIGHT, M_PI_2}, {B_DOWN, M_PI}, {B_LEFT, -M_PI_2}};   // the same arm in 90° steps
++        for (int i = 0; i < 4; i++) setPath(_key[arms[i].b], armPath(self.dpadCenter, self.dpadR, K_ARM_W * u, K_ARM_IN * u, arms[i].angle, 6 * u));
++    } else {   // four directional shortcuts with their controller bindings
++        for (int b = B_LEFT; b < B_N; b++) {
++            CGPoint center = [self shortcutCenter:b];
++            CGFloat keyUnit = u * [self styleScale:b];
++            placeArt(_art[b], center, K_STYLE_DOSE_ART * keyUnit);
++            placeLabelAt(_label[b], center, MAX(K_STYLE_DOSE_CAP * keyUnit, 9), (K_STYLE_DOSE_ART / 2 + K_STYLE_CAP_GAP) * keyUnit);
+         }
+     }
+-    static const struct { int b; CGFloat angle; } arms[] = {{B_UP, 0}, {B_RIGHT, M_PI_2}, {B_DOWN, M_PI}, {B_LEFT, -M_PI_2}};   // the same arm in 90° steps
+-    for (int i = 0; i < 4; i++) setPath(_key[arms[i].b], armPath(self.dpadCenter, self.dpadR, K_ARM_W * u, K_ARM_IN * u, arms[i].angle, 6 * u));
+     CGFloat mr = K_MENU_R * u; CGPoint mc = self.menuCenter;
+     _menu.frame = CGRectMake(mc.x - mr, mc.y - mr, 2 * mr, 2 * mr); _menu.layer.cornerRadius = mr;
+-    _menu.layer.shadowPath = [UIBezierPath bezierPathWithOvalInRect:_menu.bounds].CGPath;
+-    [_menu setImage:[UIImage systemImageNamed:@"gearshape.fill" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:13 * u weight:UIImageSymbolWeightSemibold]] forState:UIControlStateNormal];
+-    setPath(_ring, circlePath(self.stickHome, [self stickR:0]));
+-    CGFloat k = K_KNOB_R * u; _knob.bounds = CGRectMake(0, 0, 2 * k, 2 * k);
+-    setPath(_knob, circlePath(CGPointMake(k, k), k));
++    _menu.layer.shadowPath = _style ? nil : [UIBezierPath bezierPathWithOvalInRect:_menu.bounds].CGPath;
++    UIImage *menuImage = nil;
++    CGFloat gs = MAX((_style ? 20 : 13) * u, 10);
++    if (_style && _menuArt) {
++        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(gs, gs)];
++        menuImage = [renderer imageWithActions:^(__unused UIGraphicsImageRendererContext *context) {
++            [_menuArt drawInRect:CGRectMake(0, 0, gs, gs)];
++        }];
++        menuImage = [menuImage imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
++    }
++    if (!menuImage) {
++        menuImage = [UIImage systemImageNamed:@"gearshape.fill" withConfiguration:
++            [UIImageSymbolConfiguration configurationWithPointSize:gs weight:UIImageSymbolWeightSemibold]];
++    }
++    [_menu setImage:menuImage forState:UIControlStateNormal];
++    CGFloat stickRadius = [self stickR:0];
++    if (_style && _ringArt) {
++        _ring.path = nil;
++        _ring.shadowPath = nil;
++        placeArt(_ringArt, self.stickHome, 2 * stickRadius);
++    } else {
++        setPath(_ring, circlePath(self.stickHome, stickRadius));
++    }
++    _ring.lineWidth = _style ? MAX(1.0, 1.2 * u) : 1.5;   // the wand ring: thinner than a pad's ring, because it frames a thumb and is not a key
++    CGFloat k = (_style ? K_STYLE_KNOB_R * [self styleScale:B_MOVE_STICK] : K_KNOB_R) * u; _knob.bounds = CGRectMake(0, 0, 2 * k, 2 * k);
++    if (_style && _knobArt) { _knob.path = nil; _knob.shadowPath = nil; }
++    else setPath(_knob, circlePath(CGPointMake(k, k), k));
++    _knobArt.frame = _knob.bounds;
+     CAShapeLayer *in = (CAShapeLayer *)_knob.sublayers.firstObject; CGPathRef ip = circlePath(CGPointMake(k, k), k * 0.62);
+     in.frame = _knob.bounds; in.path = ip; CGPathRelease(ip);
++    if (_padEditor) [self layoutPadEditor];
+     [CATransaction commit];
+     [self refresh];
+ }
++// ---- The touch layout editor ----
++- (CGPoint)editorCenter:(int)control {
++    if (control == B_MOVE_STICK) return self.stickHome;
++    if (control >= B_LEFT) return [self shortcutCenter:control];
++    if (control <= B_Y) return [self facePos:control];
++    if (isDrop(control)) return [self dropCenter:control];
++    CGRect pill = [self pillRect:control];
++    return CGPointMake(CGRectGetMidX(pill), CGRectGetMidY(pill));
++}
++
++- (CGRect)editorTarget:(int)control {
++    if (control == B_MOVE_STICK) {
++        CGFloat radius = [self stickR:0];
++        CGPoint p = self.stickHome;
++        return CGRectMake(p.x - radius, p.y - radius, 2 * radius, 2 * radius);
++    }
++    CGRect art = _art[control].frame, caption = _label[control].frame;
++    return CGRectUnion(art, caption);
++}
++
++- (int)editorControlAt:(CGPoint)p {
++    int best = -1;
++    CGFloat nearest = CGFLOAT_MAX;
++    for (int i = 0; i < (int)(sizeof k_style_editable / sizeof *k_style_editable); i++) {
++        int control = k_style_editable[i];
++        if (padProfile() && !profileControl(control)) continue;
++        if (!CGRectContainsPoint(CGRectInset([self editorTarget:control], -10, -10), p)) continue;
++        CGFloat d = dist(p, [self editorCenter:control]);
++        if (d < nearest) { nearest = d; best = control; }
++    }
++    return best;
++}
++
++- (void)layoutPadEditor {
++    _padEditor.frame = self.bounds;
++    CGRect safe = self.safe;
++    if (CGRectIsEmpty(safe)) return;
++    CGSize barSize = [_editorBar systemLayoutSizeFittingSize:UILayoutFittingCompressedSize];
++    _editorBar.frame = CGRectMake(CGRectGetMidX(safe) - barSize.width / 2,
++                                 CGRectGetMaxY(safe) - barSize.height - 8, barSize.width, barSize.height);
++    _editorSelection.hidden = _editedControl < 0;
++    _editorSmaller.enabled = _editedControl >= 0;
++    _editorLarger.enabled = _editedControl >= 0;
++    if (_editedControl >= 0) {
++        CGRect target = CGRectInset([self editorTarget:_editedControl], -5, -5);
++        _editorSelection.path = [UIBezierPath bezierPathWithRoundedRect:target cornerRadius:8].CGPath;
++    }
++}
++
++- (UIButton *)editorButton:(NSString *)title action:(SEL)action {
++    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
++    UIButtonConfiguration *config = [UIButtonConfiguration plainButtonConfiguration];
++    config.title = title;
++    config.baseForegroundColor = UIColor.whiteColor;
++    config.contentInsets = NSDirectionalEdgeInsetsMake(8, 9, 8, 9);
++    button.configuration = config;
++    [button.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
++    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
++    return button;
++}
++
++- (void)startPadEditor {
++    if (!_style || _padEditor) return;
++    [self reset];
++    _editedControl = _draggedControl = -1;
++    _padEditor = [[UIView alloc] initWithFrame:self.bounds];
++    _padEditor.accessibilityViewIsModal = YES;
++
++    _editorSelection = [CAShapeLayer layer];
++    _editorSelection.fillColor = UIColor.clearColor.CGColor;
++    _editorSelection.strokeColor = UIColor.whiteColor.CGColor;
++    _editorSelection.lineWidth = 1.5;
++    _editorSelection.lineDashPattern = @[@5, @4];
++    [_padEditor.layer addSublayer:_editorSelection];
++
++    _editorSmaller = [self editorButton:@"\u7f29\u5c0f" action:@selector(editorShrink)];
++    _editorLarger = [self editorButton:@"\u653e\u5927" action:@selector(editorGrow)];
++    NSArray *buttons = @[
++        [self editorButton:@"\u53d6\u6d88" action:@selector(editorCancel)],
++        [self editorButton:@"\u6062\u590d\u9ed8\u8ba4" action:@selector(editorReset)],
++        _editorSmaller, _editorLarger,
++        [self editorButton:@"\u4fdd\u5b58" action:@selector(editorSave)]
++    ];
++    _editorBar = [[UIStackView alloc] initWithArrangedSubviews:buttons];
++    _editorBar.axis = UILayoutConstraintAxisHorizontal;
++    _editorBar.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.94];
++    _editorBar.layer.cornerRadius = 12;
++    [_padEditor addSubview:_editorBar];
++
++    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(editorPan:)];
++    pan.maximumNumberOfTouches = 1;
++    pan.delegate = self;
++    [_padEditor addGestureRecognizer:pan];
++    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(editorTap:)];
++    tap.delegate = self;
++    [tap requireGestureRecognizerToFail:pan];
++    [_padEditor addGestureRecognizer:tap];
++    [self addSubview:_padEditor];
++    _controls.hidden = NO;
++    _menu.hidden = YES;
++    [self setNeedsLayout];
++}
++
++- (BOOL)gestureRecognizer:(UIGestureRecognizer *)recognizer shouldReceiveTouch:(UITouch *)touch {
++    return ![touch.view isDescendantOfView:_editorBar];
++}
++
++- (void)editorTap:(UITapGestureRecognizer *)tap {
++    _editedControl = [self editorControlAt:[tap locationInView:self]];
++    [self setNeedsLayout];
++}
++
++- (void)editorPan:(UIPanGestureRecognizer *)pan {
++    CGPoint p = [pan locationInView:self];
++    if (pan.state == UIGestureRecognizerStateBegan) {
++        CGPoint delta = [pan translationInView:self];
++        CGPoint start = CGPointMake(p.x - delta.x, p.y - delta.y);
++        _editedControl = _draggedControl = [self editorControlAt:start];
++        if (_draggedControl >= 0) {
++            CGPoint center = [self editorCenter:_draggedControl];
++            _dragOffset = CGPointMake(center.x - start.x, center.y - start.y);
++        }
++        [self setNeedsLayout];
++    }
++    if (_draggedControl < 0) return;
++    if (pan.state == UIGestureRecognizerStateCancelled || pan.state == UIGestureRecognizerStateFailed) {
++        _draggedControl = -1;
++        return;
++    }
++    CGRect safe = self.safe;
++    if (!CGRectIsEmpty(safe)) {
++        CGFloat x = clamp((p.x + _dragOffset.x - CGRectGetMinX(safe)) / safe.size.width, 0, 1);
++        CGFloat y = clamp((p.y + _dragOffset.y - CGRectGetMinY(safe)) / safe.size.height, 0, 1);
++        _customPad[placementKey(_draggedControl)] = @{@"x": @(x), @"y": @(y), @"scale": @([self styleScale:_draggedControl])};
++        [self setNeedsLayout];
++    }
++    if (pan.state == UIGestureRecognizerStateEnded) _draggedControl = -1;
++}
++
++- (void)resizeEditedControl:(CGFloat)change {
++    if (_editedControl < 0) return;
++    NSString *key = placementKey(_editedControl);
++    NSMutableDictionary *placement = [_customPad[key] mutableCopy] ?: [NSMutableDictionary dictionary];
++    placement[@"scale"] = @(clamp([self styleScale:_editedControl] + change, 0.65, 1.6));
++    _customPad[key] = placement;
++    [self setNeedsLayout];
++}
++
++- (void)editorShrink { [self resizeEditedControl:-0.1]; }
++- (void)editorGrow { [self resizeEditedControl:0.1]; }
++- (void)editorReset { [_customPad removeAllObjects]; _editedControl = -1; [self setNeedsLayout]; }
++- (void)editorCancel { [self closePadEditor:NO]; }
++- (void)editorSave { [self closePadEditor:YES]; }
++
++- (void)closePadEditor:(BOOL)save {
++    if (save) [NSUserDefaults.standardUserDefaults setObject:_customPad forKey:k_custom_key];
++    else _customPad = [[NSUserDefaults.standardUserDefaults dictionaryForKey:k_custom_key] mutableCopy]
++        ?: [NSMutableDictionary dictionary];
++    [_padEditor removeFromSuperview];
++    _padEditor = nil;
++    _editorBar = nil;
++    _editorSelection = nil;
++    _editorSmaller = _editorLarger = nil;
++    _menu.hidden = NO;
++    _controls.hidden = _padOff || _hidden;
++    [self setNeedsLayout];
++}
++
+ - (void)safeAreaInsetsDidChange { [super safeAreaInsetsDidChange]; [self setNeedsLayout]; }
+-- (void)refresh {   // pressed state → fill, sticks → knob position
++- (void)refresh {   // pressed state → fill or a lit glyph, sticks → knob position
+     uint64_t all = _faceBits | _dpadBits | _btnBits;
++    UIColor *idle = _style ? k_sIdle : k_idle, *on = _style ? k_sOn : k_on;
++    UIColor *text = _style ? k_sText : k_text, *textOn = _style ? k_sTextOn : k_textOn, *line = _style ? k_sLine : k_line;
+     [CATransaction begin]; [CATransaction setDisableActions:YES];
+-    for (int b = 0; b < B_N; b++) { BOOL on = (all >> b) & 1;
+-        _key[b].fillColor = (on ? k_on : k_idle).CGColor; _label[b].foregroundColor = (on ? k_textOn : k_text).CGColor; }
++    for (int b = 0; b < B_N; b++) { BOOL lit = (all >> b) & 1;
++        _key[b].fillColor = (lit ? on : idle).CGColor; _key[b].strokeColor = line.CGColor; _label[b].foregroundColor = (lit ? textOn : text).CGColor;
++        if (_art[b]) {   // a picture cannot take a fill: a press brightens it and pulls it in
++            _art[b].opacity = lit ? K_STYLE_LIT : K_STYLE_IDLE;
++            CGFloat s = lit ? K_STYLE_PRESS : 1;
++            _art[b].transform = CATransform3DMakeScale(s, s, 1); } }
+     CGPoint h = self.stickHome, o = [self knobOffset:0];
+-    _knob.position = CGPointMake(h.x + o.x, h.y + o.y); _knob.fillColor = (_stick[0] ? k_on : k_idle).CGColor;
++    _knob.position = CGPointMake(h.x + o.x, h.y + o.y); _knob.fillColor = (_stick[0] ? on : idle).CGColor; _knob.strokeColor = line.CGColor;
++    _ring.strokeColor = (_style && !_stick[0] ? [line colorWithAlphaComponent:0.32] : line).CGColor;
++    _ringArt.opacity = _stick[0] ? 0.92 : 0.66;
++    _knobArt.opacity = _stick[0] ? K_STYLE_LIT : K_STYLE_IDLE;
+     [CATransaction commit];
+ }
+ 
+@@ -647,7 +1191,9 @@ static BOOL pads_slotted(GCController *gone) {
+     GCController *c = note.object, *gone = [note.name isEqual:GCControllerDidDisconnectNotification] ? c : nil;
+     if (c && (!c.extendedGamepad || g_merge)) LOG("controller %s: %s%s", gone ? "disconnected" : "connected", pad_name(c), c.extendedGamepad ? "" : " (no extended gamepad profile: not used)");
+     BOOL any = g_merge ? pads_merged(gone) : pads_slotted(gone);
+-    dispatch_async(dispatch_get_main_queue(), ^{ self->_padOff = any; self->_controls.hidden = any; [self reset]; });   // the touch gamepad hides while any controller is in use
++    dispatch_async(dispatch_get_main_queue(), ^{
++        self->_padOff = any; self->_controls.hidden = (any && !self->_padEditor) || self->_hidden; [self reset];
++    });   // the touch gamepad hides while any controller is in use
+ }
+ @end
+ 
+@@ -747,8 +1293,11 @@ void dm_gamepad_arrange(UIView *view, DmLayout layout) { [(DmGamepad *)view arra
+ void dm_gamepad_opmode_changed(void) { [g_view opmodeChanged]; }
+ void dm_gamepad_touch_feedback(bool on) { [g_view setTouchFeedback:on]; }
+ int dm_pad_layout(void) { return g_view ? [g_view padLayout] : 0; }
+-bool dm_pad_layout_offered(int layout) { return layout == 0 || layout == 1 || (layout == 2 && dm_opmode() == 0); }
++bool dm_pad_layout_offered(int layout) { return layout == 0 || layout == 1 || layout == 3 || layout == 4 || (layout == 2 && dm_opmode() == 0); }
+ void dm_pad_layout_set(int layout) { [g_view setPadLayout:layout]; }
++int dm_pad_size(void) { return [g_view padSize]; }
++void dm_pad_size_set(int size) { [g_view setPadSize:size]; }
++void dm_pad_edit_start(void) { [g_view startPadEditor]; }
+ void dm_gamepad_active(void) { dispatch_async(dispatch_get_main_queue(), ^{ for (GCController *c in GCController.controllers) dm_motion_rearm(c); }); }   // On become active: motion_apple.h
+ void dm_gamepad_reset(void) {   // On resign active: release everything (a key held while switching away and released in background gets no "release")
+     dispatch_async(dispatch_get_main_queue(), ^{ [g_view reset]; });
+diff --git a/dm/ios/Sources/GameMenu.swift b/dm/ios/Sources/GameMenu.swift
+index 1f3ad5b..e9b42d1 100644
+--- a/dm/ios/Sources/GameMenu.swift
++++ b/dm/ios/Sources/GameMenu.swift
+@@ -14,22 +14,32 @@ public func dmGameMenu() -> UnsafeMutableRawPointer {
+ }
+ 
+ private func gameMenuItems() -> [UIMenuElement] {
+-    let names = ["2D", "3D", "Tap"]
+-    let layouts = (0..<3).filter { dm_pad_layout_offered(Int32($0)) }.map { l in
++    let names = ["2D", "3D", "Tap", "游戏风格", "隐藏按键"]
++    let layouts = (0..<5).filter { dm_pad_layout_offered(Int32($0)) }.map { l in
+         UIAction(title: names[l], state: dm_pad_layout() == l ? .on : .off) { _ in dm_pad_layout_set(Int32(l)) }
+     }
+     let layout = UIMenu(title: "Controller layout", options: .singleSelection, children: layouts)   // a choice's value shows in its submenu: a subtitle would make each row two lines
++    var controlItems: [UIMenuElement] = [layout]
++    if dm_pad_layout() == 3 {
++        controlItems.append(UIAction(title: "自定义按键", image: UIImage(systemName: "move.3d")) { _ in dm_pad_edit_start() })
++        let sizes = ["自适应", "标准", "大", "特大"]
++        let selected = Int(dm_pad_size())
++        let choices = sizes.enumerated().map { index, name in
++            UIAction(title: name, state: index == selected ? .on : .off) { _ in dm_pad_size_set(Int32(index)) }
++        }
++        controlItems.append(UIMenu(title: "按键大小", subtitle: sizes[selected], options: .singleSelection, children: choices))
++    }
+     var items: [UIMenuElement] = []
+     var placed = false
+     if let m = gameMenuModel {
+         for section in m.sections {
+-            var rows: [UIMenuElement] = section == "Controls" ? [layout] : []
++            var rows: [UIMenuElement] = section == "Controls" ? controlItems : []
+             if section == "Controls" { placed = true }
+             for s in m.rows(in: section) where (s.kind == "choice" || s.kind == "toggle") && dm_setting_live(s.env, nil) { rows.append(gameMenuRow(m, s)) }
+             if !rows.isEmpty { items.append(UIMenu(options: .displayInline, children: rows)) }
+         }
+     }
+-    if !placed { items.insert(UIMenu(options: .displayInline, children: [layout]), at: 0) }
++    if !placed { items.insert(UIMenu(options: .displayInline, children: controlItems), at: 0) }
+     return items
+ }
+ 
+diff --git a/dm/ios/Sources/LauncherSettings.swift b/dm/ios/Sources/LauncherSettings.swift
+index aec4414..f26c8fc 100644
+--- a/dm/ios/Sources/LauncherSettings.swift
++++ b/dm/ios/Sources/LauncherSettings.swift
+@@ -102,6 +102,38 @@ final class LauncherModel: ObservableObject {
+             store(s, v)
+             setenv(s.env, v, 1); fputs("launcher: \(s.env)=\(v)\(s.isDefault(v) ? "" : " (changed)")\n", stderr)
+         }
++        applyDyingLightPerfMod()
++    }
++    private func applyDyingLightPerfMod() {
++        var roots: [String] = []
++        if let existing = getenv("DM_ROMFS_OVERLAY") {
++            let s = String(cString: existing)
++            if !s.isEmpty { roots.append(s) }
++        } else if let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
++            for rel in ["mods/romfs", "mods"] {
++                let u = documents.appendingPathComponent(rel, isDirectory: true)
++                if FileManager.default.fileExists(atPath: u.path) { roots.append(u.path) }
++            }
++        }
++        if let opt = settings.first(where: { $0.env == "DM_DL_PERF_MOD" }) {
++            let mode = values[opt.env] ?? opt.def
++            let folderName: String? = (mode == "fast") ? "dl-perf-fast" : (mode == "balanced" ? "dl-perf-balanced" : nil)
++            if let folderName,
++               let dm = getenv("DM_APP_DM").map({ URL(fileURLWithPath: String(cString: $0), isDirectory: true) })
++                     ?? Bundle.main.resourceURL?.appendingPathComponent("dm", isDirectory: true) {
++                let folder = dm.appendingPathComponent(folderName, isDirectory: true)
++                let pak = folder.appendingPathComponent("DW/Data3.pak")
++                if FileManager.default.fileExists(atPath: pak.path) {
++                    roots.append(folder.path)
++                    fputs("launcher: Dying Light perf overlay enabled (\(mode))\n", stderr)
++                }
++            }
++        }
++        if !roots.isEmpty {
++            let joined = roots.joined(separator: ":")
++            setenv("DM_ROMFS_OVERLAY", joined, 1)
++            fputs("launcher: DM_ROMFS_OVERLAY=\(joined)\n", stderr)
++        }
+     }
+     private func store(_ s: Setting, _ v: String) {
+         if !ignoreSaved { if s.isDefault(v) { defaults.removeObject(forKey: "launcher." + s.env) } else { defaults.set(v, forKey: "launcher." + s.env) } }
+@@ -117,9 +149,11 @@ final class LauncherModel: ObservableObject {
+ 
+     // DM_LAUNCHER=0: no screen, but the saved choices still apply (only DM_SAVED_CHOICES=0 ignores them); nothing is written
+     func applySaved() {
++        let alwaysSet: Set<String> = ["DM_PSO_MTL4", "DM_NVN_BARRIER", "DM_NVN_CUT", "DM_DL_PERF_MOD", "DM_PRESENT_INTERVAL", "DM_OPMODE"]
+         for s in settings where !fixed.contains(s.env) {
+             let v = values[s.env] ?? s.def
+-            if !s.isDefault(v) { setenv(s.env, v, 1); fputs("launcher: \(s.env)=\(v) (saved choice)\n", stderr) }
++            if !s.isDefault(v) || alwaysSet.contains(s.env) { setenv(s.env, v, 1); fputs("launcher: \(s.env)=\(v) (saved choice)\n", stderr) }
+         }
++        applyDyingLightPerfMod()
+     }
+ }

@@ -1,0 +1,114 @@
+name: Perf Opt Both (Pragmata + Dying Light)
+
+on:
+  push:
+    branches: ['perf/opt-both-20261202-151730']
+    paths: ['.github/workflows/perf-opt-both.yml']
+
+permissions:
+  contents: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+
+jobs:
+  shell:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - game: dyinglight
+            repo: seedds/nxnative
+            sha: f3ec8fc81e49744d178379a38ceae0fc1cba04d0
+            patch: "dyinglight-ultimate.patch"
+            layout: "eyJnYW1lIjogIjAxMDA4QzgwMTI5MjAwMDAiLCAiZ2FtZV90c3YiOiAiIyBQcm92aXNpb25hbCBnYW1lIHByb2ZpbGUgKGdlbmVyYXRlZCBieSBzY3JpcHRzL2J1aWxkX2lwYV9mcm9tX25zcC5weSBmcm9tIHRoZSBzdXJ2ZXkgd2l0aCBkbS9nYW1lcy9wcm9maWxlX2d1ZXNzLnB5LCBub3QgY2hlY2tlZCBieSBoYW5kKVxuIyBEeWluZy1MaWdodCwgU0RLIDEyLCBzdXJ2ZXkgbG9jYWwgUm9tRlMgaW1hZ2VcblxuIyAtLS0tIElkZW50aXR5IC0tLS1cbnRpdGxlX2lkXHQwMTAwOEM4MDEyOTIwMDAwXG5wcm9ncmFtX2lkXHQwMTAwOEM4MDEyOTIwMDAwXG5cbiMgLS0tLSBBcHAgLS0tLVxubmFtZVx0RHlpbmctTGlnaHRcbmlwYVx0RHlpbmdMaWdodC5pcGFcbmFwcF9jYXRlZ29yeVx0cHVibGljLmFwcC1jYXRlZ29yeS5nYW1lc1xuXG4jIC0tLS0gVmVyc2lvbnMgLS0tLVxuYnVpbGRcdHYzMjc2ODBcdDEuMC41XHRtYWluPThjOTNiOTMwMzQ4Yzk3ODcwOGFlOWU2YmMwYzljY2E5XHRzdWJzZGswPTQzNDcyOTcxOWJmYWNhZGEzYmQwZWQ0ODQyYTEwZTU1XHRzZGs9ZGZhMTJiNzAxOWZmZmJlNzI1ZmE0YjRmMTMzNTk4OGNcbnBhY2thZ2VcdHYzMjc2ODBcbnNoYWRlcl92ZXJzaW9uc1x0djMyNzY4MFxuXG4jIC0tLS0gRmlsZXMgLS0tLVxuIyBldmVyeSBtb2R1bGUgbWFpbiBpbXBvcnRzIGZyb21cbm1vZHVsZXNcdG1haW4gc3Vic2RrMCBzZGtcbnJvbWZzX21hcmtlclx0RFdcXERhdGFcXG11c2ljXzIuY3NiXG56aXBfc3RvcmVcdC5jc2I6Lm1wOi5tcDQ6LnBhazoucnBhY2s6LnJwYWN6Oi5tZXRhbGxpYlxuXG4jIC0tLS0gTWVtb3J5IC0tLS1cbiMgdGhlIE5QRE0gZGVjbGFyZXMgMTIgTUIgb2Ygc3lzdGVtIHJlc291cmNlICh2aXJ0dWFsIGFkZHJlc3MgbWVtb3J5KSBhbmQgbWFpbiBuZXZlciBzZXRzIGEgaGVhcDogYSA1IEdCIGJsb2NrIHdpdGggYSA0LjM3NSBHQiBhbGlhcyByZWdpb24sIHdoZXJlIHRoZSBnYW1lIG1hcHMgaXRzIG1lbW9yeSBpdHNlbGZcbm1lbV9yZXNlcnZlXHQweDE0MDAwMDAwMFxubWVtX2FsaWFzXHQweDExODAwMDAwMFxubWVtX3N0YWNrXHQweDEwMDAwMDAwXG5hcHBfcG9vbFx0MHhDRDUwMDAwMFxuIyB0aGUgTlBETSBkZWNsYXJlcyAxMiBNQiBvZiBzeXN0ZW0gcmVzb3VyY2VcbnN5c19yZXNvdXJjZVx0MHhjMDAwMDBcblxuIyAtLS0tIFNoYWRlciBzcGxpdCAtLS0tXG5zaGFkZXJfZ3JvdXBzXHQvPXJvbWZzXG5zaGFkZXJfbm90ZVx0RHlpbmctTGlnaHQgc2hhZGVyc1xuIiwgImRpc3BsYXlfbmFtZSI6ICLmtojpgJ3nmoTlhYnoipIiLCAidmVyc2lvbiI6ICIxLjAuNSIsICJsYW5ndWFnZSI6ICJ6aC1IYW5zIiwgImFwcF9jYXRlZ29yeSI6ICJwdWJsaWMuYXBwLWNhdGVnb3J5LmFjdGlvbi1nYW1lcyIsICJtb2R1bGVzIjogW3sibmFtZSI6ICJtYWluIiwgInNpemUiOiA2OTAyMjg3MiwgImhlYWRlciI6IHsiUEFUQ0hfT0ZGIjogIjB4NDEyMDAwMCIsICJLRVlfUEFHRV9PRkYiOiAiMHg0MTE0MDAwIiwgIktFWV9QQUdFX1NJWkUiOiAiMHg0MDAwIiwgIlRFWFRfRU5EIjogIjB4MWVmMmE3MCJ9fSwgeyJuYW1lIjogInN1YnNkazAiLCAic2l6ZSI6IDczODQzNjQsICJoZWFkZXIiOiB7IlBBVENIX09GRiI6ICIweDZhMDAwMCIsICJLRVlfUEFHRV9PRkYiOiAiMHg2OWMwMDAiLCAiS0VZX1BBR0VfU0laRSI6ICIweDQwMDAiLCAiVEVYVF9FTkQiOiAiMHgzM2ZhNDAifX0sIHsibmFtZSI6ICJzZGsiLCAic2l6ZSI6IDE0NDQ0OTUyLCAiaGVhZGVyIjogeyJQQVRDSF9PRkYiOiAiMHhkNTAwMDAiLCAiS0VZX1BBR0VfT0ZGIjogIjB4ZDRjMDAwIiwgIktFWV9QQUdFX1NJWkUiOiAiMHg0MDAwIiwgIlRFWFRfRU5EIjogIjB4NThmNmQwIn19XX0="
+          - game: pragmata
+            repo: cheemu21/guy-with-a-kid-on-his-back
+            sha: 6e3855c1dd3ff198f7a24cdd581641c23b3da5e7
+            patch: "pragmata-ultimate.patch"
+            layout: "ewogICJnYW1lIjogIjA0MDBDNzYwMjQ3MTAwMDAiLAogICJnYW1lX3RzdiI6ICIjIFBSQUdNQVRBIChTd2l0Y2ggMiwgdXBkYXRlIHYxOTY2MDgpLiBQbGF5cyBvbiB0aGUgTWFjOiBzZWUgUkVBRE1FLm1kXG4jIFJFIEVuZ2luZSwgU0RLIDIwLjUuMTUgYnVpbHQgZm9yIHRoZSBTd2l0Y2ggMiAoT3VuY2UpLCBOVk4yOyBIYXZvaywgV3dpc2UuIE1vZHVsZXMgbWFpbiwgc2RrOyBzdWJzZGswIGFuZCBzdWJzZGsxIChDIC8gbGliYykgYXJlIG5vdCBsb2FkZWQuXG4jIFRoZSBSb21GUyBpcyB0aHJlZSBLUEtBIFBBS3M7IHRoZSBzaGFkZXJzIGFyZSBTREYgZGVmaW5pdGlvbnMgaW5zaWRlIHRoZW0gKHNoYWRlcl9zcGxpdC5weSBrcGthX2pvYnMgLyBzZGZfc2hhZGVycyksIGFzIGluIE1vbnN0ZXIgSHVudGVyIFJpc2UuXG4jIE1hZGUgYnkgc2NyaXB0cy9idWlsZF9pcGFfZnJvbV9uc3AucHkgZnJvbSB0aGUgc3VydmV5IChkbS9nYW1lcy9wcm9maWxlX2d1ZXNzLnB5KTsgdGhlIHZhbHVlcyBiZWxvdyBhcmUgaXRzIGd1ZXNzZXMsIGtlcHQgYXMgdGhlIGdhbWUgcnVucyB3aXRoIHRoZW0uXG5cbiMgLS0tLSBJZGVudGl0eSAtLS0tXG50aXRsZV9pZFx0MDQwMEM3NjAyNDcxMDAwMFxucHJvZ3JhbV9pZFx0MDQwMEM3NjAyNDcxMDAwMFxuXG4jIC0tLS0gQXBwIC0tLS1cbm5hbWVcdFBSQUdNQVRBXG5pcGFcdFByYWdtYXRhLmlwYVxuYXBwX2NhdGVnb3J5XHRwdWJsaWMuYXBwLWNhdGVnb3J5LmdhbWVzXG5vcF9tb2RlXHRoYW5kaGVsZFxuXG4jIC0tLS0gVmVyc2lvbnMgLS0tLVxuYnVpbGRcdHYxOTY2MDhcdHYxOTY2MDhcdG1haW49YjgzZWViOTRkYTM1ZmYwN2QwY2ZhOTU1ODc1ZTgyNThcdHNkaz04MjBjZDdkMDk2YWFjNDQ4NjkzZjUwNDQwMGNjMjM3NVxucGFja2FnZVx0djE5NjYwOFxuc2hhZGVyX3ZlcnNpb25zXHR2MTk2NjA4XG5cbiMgLS0tLSBGaWxlcyAtLS0tXG4jIG5vdCBsb2FkZWQsIG1haW4gdGFrZXMgbm90aGluZyBmcm9tIHRoZW0gdGhlIGhvc3QgZG9lcyBub3Qgc3VwcGx5OiBzdWJzZGswIChDIC8gbGliYyksIHN1YnNkazEgKEMgLyBsaWJjKVxubW9kdWxlc1x0bWFpbiBzZGtcbnJvbWZzX21hcmtlclx0cmVfY2h1bmtfMDAwLnBha1xuemlwX3N0b3JlXHQucGFrOi5tZXRhbGxpYlxuXG4jIC0tLS0gTWVtb3J5IC0tLS1cbiMgVGhlIDQwIEdpQiBhbGlhcyBtYXBwaW5nIGlzIHRoZSBzZXR0aW5nIHZlcmlmaWVkIGluIG54bmF0aXZlIGlzc3VlICMyOTM1LlxubWVtX3Jlc2VydmVcdDB4QTI4MDAwMDAwXG5tZW1fYWxpYXNcdDB4QTAwMDAwMDAwXG5tZW1fc3RhY2tcdDB4MTAwMDAwMDBcbiMgdGhlIHNkayBpcyBidWlsdCBmb3IgdGhlIFN3aXRjaCAyIChzcGVjOiBPdW5jZSk6IGl0cyA5IEdCIHBvb2xcbmFwcF9wb29sXHQweDI0MDAwMDAwMFxuIyB0aGUgTlBETSBkZWNsYXJlcyAyMCBNQiBvZiBzeXN0ZW0gcmVzb3VyY2VcbnN5c19yZXNvdXJjZVx0MHgxNDAwMDAwXG5cblxuIyAtLS0tIEZyYW1lIHJhdGUgLS0tLVxuIyBUaGUgbGF1bmNoZXIncyBGcmFtZSByYXRlIHJvdyAoZG0vZ2FtZXMvc2V0dGluZ3MudHN2IERNX0ZQU19UQVJHRVQpOiAzMCBieSBkZWZhdWx0LCB0aGUgcGxheWVyIG1heSBjaG9vc2UgNjAuIFRoaXMgbWFpbiBoYXMgbm8gZnJhbWUgc3RlcCBzdHViIGFuZCBSRSBFbmdpbmUncyBmcmFtZVxuIyBsaW1pdCBpcyBub3Qgb25lIHRoZSBob3N0IHdyaXRlcywgc28gdGhlIDMwIGNvbWVzIGZyb20gdGhlIGRpc3BsYXkgbGluayAoaGxlX252bi5jIG52bl9saW5rX2Zwc19jYXApLCB3aGljaCBuZWVkcyBmcHNfbGlua19jYXA6IHRoZSBsaW5rIHJ1bnMgYXQgMzAgSHosIHRoZSBnYW1lJ3Mgb3duXG4jIHByZXNlbnQgaW50ZXJ2YWwgc3RheXMsIGFuZCBSRSBFbmdpbmUgc3RlcHMgYnkgdGhlIHRpbWUgdGhhdCBwYXNzZWQsIHNvIDMwIGZwcyBpcyAzMCBmcmFtZXMgd2l0aCAzMy4zIG1zIHN0ZXBzLiBNZWFzdXJlZCBvbiBhbiBpUGhvbmUgMTggUHJvOiA2MC4wIGZwcyBhdCB0aGUgZGVmYXVsdCxcbiMgdGhlIGRldmljZSBob2xkaW5nIGl0IGZvciBtaW51dGVzOyAzMCBjaGVja2VkIHRoZXJlIHRvbyAodGhlIHJvdydzIDMwOiBzdGVhZHkgMzAsIHRoZSBnYW1lJ3Mgc3BlZWQgdW5jaGFuZ2VkKVxuZnBzX3RhcmdldFx0MzBcbmZwc19saW5rX2NhcFx0b25cblxuIyAtLS0tIFNoYWRlciBzcGxpdCAtLS0tXG4jIFJFIEVuZ2luZTogdGhlIHNoYWRlcnMgYXJlIFNERiBkZWZpbml0aW9ucyBpbnNpZGUgdGhlIEtQS0EgUEFLcyAoc2hhZGVyX3NwbGl0LnB5IGtwa2Ffam9icyAvIHNkZl9zaGFkZXJzKSwgYXMgaW4gTW9uc3RlciBIdW50ZXIgUmlzZSdzIGFuZCBQUkFHTUFUQSdzIHByb2ZpbGVzXG5zaGFkZXJfZ3JvdXBzXHRyZV9jaHVuaz1zZGZcbnNoYWRlcl9ub3RlXHRQUkFHTUFUQSBzaGFkZXJzXG5cbiMgaGVhcCBjaGVjazogMjAyNi0xMS0wOSwgaGVhcCAwLjEyIEdCXG5cbiMgLS0tLSBBZGRyZXNzIHJlZ2lvbiBjaGVjayAtLS0tXG4jIHRoZSBnYW1lIGNhbGxzIG52bkRldmljZVNldERlcHRoTW9kZSB3aXRoIG5lYXIgPSAwIGluIHRoZSBjaGVjayBib290OiB0aGUgcGlwZWxpbmUgYmFzZXMgbWFkZSBiZWZvcmUgaXQgcnVucyBhcmUgbWFkZSBmb3IgdGhhdCBtb2RlXG5kZXB0aF9tb2RlXHR6ZXJvXG5cbiMgYWRkcmVzcyByZWdpb25zOiAyMDI2LTExLTEwLCBpbiBpdHMgZmlyc3QgMTUgcyBpbiBubk1haW4gdGhlIGdhbWUncyByZWdpb25zIHJlYWNoIGFsaWFzICszOC40MSBHQiwgcGFzdCB0aGUgcHJvZmlsZSdzIDQuMzggR0IgYWxpYXMgcmVnaW9uLCB0aGUgaVBob25lIGxheW91dDogdGhlIHJlcXVlc3QgcmV0dXJuaW5nIHRvIG1haW4rMHgxMmRlNWE0IHRha2VzIDMyLjAwIEdCOiBhIHNtYWxsZXIgb25lIHdvcmtzIG9ubHkgaWYgaXRzIGFsbG9jYXRvciBwbGFjZXMgbm90aGluZyBieSBmaXhlZCBvZmZzZXRzOyB0aGUgcmVxdWVzdCByZXR1cm5pbmcgdG8gbWFpbisweDE0Y2RhNjAgdGFrZXMgNi4yNyBHQjogYSBzbWFsbGVyIG9uZSB3b3JrcyBvbmx5IGlmIGl0cyBhbGxvY2F0b3IgcGxhY2VzIG5vdGhpbmcgYnkgZml4ZWQgb2Zmc2V0cyAoZG9jcy9yZWZlcmVuY2UvbWVtb3J5Lm1kLCBWaXJ0dWFsIGFkZHJlc3MgbWVtb3J5IGFuZCB0aGUgYWxpYXMgcmVnaW9uKSAocmV3cml0ZSA2ZDg3ZTRkYzk1ZWUpXG5cbiMgLS0tLSBUb3VjaCBjb250cm9scyAtLS0tXG4jIFRoZSBPcmJpdCBsYXlvdXQgKERtR2FtZXBhZC5tIHRvdWNoX3N0eWxlIG9yYml0KTogYnVpbHQgYXJvdW5kIHRoZSBnYW1lJ3MgY29udHJvbHMgKGFpbSBaTCwgc2hvb3QgWlIsIGhhY2tpbmcgPSBaTCArIGZhY2Uga2V5cyBhcyBjdXJzb3Iga2V5cywgT3ZlcmRyaXZlIExTICsgUlMsIHdlYXBvbnMgb24gdGhlIEQtcGFkKVxucGFkX2xheW91dFx0ZnVsbFxudG91Y2hfc3R5bGVcdG9yYml0XG4iLAogICJkaXNwbGF5X25hbWUiOiAiUFJBR01BVEEiLAogICJ2ZXJzaW9uIjogIjE5NjYwOCIsCiAgImxhbmd1YWdlIjogInpoLUhhbnMiLAogICJtb2R1bGVzIjogWwogICAgewogICAgICAibmFtZSI6ICJtYWluIiwKICAgICAgInNpemUiOiAxODgxNjk2NTIsCiAgICAgICJoZWFkZXIiOiB7CiAgICAgICAgIlBBVENIX09GRiI6ICItMHgzZDAwMDAiLAogICAgICAgICJLRVlfUEFHRV9PRkYiOiAiMHhiNDEwMDAwIiwKICAgICAgICAiS0VZX1BBR0VfU0laRSI6ICIweDQwMDAiLAogICAgICAgICJURVhUX0VORCI6ICIweDdjMTg2OTAiLAogICAgICAgICJJTUFHRV9TSVpFIjogIjB4YjQxNDAwMCIsCiAgICAgICAgIkZJTEVfSU1BR0VfTEVOIjogIjB4YjFhYzAwMCIKICAgICAgfQogICAgfSwKICAgIHsKICAgICAgIm5hbWUiOiAic2RrIiwKICAgICAgInNpemUiOiAxNzUyNzYzNiwKICAgICAgImhlYWRlciI6IHsKICAgICAgICAiUEFUQ0hfT0ZGIjogIjB4MTAwMDAwMCIsCiAgICAgICAgIktFWV9QQUdFX09GRiI6ICIweGZmMDAwMCIsCiAgICAgICAgIktFWV9QQUdFX1NJWkUiOiAiMHg0MDAwIiwKICAgICAgICAiVEVYVF9FTkQiOiAiMHg3YjY5OTAiCiAgICAgIH0KICAgIH0KICBdCn0="
+    name: perf-${{ matrix.game }}
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: ci
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.sha }}
+          path: nxnative
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.14'
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          xcodebuild -downloadComponent MetalToolchain
+          command -v xcodegen || brew install xcodegen
+          python3 -m pip install fonttools
+      - name: Apply optimization patch and unified iOS enhancements
+        run: |
+          git -C nxnative apply --check --whitespace=nowarn "$GITHUB_WORKSPACE/ci/patches/${{ matrix.patch }}"
+          git -C nxnative apply --whitespace=nowarn "$GITHUB_WORKSPACE/ci/patches/${{ matrix.patch }}"
+          if [ "${{ matrix.game }}" = "pragmata" ]; then
+            cp "$GITHUB_WORKSPACE/ci/art/PragmataTouch.png" nxnative/dm/ios/Sources/
+          fi
+          python3 "$GITHUB_WORKSPACE/ci/ios_enhance/apply_ios_enhancements.py" nxnative
+      - name: Verify Pragmata resolution cap and framegen budget unit tests
+        if: matrix.game == 'pragmata'
+        working-directory: nxnative
+        run: |
+          clang -std=c11 -Wall -Wextra -Werror dm/gfx/tests/t_framegen_budget.c -o "$RUNNER_TEMP/framegen-budget"
+          "$RUNNER_TEMP/framegen-budget"
+          cat > "$RUNNER_TEMP/pragmata_res_test.c" <<'EOF'
+          #include <assert.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #define NVN_NOPROTO(name, ret, ...) static ret name(__VA_ARGS__)
+          #define LOG(...) ((void)0)
+          static const char *game_id = "0400C76024710000";
+          #define DM_GAME_ID game_id
+          typedef int NVNboolean;
+          typedef struct { int w, h, method; } dlss_builder_t;
+          EOF
+          sed -n '/^static inline int dlss_ceil_div(/p; /^static int dlss_factor(/p; /^static inline int dlss_even(/p; /^NVN_NOPROTO(nvnDlssNetworkBuilderGetOptimalSettings,/,/^}/p'             dm/gfx/nvn/hle_nvn.c >> "$RUNNER_TEMP/pragmata_res_test.c"
+          cat >> "$RUNNER_TEMP/pragmata_res_test.c" <<'EOF'
+          static void check(dlss_builder_t b, int pw, int ph, int hw, int hh) {
+              int w, h, lw, lh, mw, mh;
+              assert(nvnDlssNetworkBuilderGetOptimalSettings(&b, &w, &h, &lw, &lh, &mw, &mh, NULL));
+              assert(w == pw && h == ph && mw == hw && mh == hh);
+          }
+          int main(void) {
+              dlss_builder_t hh = {1280, 720, 0}, dk = {1920, 1080, 0};
+              setenv("DM_PRAGMATA_RESOLUTION", "native", 1); check(hh, 640, 360, 1280, 720);
+              setenv("DM_PRAGMATA_RESOLUTION", "medium", 1); check(hh, 560, 316, 560, 316); check(dk, 840, 474, 840, 474);
+              setenv("DM_PRAGMATA_RESOLUTION", "low", 1);    check(hh, 480, 270, 480, 270); check(dk, 720, 406, 720, 406);
+              return 0;
+          }
+          EOF
+          clang -std=gnu11 -Wall -Wextra -Werror "$RUNNER_TEMP/pragmata_res_test.c" -o "$RUNNER_TEMP/pragmata_res_test"
+          "$RUNNER_TEMP/pragmata_res_test"
+      - name: Layout
+        env:
+          LAYOUT: ${{ matrix.layout }}
+        run: |
+          echo "$LAYOUT" | base64 --decode > "$RUNNER_TEMP/layout.json"
+      - name: Build the app
+        run: python3 ci/ci/build_shell.py --repo nxnative --layout "$RUNNER_TEMP/layout.json" --output "$RUNNER_TEMP/shell"
+      - name: Archive
+        run: |
+          cd "$RUNNER_TEMP/shell/out"
+          ditto -c -k --sequesterRsrc --keepParent DmIOS.app "$GITHUB_WORKSPACE/DmIOS-shell.zip"
+          cp shell.json "$GITHUB_WORKSPACE/shell.json"
+          ls -la "$GITHUB_WORKSPACE/DmIOS-shell.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: perf-opt-${{ matrix.game }}
+          path: |
+            DmIOS-shell.zip
+            shell.json
+          retention-days: 14
