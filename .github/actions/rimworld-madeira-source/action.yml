@@ -14,7 +14,7 @@ runs:
         git fetch --depth=1 https://github.com/willfaust/Madeira.git fbad430410b4075192166172447c859714726de9
         git checkout --detach FETCH_HEAD
         git apply --index "$RUNNER_TEMP/rimworld-madeira-source.patch"
-        [ "$(git write-tree)" = "42639b845336cddfa0e4b59e3ee3cc949e6b13dd" ]
+        [ "$(git write-tree)" = "f77531d997d2f35dc966f4ab024d2f0e5c68183f" ]
         git -c user.name='Madeira CI' -c user.email='ci@users.noreply.github.com' commit -m 'Materialize verified RimWorld port'
         if [ "${{ inputs.submodules }}" = recursive ]; then
           git submodule update --init --recursive
