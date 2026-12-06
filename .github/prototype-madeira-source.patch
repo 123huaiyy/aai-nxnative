@@ -119274,10 +119274,10 @@ index db4248b..b224c5a 100644
                  let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
 diff --git a/app/Madeira/PrototypeHUD.swift b/app/Madeira/PrototypeHUD.swift
 new file mode 100644
-index 0000000..d771b3c
+index 0000000..1b5b158
 --- /dev/null
 +++ b/app/Madeira/PrototypeHUD.swift
-@@ -0,0 +1,1194 @@
+@@ -0,0 +1,1209 @@
 +import Combine
 +import SwiftUI
 +import UIKit
@@ -119334,49 +119334,49 @@ index 0000000..d771b3c
 +
 +    var shortLabel: String {
 +        switch self {
-+        case .leftStick: return "左摇杆"
-+        case .rightStick: return "右摇杆"
-+        case .attackX: return "轻攻"
-+        case .heavyY: return "重击"
-+        case .jumpA: return "跳跃"
-+        case .grabB: return "吞噬"
-+        case .sprintRT: return "疾跑"
-+        case .lockLT: return "锁定"
-+        case .powerWheelLB: return "异能"
-+        case .disguiseRB: return "伪装"
-+        case .quickOffense: return "攻能"
-+        case .quickDefense: return "护甲"
-+        case .quickDisguise: return "潜行"
-+        case .quickVision: return "视觉"
-+        case .devTendril: return "触须"
-+        case .devSpike: return "地刺"
-+        case .mapView: return "地图"
-+        case .pauseMenu: return "暂停"
-+        case .cameraR3: return "回正"
++        case .leftStick: return "LS"
++        case .rightStick: return "RS"
++        case .attackX: return "X"
++        case .heavyY: return "Y"
++        case .jumpA: return "A"
++        case .grabB: return "B"
++        case .sprintRT: return "RT"
++        case .lockLT: return "LT"
++        case .powerWheelLB: return "LB"
++        case .disguiseRB: return "RB"
++        case .quickOffense: return "D↑"
++        case .quickDefense: return "D↓"
++        case .quickDisguise: return "D←"
++        case .quickVision: return "D→"
++        case .devTendril: return "Y+B"
++        case .devSpike: return "X+Y"
++        case .mapView: return "BACK"
++        case .pauseMenu: return "START"
++        case .cameraR3: return "R3"
 +        }
 +    }
 +
 +    var displayName: String {
 +        switch self {
-+        case .leftStick: return "左摇杆 (LS 移动/跑酷)"
-+        case .rightStick: return "右摇杆 (RS 视角)"
-+        case .attackX: return "轻攻 / 利爪斩击 (X)"
-+        case .heavyY: return "重击 / 巨刃砸击 (Y)"
-+        case .jumpA: return "跳跃 / 蓄力跳 / 滑翔 (A)"
-+        case .grabB: return "抓取 / 吞噬吸收 / 劫持 (B)"
-+        case .sprintRT: return "疾跑 / 飞檐走壁 (RT)"
-+        case .lockLT: return "目标锁定 / 瞄准 (LT)"
-+        case .powerWheelLB: return "异能轮盘 (LB)"
-+        case .disguiseRB: return "伪装轮盘 / 副武器 (RB)"
-+        case .quickOffense: return "快捷攻击异能 (D↑)"
-+        case .quickDefense: return "快捷防御护甲 (D↓)"
-+        case .quickDisguise: return "快捷潜行伪装 (D←)"
-+        case .quickVision: return "热感 / 感染视觉 (D→)"
-+        case .devTendril: return "毁灭技：触须爆发 (Y+B)"
-+        case .devSpike: return "毁灭技：地刺墓场 (X+Y)"
-+        case .mapView: return "曼哈顿地图 / 进化 (View)"
-+        case .pauseMenu: return "暂停菜单 (Menu)"
-+        case .cameraR3: return "镜头回正 / 切换锁敌 (R3)"
++        case .leftStick: return "LS（左摇杆）"
++        case .rightStick: return "RS（右摇杆）"
++        case .attackX: return "X 键"
++        case .heavyY: return "Y 键"
++        case .jumpA: return "A 键"
++        case .grabB: return "B 键"
++        case .sprintRT: return "RT 键"
++        case .lockLT: return "LT 键"
++        case .powerWheelLB: return "LB 键"
++        case .disguiseRB: return "RB 键"
++        case .quickOffense: return "D↑（十字键上）"
++        case .quickDefense: return "D↓（十字键下）"
++        case .quickDisguise: return "D←（十字键左）"
++        case .quickVision: return "D→（十字键右）"
++        case .devTendril: return "Y+B 组合键"
++        case .devSpike: return "X+Y 组合键"
++        case .mapView: return "BACK 键"
++        case .pauseMenu: return "START 键"
++        case .cameraR3: return "R3（右摇杆下压）"
 +        }
 +    }
 +
@@ -120046,8 +120046,15 @@ index 0000000..d771b3c
 +                .scaleEffect(engaged ? 0.95 : 1.0)
 +            if showLabel && !engaged {
 +                Text(id.shortLabel)
-+                    .font(.system(size: 10, weight: .bold))
-+                    .foregroundStyle(PrototypeLauncherTheme.ash.opacity(0.72))
++                    .font(.system(size: 11, weight: .black, design: .rounded))
++                    .foregroundStyle(PrototypeLauncherTheme.ash.opacity(0.92))
++                    .padding(.horizontal, 6)
++                    .padding(.vertical, 1.5)
++                    .background(.black.opacity(0.72), in: Capsule())
++                    .overlay(
++                        Capsule()
++                            .strokeBorder(PrototypeLauncherTheme.crimson.opacity(0.42), lineWidth: 0.9)
++                    )
 +                    .offset(y: frame.height * 0.44)
 +                    .allowsHitTesting(false)
 +            }
@@ -120107,12 +120114,20 @@ index 0000000..d771b3c
 +                        radius: lit ? 7 : 3)
 +            if showLabel {
 +                Text(latched ? "\(id.shortLabel)·锁" : id.shortLabel)
-+                    .font(.system(size: max(9, frame.width * 0.17), weight: .heavy))
-+                    .foregroundStyle(lit ? Color.white : PrototypeLauncherTheme.ash.opacity(0.88))
-+                    .padding(.horizontal, 4)
-+                    .padding(.vertical, 1)
-+                    .background(.black.opacity(0.58), in: Capsule())
-+                    .offset(y: frame.height * 0.46)
++                    .font(.system(size: max(10, frame.width * 0.19), weight: .black, design: .rounded))
++                    .monospacedDigit()
++                    .foregroundStyle(lit ? Color.white : PrototypeLauncherTheme.ash.opacity(0.96))
++                    .padding(.horizontal, 5)
++                    .padding(.vertical, 1.5)
++                    .background(.black.opacity(0.76), in: Capsule())
++                    .overlay(
++                        Capsule()
++                            .strokeBorder(
++                                lit ? PrototypeLauncherTheme.crimson : PrototypeLauncherTheme.crimson.opacity(0.45),
++                                lineWidth: 0.9
++                            )
++                    )
++                    .offset(y: frame.height * 0.45)
 +                    .allowsHitTesting(false)
 +            }
 +            if editing {
@@ -120378,7 +120393,7 @@ index 0000000..d771b3c
 +                        hud.beginEditing()
 +                    }
 +                    Toggle("设置键自动隐藏（轻点屏幕显示 3 秒）", isOn: configBinding(\.autoHideGear))
-+                    Toggle("显示中文功能小标签", isOn: configBinding(\.showLabels))
++                    Toggle("显示手柄键位标识（A/B/X/Y/LT/RT 等）", isOn: configBinding(\.showLabels))
 +                    Toggle("显示 FPS / 内存 / CPU 监控", isOn: configBinding(\.monitor))
 +                }
 +
@@ -120474,10 +120489,10 @@ index 0000000..d771b3c
 +}
 diff --git a/app/Madeira/PrototypePort.swift b/app/Madeira/PrototypePort.swift
 new file mode 100644
-index 0000000..0d4eba6
+index 0000000..83a3409
 --- /dev/null
 +++ b/app/Madeira/PrototypePort.swift
-@@ -0,0 +1,1031 @@
+@@ -0,0 +1,1043 @@
 +import Foundation
 +import SwiftUI
 +import UIKit
@@ -120921,7 +120936,8 @@ index 0000000..0d4eba6
 +        entry.fpsMode = control.fpsLimit == 30 ? 3 : (control.fpsLimit == 40 ? 4 : 1)
 +        entry.x87Precision = .reduced
 +        entry.cpuCount = control.cpuCores > 0 ? control.cpuCores : nil
-+        LibraryPrefs.setOlderNvidia(control.olderNvidia, for: entry.windowsPath)
++        LibraryPrefs.setGPUCard(control.olderNvidia ? "nvidia-7900gs" : "nvidia-gtx1060", for: entry.windowsPath)
++        LibraryPrefs.setOlderNvidia(false, for: entry.windowsPath)
 +        return entry
 +    }
 +
@@ -120960,7 +120976,18 @@ index 0000000..0d4eba6
 +        setenv("MADEIRA_PAD_EARLY_SLOT", "1", 1)
 +        setenv("MADEIRA_EC_HOOK_TRACE", "0", 1)
 +        setenv("MADEIRA_INPUT_FOREGROUND", "1", 1)
-+        LogStore.shared.log("[prototype-gfx] d3d9=\(control.d3d9Backend.rawValue) olderNvidia=\(control.olderNvidia ? 1 : 0) cpu=\(control.cpuCores) vram=\(control.vramMB)MB audioLead=\(control.audioLeadMs)ms")
++        // Prototype (2009) D3D9 rendering & Bink YUV fixes:
++        // 1. Keep single-level uncompressed MANAGED mirrors pinned so BinkRegisterFrameBuffers
++        //    cached pBits pointers stay valid and distinct (fixes green YUV video + flicker).
++        // 2. Hide ATI DF16/DF24 depth formats so Prototype uses D24S8 HW-PCF shadows instead of
++        //    its flickering ATI shadow path (matches DXVK's prototypef.exe quirk).
++        // 3. Disable i386 Render->Clear store discard to prevent multi-pass RT flicker.
++        // 4. Cap DXMT VRAM <= 2047 MB (matches DXVK's prototypef.exe quirk).
++        setenv("MADEIRA_D3D9_KEEP_MANAGED_MIRRORS", "1", 1)
++        setenv("MADEIRA_D3D9_NO_DF_FORMATS", "1", 1)
++        setenv("DXMT_CLEAR_DISCARD_STORE", "0", 1)
++        setenv("DXMT_MAX_VRAM_MB", String(min(control.vramMB, 2047)), 1)
++        LogStore.shared.log("[prototype-gfx] d3d9=\(control.d3d9Backend.rawValue) gpu=\(control.olderNvidia ? "nvidia-7900gs" : "nvidia-gtx1060") cpu=\(control.cpuCores) vram=\(control.vramMB)MB audioLead=\(control.audioLeadMs)ms keepMirrors=1 noDF=1")
 +    }
 +}
 +
@@ -121306,7 +121333,7 @@ index 0000000..0d4eba6
 +            } header: {
 +                Text("32 位引擎与图形兼容")
 +            } footer: {
-+                Text("如遇画面闪烁或贴图异常，可尝试切换「DXMT ARM64 原生加速」或开启「老款 NVIDIA 显卡伪装」。")
++                Text("默认已启用 NVIDIA GTX 1060 伪装、Bink 缓冲锁定（防绿屏闪烁）与 D24S8 阴影路径；如遇特殊兼容问题可尝试切换渲染后端或开启 GeForce 7900 GS 模式。")
 +            }
 +
 +            Section("启动前自动维护") {
@@ -121547,6 +121574,83 @@ index d528ab5..1ed81de 100644
          unsetenv("DXMT_ENABLE_NVEXT"); unsetenv("DXMT_WSI_MONITOR_IDENTITY"); unsetenv("DXMT_WSI_MODE_TABLE");
          unsetenv("MADEIRA_GPU_VENDOR"); unsetenv("MADEIRA_GPU_DEVICE"); unsetenv("MADEIRA_GPU_NAME");
          /* madeira-bcd: the server's per-launch switches end with the session */
+diff --git a/build/dxmt-patches/0002-d3d9-prototype-render-fixes.patch b/build/dxmt-patches/0002-d3d9-prototype-render-fixes.patch
+new file mode 100644
+index 0000000..3ccc273
+--- /dev/null
++++ b/build/dxmt-patches/0002-d3d9-prototype-render-fixes.patch
+@@ -0,0 +1,59 @@
++diff --git a/src/d3d9/d3d9_interface.cpp b/src/d3d9/d3d9_interface.cpp
++index 52c183f..af84f44 100644
++--- a/src/d3d9/d3d9_interface.cpp
+++++ b/src/d3d9/d3d9_interface.cpp
++@@ -813,9 +813,20 @@ isDSFormat(D3DFORMAT f) {
++   // with no wined3d support at all (they come from d9vk / DXVK), so this set
++   // advertises INTZ on the wined3d precedent and DF16 / DF24 on the d9vk one.
++   case D3DFMT_INTZ:
++-  case D3DFMT_DF24:
++-  case D3DFMT_DF16:
++     return true;
+++  case D3DFMT_DF24:
+++  case D3DFMT_DF16: {
+++    // MADEIRA (Prototype shadow fix): hiding ATI DF16/DF24 depth FOURCCs
+++    // routes engines that probe DF24 before D24S8 onto the standard D24S8
+++    // hardware-PCF shadow path (matching DXVK's prototypef.exe quirk).
+++    static const bool no_df_formats = [] {
+++      const bool disabled = env::getEnvVar("MADEIRA_D3D9_NO_DF_FORMATS") == "1";
+++      if (disabled)
+++        Logger::warn("[d3d9-caps] MADEIRA_D3D9_NO_DF_FORMATS=1: hiding ATI DF16/DF24 depth formats");
+++      return disabled;
+++    }();
+++    return !no_df_formats;
+++  }
++   default:
++     return false;
++   }
++diff --git a/src/d3d9/d3d9_texture.cpp b/src/d3d9/d3d9_texture.cpp
++index 6e298ed..1c9f9a0 100644
++--- a/src/d3d9/d3d9_texture.cpp
+++++ b/src/d3d9/d3d9_texture.cpp
++@@ -387,6 +387,27 @@ MTLD3D9Texture::noteLevelUploaded(uint32_t level) {
++     // reaches here and the bit (if set) stays for the sweep.
++     m_needs_upload_mask &= ~(1u << level);
++   }
+++  // MADEIRA (Prototype Bink YUV fix): engines using BinkRegisterFrameBuffers
+++  // lock single-level uncompressed MANAGED planes once at movie open, cache
+++  // pBits, and never re-read pBits on subsequent per-frame locks. Evicting
+++  // the mirror frees and aliases Y/Cr/Cb backings across the pool, causing
+++  // green tint and alternating-frame flicker. MADEIRA_D3D9_KEEP_MANAGED_MIRRORS=1
+++  // pins single-level uncompressed mirrors (up to 8 MiB each) for texture
+++  // lifetime while multi-mip / compressed world textures still evict normally.
+++  static const bool keep_uncompressed_single_level = [] {
+++    const bool enabled = env::getEnvVar("MADEIRA_D3D9_KEEP_MANAGED_MIRRORS") == "1";
+++    if (enabled)
+++      Logger::warn(
+++          "[mirror-cache] MADEIRA_D3D9_KEEP_MANAGED_MIRRORS=1: pinning single-level uncompressed MANAGED mirrors"
+++      );
+++    return enabled;
+++  }();
+++  if (keep_uncompressed_single_level && m_levels.size() == 1 && !IsCompressedFormat(m_format) &&
+++      !Is3DcFormat(m_format)) {
+++    const size_t bytes = m_mirrorOffsets.empty() ? 0 : m_mirrorOffsets.back();
+++    if (bytes <= 8u * 1024u * 1024u)
+++      return;
+++  }
++   if (m_uploaded_mask == m_all_levels_mask && smallMirrorRetentionEnabled()) {
++     if (m_retainedMirrorBytes)
++       return;
+diff --git a/build/dxmt-patches/README.md b/build/dxmt-patches/README.md
+index 6345f03..5f603b8 100644
+--- a/build/dxmt-patches/README.md
++++ b/build/dxmt-patches/README.md
+@@ -12,6 +12,7 @@ patch that is already applied, and `apply.sh --revert` takes them out. The
+ | Patch | What it fixes |
+ |---|---|
+ | `0001-d3d9-index-range-per-draw.patch` | A 32-bit Direct3D 9 indexed draw copies only the index bytes it reads, instead of the whole index buffer before every draw after a lock (Call of Duty: Black Ops drew at 2 to 20 FPS). `env.MADEIRA_D3D9_INDEX_RANGE = 0` goes back to the whole copy. Checked by `tests/host/check-d3d9-index-range.py` |
++| `0002-d3d9-prototype-render-fixes.patch` | Opt-in Direct3D 9 fixes for Prototype (2009): `MADEIRA_D3D9_KEEP_MANAGED_MIRRORS=1` pins single-level uncompressed MANAGED texture mirrors so BinkRegisterFrameBuffers cached `pBits` stay valid and distinct (fixes green YUV video and frame flicker); `MADEIRA_D3D9_NO_DF_FORMATS=1` hides ATI DF16/DF24 depth formats so Prototype uses D24S8 HW-PCF shadows. Checked by `tests/host/check-prototype-hud.py` |
+ 
+ A patch must apply on the current `dxmt` pin. When the pin moves, rebase the
+ patches onto it (or drop a patch the new pin already covers).
 diff --git a/build/fex-patches/0002-windows-keep-executable-path-alive.patch b/build/fex-patches/0002-windows-keep-executable-path-alive.patch
 new file mode 100644
 index 0000000..8ace99a
@@ -121971,10 +122075,10 @@ index 0000000..8268735
 +     {
 diff --git a/tests/host/check-prototype-hud.py b/tests/host/check-prototype-hud.py
 new file mode 100644
-index 0000000..da9d289
+index 0000000..4cb76e4
 --- /dev/null
 +++ b/tests/host/check-prototype-hud.py
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,160 @@
 +#!/usr/bin/env python3
 +"""Host regression tests for the Prototype iOS Madeira port, stylized assets, and virtual gamepad."""
 +from pathlib import Path
@@ -122011,6 +122115,15 @@ index 0000000..da9d289
 +for name in required_pad_assets:
 +    p = xc / "PrototypePad" / f"{name}.imageset" / f"{name}.png"
 +    assert p.is_file() and p.stat().st_size > 1024, f"Missing or empty stylized pad asset: {p}"
++
++# 2b. Verify Prototype D3D9 rendering fix patch exists and is LF-clean
++dxmt_fix = root / "build/dxmt-patches/0002-d3d9-prototype-render-fixes.patch"
++assert dxmt_fix.is_file(), f"Missing DXMT render fix patch: {dxmt_fix}"
++dxmt_fix_bytes = dxmt_fix.read_bytes()
++assert b"\r\n" not in dxmt_fix_bytes, "DXMT patch must use LF line endings"
++dxmt_fix_text = dxmt_fix_bytes.decode("utf-8")
++assert "MADEIRA_D3D9_KEEP_MANAGED_MIRRORS" in dxmt_fix_text
++assert "MADEIRA_D3D9_NO_DF_FORMATS" in dxmt_fix_text
 +
 +# 3. Verify Swift pure logic compiles and passes on macOS host (skipped if swiftc unavailable)
 +swiftc = shutil.which("swiftc")
@@ -122062,7 +122175,7 @@ index 0000000..da9d289
 +assert(patched.contains("CPUThreadCountFix = true"))
 +assert(patched.contains("BillboardAdFix = true"))
 +
-+// Verify XInput mappings and one-tap Devastator combos
++// Verify XInput mappings, pure gamepad key labels, and one-tap Devastator combos
 +assert(PrototypeControlID.jumpA.buttonSample().buttons == 0x1000)
 +assert(PrototypeControlID.grabB.buttonSample().buttons == 0x2000)
 +assert(PrototypeControlID.attackX.buttonSample().buttons == 0x4000)
@@ -122071,6 +122184,21 @@ index 0000000..da9d289
 +assert(PrototypeControlID.devSpike.buttonSample().buttons == (0x4000 | 0x8000))
 +assert(PrototypeControlID.sprintRT.buttonSample().rt == 255)
 +assert(PrototypeControlID.lockLT.buttonSample().lt == 255)
++assert(PrototypeControlID.leftStick.shortLabel == "LS")
++assert(PrototypeControlID.rightStick.shortLabel == "RS")
++assert(PrototypeControlID.attackX.shortLabel == "X")
++assert(PrototypeControlID.heavyY.shortLabel == "Y")
++assert(PrototypeControlID.jumpA.shortLabel == "A")
++assert(PrototypeControlID.grabB.shortLabel == "B")
++assert(PrototypeControlID.sprintRT.shortLabel == "RT")
++assert(PrototypeControlID.lockLT.shortLabel == "LT")
++assert(PrototypeControlID.powerWheelLB.shortLabel == "LB")
++assert(PrototypeControlID.disguiseRB.shortLabel == "RB")
++assert(PrototypeControlID.devTendril.shortLabel == "Y+B")
++assert(PrototypeControlID.devSpike.shortLabel == "X+Y")
++assert(PrototypeControlID.mapView.shortLabel == "BACK")
++assert(PrototypeControlID.pauseMenu.shortLabel == "START")
++assert(PrototypeControlID.cameraR3.shortLabel == "R3")
 +
 +// Verify JSON persistence round-trip
 +let cfg = PrototypeHUDConfig()

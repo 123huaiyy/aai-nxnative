@@ -14,7 +14,7 @@ runs:
         git fetch --depth=1 https://github.com/willfaust/Madeira.git fbad430410b4075192166172447c859714726de9
         git checkout --detach FETCH_HEAD
         git apply --index "$RUNNER_TEMP/prototype-madeira-source.patch"
-        [ "$(git write-tree)" = "f364da277868431e8ef5759afa8a9eb36a8e6aa9" ]
+        [ "$(git write-tree)" = "db2f0ffae1c3ce7689e531b7f5fd211d31a99d08" ]
         git -c user.name='Madeira CI' -c user.email='ci@users.noreply.github.com' commit -m 'Materialize verified Prototype port'
         if [ "${{ inputs.submodules }}" = recursive ]; then
           git submodule update --init --recursive
