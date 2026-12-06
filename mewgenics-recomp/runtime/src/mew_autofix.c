@@ -403,6 +403,22 @@ size_t mew_autofix_repair_gon_text(const char *in_src, char *out_buf, size_t out
     return w;
 }
 
+/* Helper: replace all occurrences of `needle` with `repl` into dst */
+static size_t str_replace_all(const char *src, const char *needle, const char *repl, char *dst, size_t cap) {
+    size_t nlen = strlen(needle), rlen = strlen(repl), w = 0;
+    const char *p = src;
+    while (*p && w + 1 < cap) {
+        if (nlen > 0 && strncmp(p, needle, nlen) == 0) {
+            if (w + rlen < cap) { memcpy(dst + w, repl, rlen); w += rlen; }
+            p += nlen;
+        } else {
+            dst[w++] = *p++;
+        }
+    }
+    dst[w] = '\0';
+    return w;
+}
+
 size_t mew_autofix_transpile_shader_es300(const char *glsl150_src, const char *std_in_src,
                                           bool is_vertex, char *out_buf, size_t out_cap, bool *out_compatible) {
     if (out_compatible) *out_compatible = true;
@@ -411,35 +427,81 @@ size_t mew_autofix_transpile_shader_es300(const char *glsl150_src, const char *s
         if (out_compatible) *out_compatible = false;
         return (size_t)snprintf(out_buf, out_cap, "// Fallback to cursor_basic.shader on iOS Metal/GLES3\n");
     }
-    size_t w = (size_t)snprintf(out_buf, out_cap,
-        "#version 300 es\nprecision highp float;\nprecision highp int;\n"
-        "#define COMPILING_VERTEX_PROGRAM %d\n"
-        "#define COMPILING_FRAGMENT_PROGRAM %d\n"
-        "#define MATRICES_AS_ATTRIBS 0\n",
-        is_vertex ? 1 : 0, is_vertex ? 0 : 1);
 
+    bool has_main = (strstr(glsl150_src, "void main") != NULL);
+    bool has_stage_def = (strstr(glsl150_src, "#define COMPILING_VERTEX_PROGRAM") != NULL ||
+                          strstr(glsl150_src, "#define COMPILING_FRAGMENT_PROGRAM") != NULL);
+    bool has_tbo = (strstr(glsl150_src, "samplerBuffer") != NULL);
+
+    size_t w = (size_t)snprintf(out_buf, out_cap,
+        "#version 300 es\n"
+        "precision highp float;\n"
+        "precision highp int;\n"
+        "precision highp sampler2D;\n"
+        "precision highp sampler2DArray;\n"
+        "%s%s",
+        has_tbo ? "vec4 mew_tbuf_fetch(highp sampler2D s, int idx) { return texelFetch(s, ivec2(idx & 1023, idx >> 10), 0); }\n" : "",
+        has_stage_def ? "" :
+            (is_vertex ? "#define COMPILING_VERTEX_PROGRAM 1\n#define COMPILING_FRAGMENT_PROGRAM 0\n#define MATRICES_AS_ATTRIBS 0\n"
+                       : "#define COMPILING_VERTEX_PROGRAM 0\n#define COMPILING_FRAGMENT_PROGRAM 1\n#define MATRICES_AS_ATTRIBS 0\n"));
+
+    /* Copy body while stripping #version and expanding #include if std_in_src provided */
+    size_t tmp_cap = strlen(glsl150_src) + (std_in_src ? strlen(std_in_src) : 0) + 4096;
+    char *b1 = (char *)calloc(1, tmp_cap);
+    char *b2 = (char *)calloc(1, tmp_cap);
+    if (!b1 || !b2) { free(b1); free(b2); return w; }
+
+    size_t bw = 0;
     const char *p = glsl150_src;
-    while (*p && w + 64 < out_cap) {
+    while (*p && bw + 64 < tmp_cap) {
         const char *nl = strchr(p, '\n');
         size_t len = nl ? (size_t)(nl - p + 1) : strlen(p);
         if (strncmp(p, "#version", 8) == 0) {
             /* stripped */
-        } else if (strstr(p, "#include") == p && std_in_src) {
+        } else if (strncmp(p, "#include", 8) == 0 && std_in_src && std_in_src[0]) {
             size_t sl = strlen(std_in_src);
-            if (w + sl + 2 < out_cap) {
-                memcpy(out_buf + w, std_in_src, sl);
-                w += sl;
-                out_buf[w++] = '\n';
-            }
+            if (bw + sl + 2 < tmp_cap) { memcpy(b1 + bw, std_in_src, sl); bw += sl; b1[bw++] = '\n'; }
         } else {
-            if (w + len < out_cap) {
-                memcpy(out_buf + w, p, len);
-                w += len;
-            }
+            if (bw + len < tmp_cap) { memcpy(b1 + bw, p, len); bw += len; }
         }
         p += len;
     }
-    w += (size_t)snprintf(out_buf + w, out_cap - w, "\nvoid main() { %s(); }\n", is_vertex ? "vert" : "frag");
+    b1[bw] = '\0';
+
+    /* Apply strict GLSL 150 -> GLSL ES 3.00 compatibility fixes (TBO + int->float promotions) */
+    const char *pairs[][2] = {
+        { "uniform samplerBuffer ", "uniform highp sampler2D " },
+        { "texelFetch(bitmap_atlas_info,", "mew_tbuf_fetch(bitmap_atlas_info," },
+        { "v.texcoord.z >= 0", "v.texcoord.z >= 0.0" },
+        { "clamp(miplevel, 0,", "clamp(miplevel, 0.0," },
+        { "float bitmap_fill_toggle = 0;", "float bitmap_fill_toggle = 0.0;" },
+        { "bitmap_fill_toggle = 1;", "bitmap_fill_toggle = 1.0;" },
+        { "/ textureSize(gradient_atlas, 0).y", "/ float(textureSize(gradient_atlas, 0).y)" },
+        { "vec2 texsize = textureSize(bitmap_atlas, 0).xy;", "vec2 texsize = vec2(textureSize(bitmap_atlas, 0).xy);" },
+        { "vec2 texsize = textureSize(", "vec2 texsize = vec2(textureSize(" },
+        { "gl_FragColor", "frag_color" },
+    };
+    char *cur = b1, *nxt = b2;
+    for (size_t i = 0; i < sizeof(pairs)/sizeof(pairs[0]); ++i) {
+        if (strstr(cur, pairs[i][0])) {
+            /* Special case: avoid double-wrapping vec2(vec2( */
+            if (i == 8 && strstr(cur, "vec2(textureSize(")) continue;
+            str_replace_all(cur, pairs[i][0], pairs[i][1], nxt, tmp_cap);
+            char *t = cur; cur = nxt; nxt = t;
+        }
+    }
+
+    size_t clen = strlen(cur);
+    if (w + clen + 64 < out_cap) {
+        memcpy(out_buf + w, cur, clen);
+        w += clen;
+    }
+    if (!has_main && w + 48 < out_cap) {
+        w += (size_t)snprintf(out_buf + w, out_cap - w, "\nvoid main() { %s(); }\n", is_vertex ? "vert" : "frag");
+    }
+    out_buf[w] = '\0';
+    free(b1);
+    free(b2);
     return w;
 }
 

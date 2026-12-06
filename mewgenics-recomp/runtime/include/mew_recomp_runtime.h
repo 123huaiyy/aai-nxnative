@@ -22,10 +22,12 @@ extern "C" {
 #define MEW_HLE_THUNK_BASE      0x7F1000000000ULL
 
 /* Flag bits in EFLAGS */
+#ifndef MEW_FLAG_CF
 #define MEW_FLAG_CF (1ULL << 0)
 #define MEW_FLAG_ZF (1ULL << 6)
 #define MEW_FLAG_SF (1ULL << 7)
 #define MEW_FLAG_OF (1ULL << 11)
+#endif
 
 /* Register index order matching x86_64 ModRM/REX encoding */
 enum {

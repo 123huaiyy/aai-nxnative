@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Combine
 
 @main
 struct MewgenicsRecompApp: App {
@@ -19,11 +20,12 @@ enum MewRecompFolders {
     static var game: URL { root.appendingPathComponent("game", isDirectory: true) }
     static var mods: URL { root.appendingPathComponent("mods", isDirectory: true) }
     static var dllMods: URL { root.appendingPathComponent("dll_mods", isDirectory: true) }
+    static var saves: URL { root.appendingPathComponent("saves", isDirectory: true) }
     static var repairedOut: URL { root.appendingPathComponent("repaired_cache", isDirectory: true) }
 
     static func ensure() {
         let fm = FileManager.default
-        for d in [root, game, mods, dllMods, repairedOut] {
+        for d in [root, game, mods, dllMods, saves, repairedOut] {
             try? fm.createDirectory(at: d, withIntermediateDirectories: true)
         }
     }
@@ -170,14 +172,148 @@ final class MewRecompModel: ObservableObject {
     }
 }
 
+struct MewCanvasRepresentable: UIViewRepresentable {
+    let canvasView: MewIOSCanvasView
+    func makeUIView(context: Context) -> MewIOSCanvasView { canvasView }
+    func updateUIView(_ uiView: MewIOSCanvasView, context: Context) {}
+}
+
+struct MewPlayOverlayView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var canvas = MewIOSCanvasView(frame: UIScreen.main.bounds)
+    @State private var showHud = true
+    @State private var showLogs = false
+    @State private var statusLine = "正在初始化无 JIT OpenGL ES 3.0 引擎..."
+    @State private var frames: UInt64 = 0
+    @State private var draws: UInt64 = 0
+    @State private var logsText = ""
+    let timer = Timer.publish(every: 0.4, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        ZStack {
+            MewCanvasRepresentable(canvasView: canvas)
+                .ignoresSafeArea()
+
+            VStack {
+                HStack(spacing: 8) {
+                    Button {
+                        canvas.stopGame()
+                        dismiss()
+                    } label: {
+                        Label("退出", systemImage: "xmark.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
+                    if showHud {
+                        Text("0-JIT · 帧:\(frames) · Draw:\(draws)")
+                            .font(.system(.caption2, design: .monospaced))
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(.black.opacity(0.6), in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                    Spacer()
+                    Button {
+                        showLogs.toggle()
+                    } label: {
+                        Image(systemName: showLogs ? "terminal.fill" : "terminal")
+                            .padding(8).background(.ultraThinMaterial, in: Circle())
+                    }
+                    Button {
+                        showHud.toggle()
+                    } label: {
+                        Image(systemName: showHud ? "gamecontroller.fill" : "gamecontroller")
+                            .padding(8).background(.ultraThinMaterial, in: Circle())
+                    }
+                }
+                .padding(.horizontal, 12).padding(.top, 8)
+
+                if frames == 0 {
+                    Text(statusLine)
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(.black.opacity(0.75), in: Capsule())
+                        .foregroundStyle(.yellow)
+                }
+
+                if showLogs {
+                    ScrollView {
+                        Text(logsText.isEmpty ? "等待引擎输出..." : logsText)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.green)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(8)
+                    }
+                    .frame(maxHeight: 180)
+                    .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 10))
+                    .padding(.horizontal, 12)
+                }
+
+                Spacer()
+
+                if showHud {
+                    HStack(spacing: 8) {
+                        hudButton("Esc") { tapKey(sc: 41, kc: 27) }
+                        hudButton("Space") { tapKey(sc: 44, kc: 32) }
+                        hudButton("Tab") { tapKey(sc: 43, kc: 9) }
+                        Spacer()
+                        hudButton("缩小-") { canvas.sendVirtualWheelDelta(-2.0) }
+                        hudButton("放大+") { canvas.sendVirtualWheelDelta(2.0) }
+                        hudButton("右键/取消") { canvas.sendVirtualRightClick() }
+                    }
+                    .padding(.horizontal, 12).padding(.bottom, 10)
+                }
+            }
+        }
+        .statusBarHidden(true)
+        .onAppear {
+            MewRecompFolders.ensure()
+            canvas.startGame(
+                withGameDir: MewRecompFolders.game.path,
+                prefDir: MewRecompFolders.saves.path,
+                modsDir: MewRecompFolders.mods.path,
+                dllModsDir: MewRecompFolders.dllMods.path
+            )
+        }
+        .onDisappear {
+            canvas.stopGame()
+        }
+        .onReceive(timer) { _ in
+            frames = canvas.frameCount
+            draws = canvas.drawCallCount
+            statusLine = canvas.statusText
+            if showLogs { logsText = canvas.recentLogs }
+        }
+    }
+
+    private func hudButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 11).padding(.vertical, 7)
+                .background(.black.opacity(0.62), in: Capsule())
+                .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 1))
+        }
+    }
+
+    private func tapKey(sc: UInt32, kc: UInt32) {
+        canvas.sendKeyScancode(sc, keycode: kc, down: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+            canvas.sendKeyScancode(sc, keycode: kc, down: false)
+        }
+    }
+}
+
 struct MewRecompRootView: View {
     @StateObject private var model = MewRecompModel()
     @State private var tab = 0
+    @State private var showGamePlay = false
 
     var body: some View {
         TabView(selection: $tab) {
             overviewTab
-                .tabItem { Label("静态重编译", systemImage: "cpu") }
+                .tabItem { Label("无 JIT 启动", systemImage: "play.display") }
                 .tag(0)
             autofixTab
                 .tabItem { Label("MewAutoFix", systemImage: "wrench.and.screwdriver") }
@@ -188,6 +324,9 @@ struct MewRecompRootView: View {
         }
         .tint(Color(red: 0.90, green: 0.64, blue: 0.26))
         .onAppear { model.refreshAll() }
+        .fullScreenCover(isPresented: $showGamePlay) {
+            MewPlayOverlayView()
+        }
     }
 
     private var overviewTab: some View {
@@ -200,13 +339,39 @@ struct MewRecompRootView: View {
                             .frame(height: 150).clipped()
                             .overlay(LinearGradient(colors: [.clear, .black.opacity(0.85)], startPoint: .top, endPoint: .bottom))
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("喵喵的结合 · 免 JIT 静态重编译版")
+                            Text("喵喵的结合 · 免 JIT 静态重编译版 v0.2")
                                 .font(.headline.weight(.bold)).foregroundStyle(.white)
-                            Text("ARM64 原生引擎底座 + MewAutoFix + 无 JIT x86_64 Mod 解释器")
+                            Text("零 JIT 预解码 x86_64 引擎 + 硬件 OpenGL ES 3.0 + MewAutoFix")
                                 .font(.caption2).foregroundStyle(.white.opacity(0.85))
                         }.padding(10)
                     }
                     .listRowInsets(EdgeInsets())
+                }
+
+                Section("启动游戏（iOS 16+ 完全免 JIT）") {
+                    Button {
+                        model.refreshAll()
+                        if model.exePresent {
+                            showGamePlay = true
+                        }
+                    } label: {
+                        HStack {
+                            Image(systemName: "play.fill")
+                            Text(model.exePresent ? "启动无 JIT 实机画面（OpenGL ES 3.0）" : "请先放入 Mewgenics.exe 与 resources.gpak")
+                                .fontWeight(.bold)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(model.exePresent ? Color(red: 0.85, green: 0.56, blue: 0.16) : .gray)
+                    .disabled(!model.exePresent)
+
+                    Text(model.exePresent
+                         ? "已检测到游戏资产（\(model.gpakStatus)）。点击上方按钮即可直接拉起硬件 OpenGL ES 3.0 画布并运行游戏，全程无需开启 JIT！操作：单指点击/拖动=鼠标左键，双指点击=右键，双指上下滑=缩放。"
+                         : "请把 Mewgenics.exe 和 resources.gpak 放到「文件 → 我的 iPhone → 喵喵的结合-重编译 → MewgenicsRecomp → game」，然后点下方刷新。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("刷新资产检测") { model.refreshAll() }
                 }
 
                 Section("已链接至本 ARM64 二进制的重编译表（0 JIT）") {
@@ -221,7 +386,7 @@ struct MewRecompRootView: View {
                     Button {
                         model.runSelftest()
                     } label: {
-                        Label("运行 ARM64 原生静态重编译 + x86_64 Mod 自检", systemImage: "play.circle.fill")
+                        Label("运行 ARM64 原生静态重编译 + x86_64 Mod 自检", systemImage: "checkmark.shield.fill")
                     }
                     if let passed = model.selftestPassed {
                         Label(passed ? "全部 5 项实机验证通过（无需 JIT）" : "验证发现异常",
@@ -232,13 +397,8 @@ struct MewRecompRootView: View {
                         .font(.system(.caption2, design: .monospaced))
                         .textSelection(.enabled)
                 }
-
-                Section("架构说明") {
-                    Text("本版为免 JIT 原生静态重编译技术版：已完整实现并原生编译 GPAK 挂载、GON/Shader 自动修复、RTTI/FH4 元数据表、无 JIT x86_64 DLL Mod 解释器、模糊 AOB 版本漂移重定位与崩溃哨兵。完整 28,437 个游戏逻辑函数的全量静态提升仍在持续工程化；如需立即可玩全内容，请使用配套的「喵喵的结合 Madeira 专用版」。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
             }
-            .navigationTitle("静态重编译核心")
+            .navigationTitle("喵喵的结合 · 免JIT")
         }
     }
 

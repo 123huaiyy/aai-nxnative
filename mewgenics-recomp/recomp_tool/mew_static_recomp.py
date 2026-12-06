@@ -1,4 +1,4 @@
-"""
+r"""
 Mewgenics Offline Static Recompiler Pipeline (recomp_tool/mew_static_recomp.py)
 Analyzes `E:\移植3\Mewgenics\Mewgenics\Mewgenics.exe` and emits compilable C11 artifacts:
   1. `runtime/generated/mew_hle_manifest.h` — 1,211 SDL3 + 91 FAudio + 456 Win32 IAT HLE seam table
