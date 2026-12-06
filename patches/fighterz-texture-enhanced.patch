@@ -3333,7 +3333,7 @@ index 38a2637..fdff409 100644
 +    return UIMenu(title: "金手指", subtitle: build.isEmpty ? nil : build, image: UIImage(systemName: "wand.and.stars"), children: rows)
  }
 diff --git a/dm/ios/Sources/Launcher.swift b/dm/ios/Sources/Launcher.swift
-index 513914b..beffaf8 100644
+index 513914b..44f7354 100644
 --- a/dm/ios/Sources/Launcher.swift
 +++ b/dm/ios/Sources/Launcher.swift
 @@ -1,8 +1,8 @@
@@ -4104,7 +4104,7 @@ index 513914b..beffaf8 100644
 -    if ProcessInfo.processInfo.environment["DM_LAUNCHER"] == "0" { fputs("launcher: off (DM_LAUNCHER=0)\n", stderr); model.apply(persist: false); return false }
 +    gameMenuModel = model
 +    if ProcessInfo.processInfo.environment["DM_LAUNCHER"] == "0" {
-+        fputs("launcher: off (DM_LAUNCHER=0)\n", stderr); model.applySaved(); return false
++        fputs("launcher: off (DM_LAUNCHER=0)\n", stderr); model.apply(persist: false); return false
 +    }
      let parent = Unmanaged<UIViewController>.fromOpaque(viewController).takeUnretainedValue()
      var host: UIViewController?
@@ -4129,10 +4129,10 @@ index 513914b..beffaf8 100644
      return true
  }
 diff --git a/dm/ios/Sources/LauncherRow.swift b/dm/ios/Sources/LauncherRow.swift
-index 4c67629..75f74ce 100644
+index 4c67629..3f19e35 100644
 --- a/dm/ios/Sources/LauncherRow.swift
 +++ b/dm/ios/Sources/LauncherRow.swift
-@@ -1,946 +1,61 @@
+@@ -1,97 +1,65 @@
 -// Shared Switch-style launcher UI components (card layout, Equatable setting rows, symbols, sliding choice,
 -// Advanced navigation list, LAN peers, Prewarm rows, Env file section, and NACP publisher reader).
 -// Used by both the Mac settings window (dm/mac/Launcher.swift) and the iOS launcher (dm/ios/Sources/Launcher.swift).
@@ -4158,7 +4158,10 @@ index 4c67629..75f74ce 100644
 -    }
 -    return n == size ? Data(out.prefix(size)) : nil
 -}
--
++struct SettingRow: View {
++    let s: Setting
++    @ObservedObject var m: LauncherModel
+ 
 -/// Reads the game's publisher from control.nacp (as dm/tools/nacp.py reads its name): the publisher beside the first language's name.
 -/// Checks $DM_APP_DM/control.nacp (iOS multi-program), Resources/dm/control.nacp (iOS), and Resources/control.nacp (Mac).
 -enum LauncherPublisher {
@@ -4175,8 +4178,19 @@ index 4c67629..75f74ce 100644
 -            if let s = read(from: url) { return s }
 -        }
 -        return nil
--    }
--
++    private var locked: Bool { m.fixed.contains(s.env) }
++    private var displayLabel: String { LauncherI18n.label(s.label) }
++    private var note: String {
++        let base = LauncherI18n.note(s.note)
++        guard locked else { return base }
++        return (base.isEmpty ? "" : base + " · ") + (m.fromLaunch.contains(s.env) ? "启动参数已锁定" : "已由 env.txt 锁定")
+     }
++    private var rangeValue: Binding<Double> {
++        Binding(get: { Double(m.values[s.env] ?? s.def) ?? s.max ?? 1 },
++                set: { m.values[s.env] = String(format: "%.2f", $0) })
++    }
++    private var percentage: String { m.rangeLabel(s, rangeValue.wrappedValue) }
+ 
 -    static func read(from url: URL) -> String? {
 -        guard let whole = try? Data(contentsOf: url), !whole.isEmpty else { return nil }
 -        var area = whole.prefix(0x3000)
@@ -4190,9 +4204,13 @@ index 4c67629..75f74ce 100644
 -            guard let s = String(bytes: p, encoding: .utf8), !s.isEmpty,
 -                  !s.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else { return nil }
 -            return s
--        }
++    private var settingLabel: some View {
++        VStack(alignment: .leading, spacing: 4) {
++            Text(displayLabel)
++            if !note.isEmpty { Text(note).font(.footnote).foregroundStyle(.secondary) }
+         }
 -        return nil
--    }
+     }
 -}
 -
 -/// The window/screen surfaces, as the Switch's home menu has them: boxes raised in white on a light grey ground,
@@ -4213,39 +4231,61 @@ index 4c67629..75f74ce 100644
 -struct Box<Rows: View>: View {
 -    var inset = true
 -    @ViewBuilder let rows: Rows
--
--    var body: some View {
+ 
+     var body: some View {
 -        VStack(spacing: 0) {
 -            Group(subviews: rows) { subviews in
 -                ForEach(Array(subviews.enumerated()), id: \.element.id) { i, row in
 -                    if i > 0 { Divider().padding(.horizontal, 10) }
 -                    row.padding(.horizontal, inset ? 10 : 0).padding(.vertical, inset ? 8 : 0).frame(minHeight: inset ? 40 : 0)
--                }
--            }
--        }
++        Group {
++            switch s.kind {
++            case "choice":
++                Picker(selection: m.binding(s)) {
++                    ForEach(s.options ?? [], id: \.[0]) { Text(LauncherI18n.option($0[1])).tag($0[0]) }
++                } label: {
++                    settingLabel
++                }
++                .pickerStyle(.menu)
++            case "range":
++                VStack(alignment: .leading, spacing: 8) {
++                    HStack {
++                        settingLabel
++                        Spacer()
++                        Text(percentage).monospacedDigit().foregroundStyle(.secondary)
++                    }
++                    Slider(value: rangeValue, in: (s.min ?? 0)...(s.max ?? 1), step: s.step ?? 0.05)
++                        .accessibilityLabel(displayLabel)
++                        .accessibilityValue(percentage)
++                }
++            default:
++                Toggle(isOn: Binding(get: { (m.values[s.env] ?? s.def) == s.onValue }, set: { m.values[s.env] = $0 ? s.onValue : s.offValue })) {
++                    settingLabel
+                 }
+             }
+         }
 -        .background(Surface.box, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
--    }
--}
--
++        .disabled(locked)
+     }
+ }
+ 
 -/// A row's label: its symbol in the first line, the lines beside it. The symbol takes the accent colour while the row's setting differs from its tested default.
--struct RowLabel<Lines: View>: View {
--    let icon: String
--    var changed = false
--    var changedHelp = ""
--    @ViewBuilder let lines: Lines
--
--    var body: some View {
--        HStack(alignment: .firstTextBaseline, spacing: 10) {
+ struct RowLabel<Lines: View>: View {
+     let icon: String
+     var changed = false
+@@ -100,7 +68,7 @@ struct RowLabel<Lines: View>: View {
+ 
+     var body: some View {
+         HStack(alignment: .firstTextBaseline, spacing: 10) {
 -            RowSymbol(name: icon).foregroundStyle(changed ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary)).frame(width: 20)
--                #if os(macOS)
--                .help(changed ? changedHelp : "")
--                #endif
--                .accessibilityLabel(changed ? changedHelp : "").accessibilityHidden(!changed)
--            VStack(alignment: .leading, spacing: 4) { lines }
--        }
--    }
--}
--
++            Image(systemName: icon).foregroundStyle(changed ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary)).frame(width: 20)
+                 #if os(macOS)
+                 .help(changed ? changedHelp : "")
+                 #endif
+@@ -110,249 +78,6 @@ struct RowLabel<Lines: View>: View {
+     }
+ }
+ 
 -/// The game's icon as a Switch home-menu tile: a square with subtle corner rounding and shadow, or a controller glyph when the app has no icon.
 -struct GameIcon: View {
 -    let art: Image?
@@ -4370,16 +4410,14 @@ index 4c67629..75f74ce 100644
 -/// A row fixed by an env file or by the launch environment says so, and its control is disabled; out-of-range or nonfinite locked overrides render verbatim safely.
 -/// The row is drawn from its own value, not from the model: it is Equatable, so a change of one setting redraws only that row.
 -struct SettingLine: View, Equatable {
-+struct SettingRow: View {
-     let s: Setting
+-    let s: Setting
 -    let value: String
 -    let options: [[String]]   // filtered through offeredOptions (iOS 60 Hz / Low Power Mode)
 -    let fixedBy: String?      // "Set at launch", "Set by an env file", or nil
 -    let handheld: Bool        // the chosen console mode, for the render scale's size in pixels
 -    let set: (String) -> Void
 -    @State private var held: Bool?   // kept from slider drag start until end so dragging across the default does not flash Reset
-+    @ObservedObject var m: LauncherModel
- 
+-
 -    init(_ s: Setting, _ m: LauncherModel) {
 -        self.s = s
 -        let v = m.values[s.env] ?? s.def
@@ -4388,21 +4426,11 @@ index 4c67629..75f74ce 100644
 -        fixedBy = m.fixed.contains(s.env) ? (m.fromLaunch.contains(s.env) ? "Set at launch" : "Set by an env file") : nil
 -        handheld = s.base != nil && m.handheld
 -        set = { [weak m] in m?.values[s.env] = $0 }
-+    private var locked: Bool { m.fixed.contains(s.env) }
-+    private var displayLabel: String { LauncherI18n.label(s.label) }
-+    private var note: String {
-+        let base = LauncherI18n.note(s.note)
-+        guard locked else { return base }
-+        return (base.isEmpty ? "" : base + " · ") + (m.fromLaunch.contains(s.env) ? "启动参数已锁定" : "已由 env.txt 锁定")
-     }
+-    }
 -    static func == (a: SettingLine, b: SettingLine) -> Bool {
 -        a.s.env == b.s.env && a.value == b.value && a.options == b.options && a.fixedBy == b.fixedBy && a.handheld == b.handheld
-+    private var rangeValue: Binding<Double> {
-+        Binding(get: { Double(m.values[s.env] ?? s.def) ?? s.max ?? 1 },
-+                set: { m.values[s.env] = String(format: "%.2f", $0) })
-     }
-+    private var percentage: String { m.rangeLabel(s, rangeValue.wrappedValue) }
- 
+-    }
+-
 -    private var differs: Bool { fixedBy == nil && !s.isDefault(value) }
 -    private var changed: Bool { held ?? differs }
 -    private var resets: Bool { s.kind == "range" || (s.kind == "choice" && options.count > 2) }
@@ -4424,14 +4452,10 @@ index 4c67629..75f74ce 100644
 -        case "choice": return options.first { $0[0] == s.def }?[1] ?? s.options?.first { $0[0] == s.def }?[1] ?? s.def
 -        case "range": return LauncherModel.rangeLabel(s, Double(s.def) ?? 0, handheld: handheld)
 -        default: return s.def == s.onValue ? "On" : "Off"
-+    private var settingLabel: some View {
-+        VStack(alignment: .leading, spacing: 4) {
-+            Text(displayLabel)
-+            if !note.isEmpty { Text(note).font(.footnote).foregroundStyle(.secondary) }
-         }
-     }
- 
-     var body: some View {
+-        }
+-    }
+-
+-    var body: some View {
 -        HStack(spacing: 12) {
 -            RowLabel(icon: Symbols.rows[s.env] ?? "gearshape", changed: changed, changedHelp: "Changed. Tested default: \(defaultLabel)") {
 -                HStack(spacing: 6) {
@@ -4471,16 +4495,9 @@ index 4c67629..75f74ce 100644
 -                #else
 -                Picker(s.label, selection: Binding(get: { value }, set: set)) {
 -                    ForEach(options, id: \.[0]) { Text($0[1]).tag($0[0]) }
-+        Group {
-+            switch s.kind {
-+            case "choice":
-+                Picker(selection: m.binding(s)) {
-+                    ForEach(s.options ?? [], id: \.[0]) { Text(LauncherI18n.option($0[1])).tag($0[0]) }
-+                } label: {
-+                    settingLabel
-                 }
+-                }
 -                .labelsHidden()
-                 .pickerStyle(.menu)
+-                .pickerStyle(.menu)
 -                .tint(.secondary)
 -                #endif
 -            }
@@ -4512,40 +4529,13 @@ index 4c67629..75f74ce 100644
 -}
 -
 -/// What a setting does, on demand: a small info button after its name.
--struct InfoButton: View {
--    let title, text: String
--    @State private var shown = false
--    @State private var over = false
--
--    static let reach: CGFloat = 4
--
--    var body: some View {
--        Button { shown.toggle() } label: {
--            Image(systemName: "info.circle").symbolVariant(shown ? .fill : .none)
--                .foregroundStyle(shown || over ? HierarchicalShapeStyle.primary : .secondary)
--                .padding(Self.reach).contentShape(.rect)
--        }
--        .buttonStyle(.plain)
--        #if os(macOS)
--        .background(InfoPopover(text: text, shown: $shown))
--        .padding(-Self.reach)
--        .onHover { over = $0 }
--        .animation(.easeOut(duration: 0.1), value: over)
--        .help(text)
--        #else
--        .padding(-Self.reach)
--        .popover(isPresented: $shown) {
--            Text(text)
--                .font(.callout)
--                .fixedSize(horizontal: false, vertical: true)
--                .frame(maxWidth: 280, alignment: .leading)
--                .padding(14)
--                .presentationCompactAdaptation(.popover)
--        }
--        #endif
--        .accessibilityLabel("About \(title)")
--    }
--}
+ struct InfoButton: View {
+     let title, text: String
+     @State private var shown = false
+@@ -387,560 +112,3 @@ struct InfoButton: View {
+         .accessibilityLabel("About \(title)")
+     }
+ }
 -
 -#if os(macOS)
 -/// The Mac info button's popover: an NSPopover of a wrapping label, with a short fade in and out (honouring Reduce Motion).
@@ -4960,17 +4950,8 @@ index 4c67629..75f74ce 100644
 -                        status = "No online prewarm list for this game yet."
 -                    case .failed(let message):
 -                        status = "Update failed: \(message)"
-+            case "range":
-+                VStack(alignment: .leading, spacing: 8) {
-+                    HStack {
-+                        settingLabel
-+                        Spacer()
-+                        Text(percentage).monospacedDigit().foregroundStyle(.secondary)
-                     }
-+                    Slider(value: rangeValue, in: (s.min ?? 0)...(s.max ?? 1), step: s.step ?? 0.05)
-+                        .accessibilityLabel(displayLabel)
-+                        .accessibilityValue(percentage)
-                 }
+-                    }
+-                }
 -            }
 -            .disabled(updating)
 -        }
@@ -5097,11 +5078,8 @@ index 4c67629..75f74ce 100644
 -                    }
 -                    .font(.footnote)
 -                    .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, i == files.count - 1 ? 0 : 12)
-+            default:
-+                Toggle(isOn: Binding(get: { (m.values[s.env] ?? s.def) == s.onValue }, set: { m.values[s.env] = $0 ? s.onValue : s.offValue })) {
-+                    settingLabel
-                 }
-             }
+-                }
+-            }
 -            Button("Reset to Tested Defaults") { m.reset() }
 -                #if os(macOS)
 -                .controlSize(.small)
@@ -5111,11 +5089,10 @@ index 4c67629..75f74ce 100644
 -                #endif
 -                .disabled(!m.changed)
 -                .frame(maxWidth: .infinity).padding(.top, 20)
-         }
+-        }
 -        .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 20)
-+        .disabled(locked)
-     }
- }
+-    }
+-}
 diff --git a/dm/ios/Sources/front_ios.m b/dm/ios/Sources/front_ios.m
 index 379f9af..0b8ce05 100644
 --- a/dm/ios/Sources/front_ios.m
