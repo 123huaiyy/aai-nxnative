@@ -19,20 +19,20 @@
 
 /* ---------- Fast Inline Guest Memory Access ---------- */
 static inline bool g_read(MewVm *vm, uint64_t va, void *dst, size_t n) {
-    uint64_t p = va >> MEW_VM_PAGE_SHIFT;
+    uint8_t *pg = mew_vm_get_page(vm, va >> MEW_VM_PAGE_SHIFT);
     size_t off = (size_t)(va & MEW_VM_PAGE_MASK);
-    if (__builtin_expect(p < MEW_VM_PAGE_COUNT && vm->pages[p] != NULL && off + n <= MEW_VM_PAGE_SIZE, 1)) {
-        memcpy(dst, vm->pages[p] + off, n);
+    if (__builtin_expect(pg != NULL && off + n <= MEW_VM_PAGE_SIZE, 1)) {
+        memcpy(dst, pg + off, n);
         return true;
     }
     return mew_vm_read(vm, va, dst, n);
 }
 
 static inline bool g_write(MewVm *vm, uint64_t va, const void *src, size_t n) {
-    uint64_t p = va >> MEW_VM_PAGE_SHIFT;
+    uint8_t *pg = mew_vm_get_page(vm, va >> MEW_VM_PAGE_SHIFT);
     size_t off = (size_t)(va & MEW_VM_PAGE_MASK);
-    if (__builtin_expect(p < MEW_VM_PAGE_COUNT && vm->pages[p] != NULL && off + n <= MEW_VM_PAGE_SIZE, 1)) {
-        memcpy(vm->pages[p] + off, src, n);
+    if (__builtin_expect(pg != NULL && off + n <= MEW_VM_PAGE_SIZE, 1)) {
+        memcpy(pg + off, src, n);
         return true;
     }
     return mew_vm_write(vm, va, src, n);
@@ -384,7 +384,8 @@ static void exec_pcmpstr(MewCpu *c, const MewXmm *a, const MewXmm *b, uint8_t im
 /* ---------- Pre-Decoded Instruction Cache Lookup ---------- */
 static inline const MewDecInsn *fetch_decode(MewVm *vm, MewCpu *c, uint64_t rip) {
     uint64_t p = rip >> MEW_VM_PAGE_SHIFT;
-    if (__builtin_expect(p >= MEW_VM_PAGE_COUNT || !vm->pages[p], 0)) {
+    uint8_t *pg = mew_vm_get_page(vm, p);
+    if (__builtin_expect(!pg, 0)) {
         uint64_t ret_va = 0;
         g_read(vm, c->gpr[MEW_RSP], &ret_va, 8);
         c->fault_code = MEW_RUN_MEM_FAULT;
@@ -393,15 +394,24 @@ static inline const MewDecInsn *fetch_decode(MewVm *vm, MewCpu *c, uint64_t rip)
                  (unsigned long long)rip, (unsigned long long)ret_va, (unsigned long long)c->gpr[MEW_RSP]);
         return NULL;
     }
-    MewDecPage *dp = vm->dec_pages[p];
+    MewDecPage *dp = mew_vm_get_dec_page(vm, p);
     if (__builtin_expect(!dp, 0)) {
         mew_vm_lock(vm);
-        dp = vm->dec_pages[p];
-        if (!dp) {
-            dp = (MewDecPage *)calloc(1, sizeof(MewDecPage));
-            if (dp) {
-                dp->slots = (MewDecInsn *)calloc(MEW_VM_PAGE_SIZE, sizeof(MewDecInsn));
-                vm->dec_pages[p] = dp;
+        uint64_t l1 = p >> MEW_VM_L2_BITS;
+        uint64_t l2 = p & MEW_VM_L2_MASK;
+        MewDecL2 *dt = vm->l1_dec[l1];
+        if (!dt) {
+            dt = (MewDecL2 *)calloc(1, sizeof(MewDecL2));
+            if (dt) __atomic_store_n(&vm->l1_dec[l1], dt, __ATOMIC_RELEASE);
+        }
+        if (dt) {
+            dp = dt->dec[l2];
+            if (!dp) {
+                dp = (MewDecPage *)calloc(1, sizeof(MewDecPage));
+                if (dp) {
+                    dp->slots = (MewDecInsn *)calloc(MEW_VM_PAGE_SIZE, sizeof(MewDecInsn));
+                    __atomic_store_n(&dt->dec[l2], dp, __ATOMIC_RELEASE);
+                }
             }
         }
         mew_vm_unlock(vm);
@@ -409,12 +419,12 @@ static inline const MewDecInsn *fetch_decode(MewVm *vm, MewCpu *c, uint64_t rip)
     }
     size_t off = (size_t)(rip & MEW_VM_PAGE_MASK);
     MewDecInsn *slot = &dp->slots[off];
-    if (__builtin_expect(slot->len != 0, 1)) return slot;
+    if (__builtin_expect(__atomic_load_n(&slot->len, __ATOMIC_ACQUIRE) != 0, 1)) return slot;
 
     uint8_t bytes[16];
     size_t avail = MEW_VM_PAGE_SIZE - off;
     if (avail >= 15) {
-        memcpy(bytes, vm->pages[p] + off, 15);
+        memcpy(bytes, pg + off, 15);
         avail = 15;
     } else {
         size_t i = 0;
@@ -432,7 +442,14 @@ static inline const MewDecInsn *fetch_decode(MewVm *vm, MewCpu *c, uint64_t rip)
                  (unsigned long long)rip, bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]);
         return NULL;
     }
-    *slot = tmp;
+    mew_vm_lock(vm);
+    if (__atomic_load_n(&slot->len, __ATOMIC_RELAXED) == 0) {
+        uint8_t slen = tmp.len;
+        tmp.len = 0;
+        *slot = tmp;
+        __atomic_store_n(&slot->len, slen, __ATOMIC_RELEASE);
+    }
+    mew_vm_unlock(vm);
     return slot;
 }
 
@@ -755,11 +772,11 @@ int mew_x64_run(MewVm *vm, MewCpu *c, uint64_t max_insns) {
                 if (ins->flags & MDEC_HAS_MEM) {
                     /* x86_64 XCHG with memory operand ALWAYS asserts implicit LOCK! */
                     ea = calc_ea(c, ins, next_rip);
-                    uint64_t p = ea >> MEW_VM_PAGE_SHIFT;
+                    uint8_t *pg = mew_vm_get_page(vm, ea >> MEW_VM_PAGE_SHIFT);
                     size_t off = (size_t)(ea & MEW_VM_PAGE_MASK);
                     b = read_gpr(c, ins->reg, sz);
-                    if (__builtin_expect(p < MEW_VM_PAGE_COUNT && vm->pages[p] != NULL && off + sz <= MEW_VM_PAGE_SIZE, 1)) {
-                        uint8_t *hp = vm->pages[p] + off;
+                    if (__builtin_expect(pg != NULL && off + sz <= MEW_VM_PAGE_SIZE, 1)) {
+                        uint8_t *hp = pg + off;
                         if (sz == 1) a = __atomic_exchange_n((uint8_t *)hp, (uint8_t)b, __ATOMIC_SEQ_CST);
                         else if (sz == 2 && !(off & 1)) a = __atomic_exchange_n((uint16_t *)hp, (uint16_t)b, __ATOMIC_SEQ_CST);
                         else if (sz == 4 && !(off & 3)) a = __atomic_exchange_n((uint32_t *)hp, (uint32_t)b, __ATOMIC_SEQ_CST);

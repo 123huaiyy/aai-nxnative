@@ -419,6 +419,217 @@ static size_t str_replace_all(const char *src, const char *needle, const char *r
     return w;
 }
 
+static bool is_ident_ch(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+/* Token-aware GLSL 150 -> strict GLSL ES 3.00 cleanup pass:
+ *  1) Strips illegal 'f'/'F' float suffixes (e.g. 1.0f -> 1.0)
+ *  2) Wraps textureSize(...) with vec2(...) or float(...) whenever used in float/vec2 expressions
+ *  3) Promotes integer literals in float expressions (e.g. "* 2" -> "* 2.0", "1-" -> "1.0-",
+ *     "float x = 0;" -> "float x = 0.0;", "== 0" / "> 0" / ">= 1" on float lines) while
+ *     preserving int/ivec declarations, array indices, for-loops, and texelFetch/textureSize args. */
+static void es300_rewrite_pass(const char *src, char *dst, size_t cap) {
+    size_t w = 0;
+    const char *p = src;
+    bool in_blk_comment = false;
+
+    while (*p && w + 32 < cap) {
+        const char *nl = strchr(p, '\n');
+        size_t llen = nl ? (size_t)(nl - p + 1) : strlen(p);
+        /* Copy line into scratch for analysis */
+        char line[2048];
+        size_t clen = llen < sizeof(line) - 1 ? llen : sizeof(line) - 1;
+        memcpy(line, p, clen);
+        line[clen] = '\0';
+        p += llen;
+
+        /* Preserve preprocessor directives verbatim */
+        const char *trim = line;
+        while (*trim == ' ' || *trim == '\t') trim++;
+        if (*trim == '#') {
+            if (w + clen < cap) { memcpy(dst + w, line, clen); w += clen; }
+            continue;
+        }
+
+        /* Determine if this line declares or manipulates integer-only types */
+        bool is_int_decl = (strncmp(trim, "int ", 4) == 0 || strncmp(trim, "uint ", 5) == 0 ||
+                            strncmp(trim, "ivec", 4) == 0 || strncmp(trim, "uvec", 4) == 0 ||
+                            strncmp(trim, "const int ", 10) == 0 || strncmp(trim, "for(", 4) == 0 ||
+                            strncmp(trim, "for (", 5) == 0 || strstr(trim, "uniform int ") != NULL ||
+                            strstr(trim, "uniform ivec") != NULL || strstr(trim, "in int ") != NULL ||
+                            strstr(trim, "out int ") != NULL || strstr(trim, "flat ") != NULL ||
+                            strstr(trim, "gl_VertexID") != NULL || strstr(trim, "index_base") != NULL ||
+                            strstr(trim, "texelFetch(") != NULL || strstr(trim, "ivec2(0") != NULL ||
+                            strstr(trim, "clamp(dist,") != NULL);
+        bool keep_ivec_texsz = (strncmp(trim, "ivec2 ", 6) == 0 || strncmp(trim, "ivec3 ", 6) == 0) &&
+                               (strstr(trim, "= textureSize(") != NULL || strstr(trim, "=textureSize(") != NULL);
+
+        /* Pass A: scan line character by character */
+        size_t i = 0;
+        int bracket_depth = 0;
+        int int_call_depth = 0; /* >0 inside textureSize(...), ivec2(...), int(...), etc. */
+        int int_call_stack[16];
+        int paren_depth = 0;
+        bool in_line_comment = false;
+
+        while (i < clen && w + 32 < cap) {
+            if (in_blk_comment) {
+                if (line[i] == '*' && i + 1 < clen && line[i + 1] == '/') {
+                    dst[w++] = '*'; dst[w++] = '/'; i += 2; in_blk_comment = false;
+                } else {
+                    dst[w++] = line[i++];
+                }
+                continue;
+            }
+            if (in_line_comment) {
+                dst[w++] = line[i++];
+                continue;
+            }
+            if (line[i] == '/' && i + 1 < clen && line[i + 1] == '/') {
+                in_line_comment = true;
+                dst[w++] = line[i++]; dst[w++] = line[i++];
+                continue;
+            }
+            if (line[i] == '/' && i + 1 < clen && line[i + 1] == '*') {
+                in_blk_comment = true;
+                dst[w++] = line[i++]; dst[w++] = line[i++];
+                continue;
+            }
+
+            /* Wrap textureSize(...) in vec2(...) or float(...) when not assigned directly to ivec2 */
+            if (!keep_ivec_texsz && strncmp(line + i, "textureSize(", 12) == 0 &&
+                (i == 0 || !is_ident_ch(line[i - 1]))) {
+                /* Find matching ')' */
+                size_t j = i + 12;
+                int pd = 1;
+                while (j < clen && pd > 0) {
+                    if (line[j] == '(') pd++;
+                    else if (line[j] == ')') pd--;
+                    j++;
+                }
+                /* Check for .x/.y/.z/.xy swizzle right after ')' */
+                size_t sw_end = j;
+                int sw_len = 0;
+                if (j < clen && line[j] == '.') {
+                    sw_end = j + 1;
+                    while (sw_end < clen && (line[sw_end] == 'x' || line[sw_end] == 'y' || line[sw_end] == 'z' || line[sw_end] == 'w')) {
+                        sw_end++; sw_len++;
+                    }
+                }
+                const char *wrap = (sw_len == 1) ? "float(" : (sw_len == 3 ? "vec3(" : "vec2(");
+                size_t wlen = strlen(wrap);
+                size_t body_len = sw_end - i;
+                if (w + wlen + body_len + 2 < cap) {
+                    memcpy(dst + w, wrap, wlen); w += wlen;
+                    memcpy(dst + w, line + i, body_len); w += body_len;
+                    dst[w++] = ')';
+                }
+                i = sw_end;
+                continue;
+            }
+
+            if (line[i] == '[') { bracket_depth++; dst[w++] = line[i++]; continue; }
+            if (line[i] == ']') { if (bracket_depth > 0) bracket_depth--; dst[w++] = line[i++]; continue; }
+
+            if (line[i] == '(') {
+                /* Check if call name right before '(' expects int arguments */
+                bool is_int_fn = false;
+                size_t k = i;
+                while (k > 0 && (line[k - 1] == ' ' || line[k - 1] == '\t')) k--;
+                size_t id_end = k;
+                while (k > 0 && is_ident_ch(line[k - 1])) k--;
+                size_t id_len = id_end - k;
+                if ((id_len == 5 && (strncmp(line + k, "ivec2", 5) == 0 || strncmp(line + k, "ivec3", 5) == 0 || strncmp(line + k, "ivec4", 5) == 0)) ||
+                    (id_len == 10 && strncmp(line + k, "texelFetch", 10) == 0) ||
+                    (id_len == 11 && strncmp(line + k, "textureSize", 11) == 0) ||
+                    (id_len == 14 && strncmp(line + k, "mew_tbuf_fetch", 14) == 0)) {
+                    is_int_fn = true;
+                }
+                if (paren_depth < 16) int_call_stack[paren_depth] = is_int_fn ? 1 : 0;
+                if (is_int_fn) int_call_depth++;
+                paren_depth++;
+                dst[w++] = line[i++];
+                continue;
+            }
+            if (line[i] == ')') {
+                if (paren_depth > 0) {
+                    paren_depth--;
+                    if (paren_depth < 16 && int_call_stack[paren_depth] && int_call_depth > 0) int_call_depth--;
+                }
+                dst[w++] = line[i++];
+                continue;
+            }
+
+            /* Number literal handling: strip 'f' suffix; promote bare ints on float expressions */
+            if (line[i] >= '0' && line[i] <= '9' && (i == 0 || (!is_ident_ch(line[i - 1]) && line[i - 1] != '.'))) {
+                size_t j = i;
+                bool is_float = false;
+                if (line[j] == '0' && j + 1 < clen && (line[j + 1] == 'x' || line[j + 1] == 'X')) {
+                    /* Hex integer: keep verbatim */
+                    while (j < clen && is_ident_ch(line[j])) j++;
+                    memcpy(dst + w, line + i, j - i); w += j - i;
+                    i = j;
+                    continue;
+                }
+                while (j < clen && line[j] >= '0' && line[j] <= '9') j++;
+                if (j < clen && line[j] == '.') {
+                    is_float = true;
+                    j++;
+                    while (j < clen && line[j] >= '0' && line[j] <= '9') j++;
+                }
+                if (j < clen && (line[j] == 'e' || line[j] == 'E')) {
+                    is_float = true;
+                    j++;
+                    if (j < clen && (line[j] == '+' || line[j] == '-')) j++;
+                    while (j < clen && line[j] >= '0' && line[j] <= '9') j++;
+                }
+                size_t num_end = j;
+                /* Strip illegal GLSL ES 3.00 'f'/'F' suffix */
+                if (j < clen && (line[j] == 'f' || line[j] == 'F') && (j + 1 >= clen || !is_ident_ch(line[j + 1]))) {
+                    j++;
+                }
+                memcpy(dst + w, line + i, num_end - i);
+                w += num_end - i;
+
+                /* Promote bare integer literal to float literal (append ".0") when clearly in float context */
+                if (!is_float && !is_int_decl && bracket_depth == 0 && int_call_depth == 0) {
+                    /* Check adjacent non-space characters */
+                    size_t pl = i;
+                    while (pl > 0 && (line[pl - 1] == ' ' || line[pl - 1] == '\t')) pl--;
+                    char prev_c = (pl > 0) ? line[pl - 1] : 0;
+                    size_t nl2 = j;
+                    while (nl2 < clen && (line[nl2] == ' ' || line[nl2] == '\t')) nl2++;
+                    char next_c = (nl2 < clen) ? line[nl2] : 0;
+
+                    bool is_eq_op = (prev_c == '=' && pl >= 2 && (line[pl - 2] == '=' || line[pl - 2] == '!'));
+                    bool promote = false;
+                    /* Operators with float values: * / + - = > < (but NOT == or != used on int!) */
+                    if (prev_c == '*' || prev_c == '/' || prev_c == '+' || prev_c == '-' ||
+                        (prev_c == '=' && !is_eq_op) || prev_c == '<' || prev_c == '>' ||
+                        next_c == '*' || next_c == '/' || next_c == '+' || next_c == '-') {
+                        promote = true;
+                    }
+                    /* Function args like frmod(x, 3), mix(1, ...), clamp(x, 0, 1) */
+                    if ((prev_c == ',' || prev_c == '(') && (next_c == ',' || next_c == ')')) {
+                        promote = true;
+                    }
+                    /* Don't promote inside `int(...)` or `uint(...)` cast? Actually `int(1.0)` IS valid in ES 3.00! */
+                    if (promote && w + 2 < cap) {
+                        dst[w++] = '.';
+                        dst[w++] = '0';
+                    }
+                }
+                i = j;
+                continue;
+            }
+
+            dst[w++] = line[i++];
+        }
+    }
+    dst[w] = '\0';
+}
+
 size_t mew_autofix_transpile_shader_es300(const char *glsl150_src, const char *std_in_src,
                                           bool is_vertex, char *out_buf, size_t out_cap, bool *out_compatible) {
     if (out_compatible) *out_compatible = true;
@@ -446,7 +657,7 @@ size_t mew_autofix_transpile_shader_es300(const char *glsl150_src, const char *s
                        : "#define COMPILING_VERTEX_PROGRAM 0\n#define COMPILING_FRAGMENT_PROGRAM 1\n#define MATRICES_AS_ATTRIBS 0\n"));
 
     /* Copy body while stripping #version and expanding #include if std_in_src provided */
-    size_t tmp_cap = strlen(glsl150_src) + (std_in_src ? strlen(std_in_src) : 0) + 4096;
+    size_t tmp_cap = strlen(glsl150_src) * 2 + (std_in_src ? strlen(std_in_src) : 0) + 16384;
     char *b1 = (char *)calloc(1, tmp_cap);
     char *b2 = (char *)calloc(1, tmp_cap);
     if (!b1 || !b2) { free(b1); free(b2); return w; }
@@ -468,28 +679,40 @@ size_t mew_autofix_transpile_shader_es300(const char *glsl150_src, const char *s
     }
     b1[bw] = '\0';
 
-    /* Apply strict GLSL 150 -> GLSL ES 3.00 compatibility fixes (TBO + int->float promotions) */
+    /* Step 1: Targeted ivec2/int variable casts that strict GLSL ES 3.00 rejects */
     const char *pairs[][2] = {
         { "uniform samplerBuffer ", "uniform highp sampler2D " },
         { "texelFetch(bitmap_atlas_info,", "mew_tbuf_fetch(bitmap_atlas_info," },
-        { "v.texcoord.z >= 0", "v.texcoord.z >= 0.0" },
-        { "clamp(miplevel, 0,", "clamp(miplevel, 0.0," },
-        { "float bitmap_fill_toggle = 0;", "float bitmap_fill_toggle = 0.0;" },
-        { "bitmap_fill_toggle = 1;", "bitmap_fill_toggle = 1.0;" },
-        { "/ textureSize(gradient_atlas, 0).y", "/ float(textureSize(gradient_atlas, 0).y)" },
-        { "vec2 texsize = textureSize(bitmap_atlas, 0).xy;", "vec2 texsize = vec2(textureSize(bitmap_atlas, 0).xy);" },
-        { "vec2 texsize = textureSize(", "vec2 texsize = vec2(textureSize(" },
+        { "mouse_coord + ivec2(", "mouse_coord + vec2(" },
+        { "v.texcoord * cursor_size", "v.texcoord * vec2(cursor_size)" },
+        { "ivec2(size*screencoord)", "ivec2(vec2(size)*screencoord)" },
+        { "ivec2((noisev.rg - .5) * 3.0) / gscale", "vec2(ivec2((noisev.rg - .5) * 3.0)) / gscale" },
+        { "return vec2(dist / 255.0);", "return vec2(dist) / 255.0;" },
+        { "ivec2(encoded * 255)", "ivec2(encoded * 255.0)" },
+        { "ivec2(hash21(timers.x)*1024)", "ivec2(hash21(timers.x)*1024.0)" },
+        { "ivec2(hash21(timers.y)*1024)", "ivec2(hash21(timers.y)*1024.0)" },
+        { "ivec2(hash21(timers.z)*1024)", "ivec2(hash21(timers.z)*1024.0)" },
+        { "ivec2(hash21(timers.w)*1024)", "ivec2(hash21(timers.w)*1024.0)" },
+        { "int(hash12(vec2(vsnap))*4)", "int(hash12(vec2(vsnap))*4.0)" },
+        { "(1-(xrange.x - ixr.x)), xrange.y - (ixr.y - 1)", "(1.0-(xrange.x - float(ixr.x))), xrange.y - (float(ixr.y) - 1.0)" },
+        { "(1-(yrange.x - iyr.x)), yrange.y - (iyr.y - 1)", "(1.0-(yrange.x - float(iyr.x))), yrange.y - (float(iyr.y) - 1.0)" },
+        { "exp(C*x*x)", "exp(C*float(x)*float(x))" },
+        { "exp(C*(x+1)*(x+1))", "exp(C*(float(x)+1.0)*(float(x)+1.0))" },
+        { "(x+samp_offset)", "(float(x)+samp_offset)" },
+        { "sqrt(dot(v, v))", "sqrt(dot(vec2(v), vec2(v)))" },
         { "gl_FragColor", "frag_color" },
     };
     char *cur = b1, *nxt = b2;
     for (size_t i = 0; i < sizeof(pairs)/sizeof(pairs[0]); ++i) {
         if (strstr(cur, pairs[i][0])) {
-            /* Special case: avoid double-wrapping vec2(vec2( */
-            if (i == 8 && strstr(cur, "vec2(textureSize(")) continue;
             str_replace_all(cur, pairs[i][0], pairs[i][1], nxt, tmp_cap);
             char *t = cur; cur = nxt; nxt = t;
         }
     }
+
+    /* Step 2: General token-aware GLSL 150 -> ES 3.00 rewrite pass */
+    es300_rewrite_pass(cur, nxt, tmp_cap);
+    cur = nxt;
 
     size_t clen = strlen(cur);
     if (w + clen + 64 < out_cap) {

@@ -45,19 +45,21 @@ static LRESULT CALLBACK win_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 static bool host_create_window(void *ctx, const char *title, int w, int h, int *ow, int *oh) {
+    (void)w; (void)h;
     WinHost *wh = (WinHost *)ctx;
-    wh->w = w; wh->h = h;
-    if (ow) *ow = w; if (oh) *oh = h;
+    /* Use exact 1280x720 borderless client area (matches iOS full-screen canvas behavior!) */
+    wh->w = 1280; wh->h = 720;
+    if (ow) *ow = wh->w; if (oh) *oh = wh->h;
     WNDCLASSA wc; memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc = win_proc;
     wc.hInstance = GetModuleHandleA(NULL);
     wc.lpszClassName = "MewZeroJitWin";
     wc.style = CS_OWNDC;
     RegisterClassA(&wc);
-    DWORD style = WS_OVERLAPPEDWINDOW;
+    DWORD style = WS_POPUP;
     if (!wh->headless) style |= WS_VISIBLE;
     wh->hwnd = CreateWindowA(wc.lpszClassName, title ? title : "Mewgenics Zero-JIT", style,
-                             CW_USEDEFAULT, CW_USEDEFAULT, w, h, NULL, NULL, wc.hInstance, NULL);
+                             0, 0, wh->w, wh->h, NULL, NULL, wc.hInstance, NULL);
     SetWindowLongPtrA(wh->hwnd, GWLP_USERDATA, (LONG_PTR)wh);
     wh->hdc = GetDC(wh->hwnd);
     return wh->hwnd != NULL;
@@ -81,40 +83,73 @@ static bool host_create_gl_context(void *ctx) {
 
 static void host_swap_buffers(void *ctx) {
     WinHost *wh = (WinHost *)ctx;
-    if (wh->hdc) SwapBuffers(wh->hdc);
+    static uint64_t post_load_frames = 0;
     if (wh->headless && wh->vm) {
         static uint64_t prev_draws = 0;
-        static uint64_t post_load_frames = 0;
         uint64_t frame_draws = wh->vm->draw_call_count - prev_draws;
         prev_draws = wh->vm->draw_call_count;
         /* Detect transition from 6-draw loader screen to full Title Screen! */
-        if (frame_draws > 15) post_load_frames++;
-        bool save = (wh->vm->frame_count == 30 || post_load_frames == 2 || post_load_frames == 10 || post_load_frames == 25);
-        if (save) {
-            int w = wh->vm->win_w, h = wh->vm->win_h;
+        if (wh->vm->frame_count > 100 && (frame_draws > 10 || (frame_draws > 0 && frame_draws != 6))) post_load_frames++;
+        /* Send a gentle click/Space at post_load_frames == 180 & 300 in case of intro splash screen */
+        if (post_load_frames == 180 || post_load_frames == 300) {
+            mew_sdl_push_key(wh->vm, 44, ' ', true);
+            mew_sdl_push_key(wh->vm, 44, ' ', false);
+            mew_sdl_push_mouse_button(wh->vm, 1, true, 640.0f, 360.0f);
+            mew_sdl_push_mouse_button(wh->vm, 1, false, 640.0f, 360.0f);
+        }
+        /* Auto-probe backbuffer every 15 post-load frames; capture immediately when Title Screen fades in! */
+        static bool live_captured = false;
+        static uint64_t live_capture_at = 0;
+        bool probe = (post_load_frames >= 15 && (post_load_frames % 15) == 0);
+        bool save = (wh->vm->frame_count == 30 || post_load_frames == 5 || post_load_frames == 45 || post_load_frames == 120 || post_load_frames == 250 || (live_captured && post_load_frames == live_capture_at + 45));
+        if (save || (probe && !live_captured)) {
+            /* ReadPixels BEFORE SwapBuffers so we capture the actual rendered backbuffer! */
+            typedef void (APIENTRY *PFN_glBindFramebuffer)(GLenum, GLuint);
+            PFN_glBindFramebuffer pBindFB = (PFN_glBindFramebuffer)wglGetProcAddress("glBindFramebuffer");
+            GLint cur_fb = 0, vp[4] = {0};
+            glGetIntegerv(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &cur_fb);
+            glGetIntegerv(GL_VIEWPORT, vp);
+            if (pBindFB && cur_fb != 0) pBindFB(0x8CA8 /* GL_READ_FRAMEBUFFER */, 0);
+            glReadBuffer(GL_BACK);
+            int w = wh->w, h = wh->h;
             if (w > 0 && h > 0 && w <= 4096 && h <= 4096) {
                 unsigned char *pix = (unsigned char *)malloc((size_t)w * (size_t)h * 3);
                 if (pix) {
                     glPixelStorei(GL_PACK_ALIGNMENT, 1);
                     glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, pix);
-                    char fn[256];
-                    snprintf(fn, sizeof(fn), "C:\\Windows\\Temp\\mew_recomp_title_%llu_%llu.ppm",
-                             (unsigned long long)wh->vm->frame_count, (unsigned long long)frame_draws);
-                    FILE *f = fopen(fn, "wb");
-                    if (f) {
-                        fprintf(f, "P6\n%d %d\n255\n", w, h);
-                        for (int y = h - 1; y >= 0; --y) fwrite(pix + (size_t)y * (size_t)w * 3, 1, (size_t)w * 3, f);
-                        fclose(f);
-                        printf("[runner] Saved frame #%llu (draws=%llu) to %s (%dx%d)\n",
-                               (unsigned long long)wh->vm->frame_count, (unsigned long long)frame_draws, fn, w, h);
-                        fflush(stdout);
+                    unsigned maxv = 0;
+                    for (size_t k = 0; k < (size_t)w * (size_t)h * 3; k += 17) if (pix[k] > maxv) maxv = pix[k];
+                    if (!live_captured && post_load_frames >= 15 && maxv > 20) {
+                        live_captured = true;
+                        live_capture_at = post_load_frames;
+                        save = true;
+                    }
+                    if (save) {
+                        char fn[256];
+                        snprintf(fn, sizeof(fn), "C:\\Windows\\Temp\\mew_recomp_title_%llu_%llu.ppm",
+                                 (unsigned long long)wh->vm->frame_count, (unsigned long long)frame_draws);
+                        FILE *f = fopen(fn, "wb");
+                        if (f) {
+                            fprintf(f, "P6\n%d %d\n255\n", w, h);
+                            for (int y = h - 1; y >= 0; --y) fwrite(pix + (size_t)y * (size_t)w * 3, 1, (size_t)w * 3, f);
+                            fclose(f);
+                            printf("[runner] Saved frame #%llu (draws=%llu, post=%llu, fbo=%d, vp=%d,%d,%d,%d, maxRGB=%u, err=0x%x) to %s\n",
+                                   (unsigned long long)wh->vm->frame_count, (unsigned long long)frame_draws,
+                                   (unsigned long long)post_load_frames, (int)cur_fb, vp[0], vp[1], vp[2], vp[3],
+                                   maxv, (unsigned)glGetError(), fn);
+                            fflush(stdout);
+                        }
                     }
                     free(pix);
                 }
             }
+            if (pBindFB && cur_fb != 0) pBindFB(0x8CA8, (GLuint)cur_fb);
         }
+    }
+    if (wh->hdc) SwapBuffers(wh->hdc);
+    if (wh->headless && wh->vm) {
         Sleep(16); /* Pace main loop at 60Hz so worker threads get full CPU cores! */
-        if (post_load_frames >= 26 || wh->vm->frame_count >= 12000) wh->vm->quit_requested = true;
+        if (post_load_frames >= 600 || wh->vm->frame_count >= 14000) wh->vm->quit_requested = true;
     }
 }
 
@@ -151,9 +186,11 @@ static DWORD WINAPI watchdog_thread(LPVOID arg) {
     while (!w->vm->quit_requested) {
         Sleep(10000);
         if (w->vm->quit_requested) break;
-        printf("[watchdog] main RIP=0x%llx insns=%llu frames=%llu draws=%llu\n",
+        printf("[watchdog] main RIP=0x%llx insns=%llu frames=%llu draws=%llu ram=%llu/%llu MB\n",
                (unsigned long long)w->cpu->rip, (unsigned long long)w->cpu->insn_count,
-               (unsigned long long)w->vm->frame_count, (unsigned long long)w->vm->draw_call_count);
+               (unsigned long long)w->vm->frame_count, (unsigned long long)w->vm->draw_call_count,
+               (unsigned long long)(w->vm->committed_pages * 64ULL / 1024ULL),
+               (unsigned long long)(w->vm->peak_committed_pages * 64ULL / 1024ULL));
         fflush(stdout);
     }
     return 0;
@@ -182,6 +219,18 @@ int main(int argc, char **argv) {
     GetTempPathA(sizeof(tpath), tpath);
     snprintf(vm->pref_dir, sizeof(vm->pref_dir), "%smew_recomp_pref", tpath);
     CreateDirectoryA(vm->pref_dir, NULL);
+    /* Pre-seed mobile-safe settings.txt (antialias 0 + texture_compression false) matching iOS! */
+    {
+        char udir[512], spath[560];
+        snprintf(udir, sizeof(udir), "%s\\76561198000068606", vm->pref_dir);
+        CreateDirectoryA(udir, NULL);
+        snprintf(spath, sizeof(spath), "%s\\settings.txt", udir);
+        FILE *sf = fopen(spath, "wb");
+        if (sf) {
+            fprintf(sf, "antialias 0\ncurrent_language zh-CN\nscreen_mode borderless\ntexture_atlas_size 2048\ntexture_compression false\nvsync true\n");
+            fclose(sf);
+        }
+    }
 
     vm->host.create_window = host_create_window;
     vm->host.create_gl_context = host_create_gl_context;
@@ -209,10 +258,12 @@ int main(int argc, char **argv) {
     fflush(stdout);
 
     int rc = mew_x64_run(vm, &cpu, max_insns);
-    printf("[runner] Stopped: rc=%d insns=%llu RIP=0x%llx RSP=0x%llx frames=%llu draws=%llu\n",
+    printf("[runner] Stopped: rc=%d insns=%llu RIP=0x%llx RSP=0x%llx frames=%llu draws=%llu ram=%llu/%llu MB\n",
            rc, (unsigned long long)cpu.insn_count, (unsigned long long)cpu.rip,
            (unsigned long long)cpu.gpr[MEW_RSP], (unsigned long long)vm->frame_count,
-           (unsigned long long)vm->draw_call_count);
+           (unsigned long long)vm->draw_call_count,
+           (unsigned long long)(vm->committed_pages * 64ULL / 1024ULL),
+           (unsigned long long)(vm->peak_committed_pages * 64ULL / 1024ULL));
     if (cpu.fault_msg[0]) printf("[runner] Fault: %s\n", cpu.fault_msg);
     printf("[runner] Regs: RAX=0x%llx RBX=0x%llx RCX=0x%llx RDX=0x%llx RSI=0x%llx RDI=0x%llx RBP=0x%llx\n",
            (unsigned long long)cpu.gpr[MEW_RAX], (unsigned long long)cpu.gpr[MEW_RBX],

@@ -120,30 +120,51 @@ typedef struct MewFreeVa {
 
 void mew_vm_destroy(MewVm *vm) {
     if (!vm) return;
+    vm->quit_requested = true;
     mew_sdl_gl_destroy(vm);
     mew_win32_destroy(vm);
-    for (uint32_t i = 0; i < MEW_VM_PAGE_COUNT; ++i) {
-        if (vm->pages[i]) {
-            free(vm->pages[i]);
-            vm->pages[i] = NULL;
+    for (uint32_t l1 = 0; l1 < MEW_VM_L1_COUNT; ++l1) {
+        MewPageL2 *pt = vm->l1_pages[l1];
+        if (pt) {
+            for (uint32_t l2 = 0; l2 < MEW_VM_L2_COUNT; ++l2) {
+                if (pt->pages[l2]) {
+                    free(pt->pages[l2]);
+                    pt->pages[l2] = NULL;
+                }
+            }
+            free(pt);
+            vm->l1_pages[l1] = NULL;
         }
-        if (vm->dec_pages[i]) {
-            free(vm->dec_pages[i]->slots);
-            free(vm->dec_pages[i]);
-            vm->dec_pages[i] = NULL;
+        MewDecL2 *dt = vm->l1_dec[l1];
+        if (dt) {
+            for (uint32_t l2 = 0; l2 < MEW_VM_L2_COUNT; ++l2) {
+                if (dt->dec[l2]) {
+                    free(dt->dec[l2]->slots);
+                    free(dt->dec[l2]);
+                    dt->dec[l2] = NULL;
+                }
+            }
+            free(dt);
+            vm->l1_dec[l1] = NULL;
         }
+    }
+    for (uint32_t b = 0; b < MEW_ALLOC_BUCKETS; ++b) {
+        MewAllocRec *r = vm->alloc_buckets[b];
+        while (r) { MewAllocRec *nx = r->next; free(r); r = nx; }
+        vm->alloc_buckets[b] = NULL;
+    }
+    if (vm->heap_state) {
+        free(vm->heap_state);
+        vm->heap_state = NULL;
+    }
+    if (vm->free_vas) {
+        MewFreeVa *fv = (MewFreeVa *)vm->free_vas;
+        while (fv) { MewFreeVa *fn = fv->next; free(fv); fv = fn; }
+        vm->free_vas = NULL;
     }
     MewAllocRec *r = vm->allocs;
     while (r) {
         MewAllocRec *nx = r->next;
-        if (r->flags == 0xBEEF0001u) {
-            free((void *)(uintptr_t)r->va);
-        } else if (r->flags == 0xBEEF0002u) {
-            MewFreeVa **head = (MewFreeVa **)(uintptr_t)r->va;
-            MewFreeVa *fv = head ? *head : NULL;
-            while (fv) { MewFreeVa *fn = fv->next; free(fv); fv = fn; }
-            free(head);
-        }
         free(r);
         r = nx;
     }
@@ -157,6 +178,7 @@ static uint64_t align_up_64k(uint64_t v) {
 }
 
 uint64_t mew_vm_map_at(MewVm *vm, uint64_t va, uint64_t size, uint8_t prot) {
+    (void)prot;
     if (!vm || size == 0) return 0;
     mew_vm_lock(vm);
     uint64_t start = va & ~(uint64_t)MEW_VM_PAGE_MASK;
@@ -168,33 +190,39 @@ uint64_t mew_vm_map_at(MewVm *vm, uint64_t va, uint64_t size, uint8_t prot) {
     uint64_t p0 = start >> MEW_VM_PAGE_SHIFT;
     uint64_t p1 = end >> MEW_VM_PAGE_SHIFT;
     for (uint64_t p = p0; p < p1; ++p) {
-        if (!vm->pages[p]) {
-            vm->pages[p] = (uint8_t *)calloc(1, MEW_VM_PAGE_SIZE);
-            if (!vm->pages[p]) {
-                mew_vm_unlock(vm);
-                return 0;
-            }
+        uint64_t l1 = p >> MEW_VM_L2_BITS;
+        uint64_t l2 = p & MEW_VM_L2_MASK;
+        MewPageL2 *pt = vm->l1_pages[l1];
+        if (!pt) {
+            pt = (MewPageL2 *)calloc(1, sizeof(MewPageL2));
+            if (!pt) { mew_vm_unlock(vm); return 0; }
+            __atomic_store_n(&vm->l1_pages[l1], pt, __ATOMIC_RELEASE);
         }
-        vm->page_prot[p] |= prot;
+        if (!pt->pages[l2]) {
+            uint8_t *buf = (uint8_t *)calloc(1, MEW_VM_PAGE_SIZE);
+            if (!buf) { mew_vm_unlock(vm); return 0; }
+            __atomic_store_n(&pt->pages[l2], buf, __ATOMIC_RELEASE);
+            vm->committed_pages++;
+            if (vm->committed_pages > vm->peak_committed_pages)
+                vm->peak_committed_pages = vm->committed_pages;
+        }
     }
     mew_vm_unlock(vm);
     return start;
 }
 
-static MewFreeVa **vm_free_vas(MewVm *vm) {
-    for (MewAllocRec *r = vm->allocs; r; r = r->next) {
-        if (r->flags == 0xBEEF0002u) return (MewFreeVa **)(uintptr_t)r->va;
-    }
-    MewFreeVa **head = (MewFreeVa **)calloc(1, sizeof(MewFreeVa *));
-    MewAllocRec *rec = (MewAllocRec *)calloc(1, sizeof(MewAllocRec));
-    rec->va = (uint64_t)(uintptr_t)head;
-    rec->flags = 0xBEEF0002u;
-    rec->next = vm->allocs;
-    vm->allocs = rec;
-    return head;
+static inline uint32_t alloc_bucket_idx(uint64_t va) {
+    uint64_t h = (va >> MEW_VM_PAGE_SHIFT);
+    h ^= h >> 13;
+    h *= 0x9E3779B97F4A7C15ULL;
+    return (uint32_t)((h >> 32) & (MEW_ALLOC_BUCKETS - 1u));
 }
 
-uint64_t mew_vm_alloc_pages(MewVm *vm, uint64_t size, uint8_t prot) {
+static inline MewFreeVa **vm_free_vas(MewVm *vm) {
+    return (MewFreeVa **)&vm->free_vas;
+}
+
+uint64_t mew_vm_reserve_va(MewVm *vm, uint64_t size) {
     if (!vm || size == 0) return 0;
     mew_vm_lock(vm);
     uint64_t aligned = align_up_64k(size);
@@ -220,51 +248,91 @@ uint64_t mew_vm_alloc_pages(MewVm *vm, uint64_t size, uint8_t prot) {
 
     if (!va) {
         va = vm->heap_cursor;
-        if (va + aligned > MEW_VM_MAX_ADDR) {
+        if (va + aligned > MEW_VM_MAX_ADDR || va + aligned < va) {
             mew_vm_unlock(vm);
             return 0;
         }
         vm->heap_cursor = va + aligned;
     }
 
-    if (!mew_vm_map_at(vm, va, aligned, prot)) {
-        mew_vm_unlock(vm);
-        return 0;
-    }
     MewAllocRec *rec = (MewAllocRec *)calloc(1, sizeof(MewAllocRec));
     if (rec) {
+        uint32_t b = alloc_bucket_idx(va);
         rec->va = va;
         rec->size = aligned;
         rec->pages = (uint32_t)(aligned >> MEW_VM_PAGE_SHIFT);
-        rec->next = vm->allocs;
-        vm->allocs = rec;
+        rec->next = vm->alloc_buckets[b];
+        vm->alloc_buckets[b] = rec;
     }
     mew_vm_unlock(vm);
     return va;
 }
 
+uint64_t mew_vm_alloc_pages(MewVm *vm, uint64_t size, uint8_t prot) {
+    uint64_t va = mew_vm_reserve_va(vm, size);
+    if (!va) return 0;
+    uint64_t aligned = align_up_64k(size);
+    if (!mew_vm_map_at(vm, va, aligned, prot)) {
+        mew_vm_free_pages(vm, va);
+        return 0;
+    }
+    return va;
+}
+
+static void unmap_page_range_locked(MewVm *vm, uint64_t p0, uint64_t p1) {
+    if (p1 > MEW_VM_PAGE_COUNT) p1 = MEW_VM_PAGE_COUNT;
+    uint64_t p = p0;
+    while (p < p1) {
+        uint64_t l1 = p >> MEW_VM_L2_BITS;
+        uint64_t l2 = p & MEW_VM_L2_MASK;
+        uint64_t l1_end = ((l1 + 1ULL) << MEW_VM_L2_BITS);
+        if (l1_end > p1) l1_end = p1;
+        MewPageL2 *pt = vm->l1_pages[l1];
+        MewDecL2  *dt = vm->l1_dec[l1];
+        if (!pt && !dt) {
+            /* Entire 64 MB chunk is uncommitted — skip in O(1)! */
+            p = l1_end;
+            continue;
+        }
+        while (p < l1_end) {
+            l2 = p & MEW_VM_L2_MASK;
+            if (pt && pt->pages[l2]) {
+                free(pt->pages[l2]);
+                __atomic_store_n(&pt->pages[l2], NULL, __ATOMIC_RELEASE);
+                if (vm->committed_pages > 0) vm->committed_pages--;
+            }
+            if (dt && dt->dec[l2]) {
+                free(dt->dec[l2]->slots);
+                free(dt->dec[l2]);
+                __atomic_store_n(&dt->dec[l2], NULL, __ATOMIC_RELEASE);
+            }
+            p++;
+        }
+    }
+}
+
+void mew_vm_decommit_pages(MewVm *vm, uint64_t va, uint64_t size) {
+    if (!vm || !va || size == 0) return;
+    /* Only unmap FULL 64 KB pages strictly inside [va, va+size) so sibling 4KB commits stay intact */
+    uint64_t s = align_up_64k(va);
+    uint64_t e = (va + size) & ~(uint64_t)MEW_VM_PAGE_MASK;
+    if (e <= s) return;
+    mew_vm_lock(vm);
+    unmap_page_range_locked(vm, s >> MEW_VM_PAGE_SHIFT, e >> MEW_VM_PAGE_SHIFT);
+    mew_vm_unlock(vm);
+}
+
 void mew_vm_free_pages(MewVm *vm, uint64_t va) {
     if (!vm || !va) return;
     mew_vm_lock(vm);
-    MewAllocRec **pp = &vm->allocs;
+    uint32_t b = alloc_bucket_idx(va);
+    MewAllocRec **pp = &vm->alloc_buckets[b];
     while (*pp) {
-        if ((*pp)->flags == 0 && (*pp)->va == va) {
+        if ((*pp)->va == va) {
             MewAllocRec *rec = *pp;
             *pp = rec->next;
             uint64_t p0 = rec->va >> MEW_VM_PAGE_SHIFT;
-            for (uint32_t i = 0; i < rec->pages; ++i) {
-                uint64_t p = p0 + i;
-                if (p < MEW_VM_PAGE_COUNT) {
-                    free(vm->pages[p]);
-                    vm->pages[p] = NULL;
-                    vm->page_prot[p] = 0;
-                    if (vm->dec_pages[p]) {
-                        free(vm->dec_pages[p]->slots);
-                        free(vm->dec_pages[p]);
-                        vm->dec_pages[p] = NULL;
-                    }
-                }
-            }
+            unmap_page_range_locked(vm, p0, p0 + (uint64_t)rec->pages);
             /* Insert into sorted free-VA list and coalesce adjacent ranges so VA never fragments! */
             MewFreeVa **head = vm_free_vas(vm);
             uint64_t r_start = rec->va;
@@ -308,8 +376,9 @@ void mew_vm_invalidate_code(MewVm *vm, uint64_t va, uint64_t size) {
     uint64_t p1 = (va + size + MEW_VM_PAGE_MASK) >> MEW_VM_PAGE_SHIFT;
     if (p1 > MEW_VM_PAGE_COUNT) p1 = MEW_VM_PAGE_COUNT;
     for (uint64_t p = p0; p < p1; ++p) {
-        if (vm->dec_pages[p]) {
-            memset(vm->dec_pages[p]->slots, 0, MEW_VM_PAGE_SIZE * sizeof(MewDecInsn));
+        MewDecPage *dp = mew_vm_get_dec_page(vm, p);
+        if (dp) {
+            memset(dp->slots, 0, MEW_VM_PAGE_SIZE * sizeof(MewDecInsn));
         }
     }
     mew_vm_unlock(vm);
@@ -334,18 +403,12 @@ typedef struct {
     uint64_t free_bins[24]; /* bin k covers sizes up to (32 << k) */
 } MewHeapState;
 
-/* Attach heap state via internal alloc record (flags=0xBEEF0001) */
-static MewHeapState *vm_heap(MewVm *vm) {
-    for (MewAllocRec *r = vm->allocs; r; r = r->next) {
-        if (r->flags == 0xBEEF0001u) return (MewHeapState *)(uintptr_t)r->va;
+/* O(1) heap state accessor (cached directly on MewVm) */
+static inline MewHeapState *vm_heap(MewVm *vm) {
+    if (__builtin_expect(!vm->heap_state, 0)) {
+        vm->heap_state = calloc(1, sizeof(MewHeapState));
     }
-    MewHeapState *hs = (MewHeapState *)calloc(1, sizeof(MewHeapState));
-    MewAllocRec *rec = (MewAllocRec *)calloc(1, sizeof(MewAllocRec));
-    rec->va = (uint64_t)(uintptr_t)hs;
-    rec->flags = 0xBEEF0001u;
-    rec->next = vm->allocs;
-    vm->allocs = rec;
-    return hs;
+    return (MewHeapState *)vm->heap_state;
 }
 
 static int heap_bin_for(uint64_t cap) {
@@ -363,8 +426,8 @@ uint64_t mew_vm_heap_alloc(MewVm *vm, uint64_t size, bool zero_init) {
     mew_vm_lock(vm);
     MewHeapState *hs = vm_heap(vm);
 
-    /* Large allocation (> 256 KB): allocate dedicated pages so free() immediately releases host RAM! */
-    if (aligned > (256ULL << 10)) {
+    /* Large allocation (> 64 KB): allocate dedicated 64 KB pages so free() immediately releases host RAM! */
+    if (aligned > (64ULL << 10)) {
         uint64_t total = aligned + MEW_HEAP_HDR_SZ;
         uint64_t base = mew_vm_alloc_pages(vm, total, 3);
         if (!base) { mew_vm_unlock(vm); return 0; }
@@ -442,7 +505,7 @@ bool mew_vm_heap_free(MewVm *vm, uint64_t va) {
         mew_vm_unlock(vm);
         return false;
     }
-    if (hdr.cap > (256ULL << 10)) {
+    if (hdr.cap > (64ULL << 10)) {
         hdr.magic = 0;
         mew_vm_write(vm, blk, &hdr, sizeof(hdr));
         mew_vm_free_pages(vm, blk);
@@ -508,9 +571,7 @@ uint64_t mew_vm_heap_realloc(MewVm *vm, uint64_t va, uint64_t new_size, bool zer
 
 /* ---------- Guest Memory Read/Write Helpers ---------- */
 void *mew_vm_ptr(MewVm *vm, uint64_t va) {
-    uint64_t p = va >> MEW_VM_PAGE_SHIFT;
-    if (p >= MEW_VM_PAGE_COUNT) return NULL;
-    uint8_t *base = vm->pages[p];
+    uint8_t *base = mew_vm_get_page(vm, va >> MEW_VM_PAGE_SHIFT);
     if (!base) return NULL;
     return base + (va & MEW_VM_PAGE_MASK);
 }
@@ -518,12 +579,12 @@ void *mew_vm_ptr(MewVm *vm, uint64_t va) {
 bool mew_vm_read(MewVm *vm, uint64_t va, void *dst, size_t n) {
     uint8_t *out = (uint8_t *)dst;
     while (n > 0) {
-        uint64_t p = va >> MEW_VM_PAGE_SHIFT;
-        if (p >= MEW_VM_PAGE_COUNT || !vm->pages[p]) return false;
+        uint8_t *pg = mew_vm_get_page(vm, va >> MEW_VM_PAGE_SHIFT);
+        if (!pg) return false;
         size_t off = (size_t)(va & MEW_VM_PAGE_MASK);
         size_t avail = MEW_VM_PAGE_SIZE - off;
         size_t take = n < avail ? n : avail;
-        memcpy(out, vm->pages[p] + off, take);
+        memcpy(out, pg + off, take);
         va += take;
         out += take;
         n -= take;
@@ -534,12 +595,12 @@ bool mew_vm_read(MewVm *vm, uint64_t va, void *dst, size_t n) {
 bool mew_vm_write(MewVm *vm, uint64_t va, const void *src, size_t n) {
     const uint8_t *in = (const uint8_t *)src;
     while (n > 0) {
-        uint64_t p = va >> MEW_VM_PAGE_SHIFT;
-        if (p >= MEW_VM_PAGE_COUNT || !vm->pages[p]) return false;
+        uint8_t *pg = mew_vm_get_page(vm, va >> MEW_VM_PAGE_SHIFT);
+        if (!pg) return false;
         size_t off = (size_t)(va & MEW_VM_PAGE_MASK);
         size_t avail = MEW_VM_PAGE_SIZE - off;
         size_t take = n < avail ? n : avail;
-        memcpy(vm->pages[p] + off, in, take);
+        memcpy(pg + off, in, take);
         va += take;
         in += take;
         n -= take;
@@ -839,23 +900,21 @@ bool mew_vm_load_exe(MewVm *vm, const char *exe_path) {
     return true;
 }
 
-/* ---------- Thread Initialization (Stack + Win64 TEB + TLS) ---------- */
-bool mew_cpu_init_thread(MewVm *vm, MewCpu *cpu, uint64_t start_rip, uint64_t arg_rcx) {
+/* ---------- Thread Initialization & Teardown (Stack + Win64 TEB + TLS) ---------- */
+static bool cpu_init_common(MewVm *vm, MewCpu *cpu, uint64_t start_rip, uint64_t arg_rcx, uint64_t stack_sz) {
     if (!vm || !cpu) return false;
     memset(cpu, 0, sizeof(*cpu));
 
+    /* Allocate stack & TEB from recyclable page allocator so worker threads NEVER leak RAM! */
+    uint64_t stack_low = mew_vm_alloc_pages(vm, stack_sz, 3);
+    uint64_t teb_va    = mew_vm_alloc_pages(vm, MEW_VM_PAGE_SIZE, 3);
+    if (!stack_low || !teb_va) {
+        if (stack_low) mew_vm_free_pages(vm, stack_low);
+        if (teb_va) mew_vm_free_pages(vm, teb_va);
+        return false;
+    }
+
     mew_vm_lock(vm);
-    /* Allocate 4 MB stack + 1 guard page */
-    const uint64_t stack_sz = 4ULL << 20;
-    uint64_t stack_low = vm->stack_cursor + MEW_VM_PAGE_SIZE;
-    vm->stack_cursor = stack_low + stack_sz + MEW_VM_PAGE_SIZE;
-    mew_vm_map_at(vm, stack_low, stack_sz, 3);
-
-    /* Allocate 64 KB TEB + TLS page */
-    uint64_t teb_va = vm->teb_cursor;
-    vm->teb_cursor += MEW_VM_PAGE_SIZE;
-    mew_vm_map_at(vm, teb_va, MEW_VM_PAGE_SIZE, 3);
-
     static uint32_t g_next_tid = 1001;
     uint32_t tid = g_next_tid++;
     mew_vm_unlock(vm);
@@ -900,6 +959,28 @@ bool mew_cpu_init_thread(MewVm *vm, MewCpu *cpu, uint64_t start_rip, uint64_t ar
     cpu->rflags       = 0x202;
     cpu->mxcsr        = 0x1F80;
     cpu->gs_base      = teb_va;
+    cpu->stack_low    = stack_low;
+    cpu->stack_size   = stack_sz;
     cpu->thread_id    = tid;
     return true;
+}
+
+bool mew_cpu_init_thread(MewVm *vm, MewCpu *cpu, uint64_t start_rip, uint64_t arg_rcx) {
+    return cpu_init_common(vm, cpu, start_rip, arg_rcx, 4ULL << 20);
+}
+
+bool mew_cpu_init_worker(MewVm *vm, MewCpu *cpu, uint64_t start_rip, uint64_t arg_rcx) {
+    return cpu_init_common(vm, cpu, start_rip, arg_rcx, 1ULL << 20);
+}
+
+void mew_cpu_destroy_thread(MewVm *vm, MewCpu *cpu) {
+    if (!vm || !cpu) return;
+    if (cpu->stack_low) {
+        mew_vm_free_pages(vm, cpu->stack_low);
+        cpu->stack_low = 0;
+    }
+    if (cpu->gs_base) {
+        mew_vm_free_pages(vm, cpu->gs_base);
+        cpu->gs_base = 0;
+    }
 }

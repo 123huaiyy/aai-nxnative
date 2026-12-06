@@ -15,12 +15,18 @@
 extern "C" {
 #endif
 
-/* 32 GB guest virtual address space with 64 KB pages (524,288 entries = 4 MB table) */
+/* 8 TB guest virtual address space via 2-level 64 KB page table:
+ * L1 = 131,072 entries (1 MB), L2 = 1,024 pages (64 MB per L2, allocated lazily on commit!)
+ * Allows Mewgenics's 2,246 x 1 GB MEM_RESERVE PoolAllocators with ZERO wasted physical RAM! */
 #define MEW_VM_PAGE_SHIFT     16u
 #define MEW_VM_PAGE_SIZE      (1u << MEW_VM_PAGE_SHIFT)
 #define MEW_VM_PAGE_MASK      (MEW_VM_PAGE_SIZE - 1u)
-#define MEW_VM_PAGE_COUNT     524288u /* 32 GB: 0x000000000 .. 0x7FFFFFFFF */
-#define MEW_VM_MAX_ADDR       ((uint64_t)MEW_VM_PAGE_COUNT << MEW_VM_PAGE_SHIFT)
+#define MEW_VM_L2_BITS        10u
+#define MEW_VM_L2_COUNT       (1u << MEW_VM_L2_BITS)      /* 1024 pages = 64 MB per L2 */
+#define MEW_VM_L2_MASK        (MEW_VM_L2_COUNT - 1u)
+#define MEW_VM_L1_COUNT       131072u                     /* 131072 * 64 MB = 8 TB */
+#define MEW_VM_PAGE_COUNT     ((uint64_t)MEW_VM_L1_COUNT << MEW_VM_L2_BITS)
+#define MEW_VM_MAX_ADDR       (MEW_VM_PAGE_COUNT << MEW_VM_PAGE_SHIFT)
 
 /* Fixed Guest Virtual Memory Layout (matches Mewgenics.exe ImageBase 0x140000000!) */
 #define MEW_VA_TEB_BASE       0x000100000000ULL /* Per-thread TEB/PEB/TLS */
@@ -114,6 +120,8 @@ struct MewCpu {
     uint32_t mxcsr;
     uint64_t gs_base;      /* Win64 TEB guest VA */
     uint64_t fs_base;
+    uint64_t stack_low;    /* Allocated stack base VA (freed on thread exit) */
+    uint64_t stack_size;
     uint32_t thread_id;
     uint32_t last_error;
     int      fault_code;
@@ -161,11 +169,24 @@ typedef struct {
     uint32_t unwind_rva;
 } MewPdataEntry;
 
+/* 2-level page table chunks (8 KB each, allocated lazily only for committed 64 MB regions) */
+typedef struct {
+    uint8_t *pages[MEW_VM_L2_COUNT];
+} MewPageL2;
+
+typedef struct {
+    MewDecPage *dec[MEW_VM_L2_COUNT];
+} MewDecL2;
+
+/* Guest VA allocator hash table size (O(1) VirtualFree / free_pages!) */
+#define MEW_ALLOC_BUCKETS 4096u
+
 /* Main Zero-JIT VM instance */
 struct MewVm {
-    uint8_t    *pages[MEW_VM_PAGE_COUNT];
-    uint8_t     page_prot[MEW_VM_PAGE_COUNT]; /* bit0=R, bit1=W, bit2=X */
-    MewDecPage *dec_pages[MEW_VM_PAGE_COUNT];
+    MewPageL2  *l1_pages[MEW_VM_L1_COUNT];
+    MewDecL2   *l1_dec[MEW_VM_L1_COUNT];
+    uint64_t    committed_pages;
+    uint64_t    peak_committed_pages;
 
     /* Guest VA allocators */
     uint64_t    heap_cursor;
@@ -173,6 +194,9 @@ struct MewVm {
     uint64_t    dll_cursor;
     uint64_t    teb_cursor;
     MewAllocRec *allocs;
+    MewAllocRec *alloc_buckets[MEW_ALLOC_BUCKETS];
+    void        *heap_state;
+    void        *free_vas;
 
     /* Loaded main executable info */
     uint64_t    exe_base;
@@ -230,8 +254,27 @@ void     mew_vm_destroy(MewVm *vm);
 void     mew_vm_lock(MewVm *vm);
 void     mew_vm_unlock(MewVm *vm);
 
+/* Fast lock-free ARM64-safe 2-level page table lookup */
+static inline uint8_t *mew_vm_get_page(const MewVm *vm, uint64_t p) {
+    uint64_t l1 = p >> MEW_VM_L2_BITS;
+    if (__builtin_expect(l1 >= MEW_VM_L1_COUNT, 0)) return NULL;
+    MewPageL2 *t = __atomic_load_n(&vm->l1_pages[l1], __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!t, 0)) return NULL;
+    return __atomic_load_n(&t->pages[p & MEW_VM_L2_MASK], __ATOMIC_ACQUIRE);
+}
+
+static inline MewDecPage *mew_vm_get_dec_page(const MewVm *vm, uint64_t p) {
+    uint64_t l1 = p >> MEW_VM_L2_BITS;
+    if (__builtin_expect(l1 >= MEW_VM_L1_COUNT, 0)) return NULL;
+    MewDecL2 *t = __atomic_load_n(&vm->l1_dec[l1], __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!t, 0)) return NULL;
+    return __atomic_load_n(&t->dec[p & MEW_VM_L2_MASK], __ATOMIC_ACQUIRE);
+}
+
 uint64_t mew_vm_map_at(MewVm *vm, uint64_t va, uint64_t size, uint8_t prot);
+uint64_t mew_vm_reserve_va(MewVm *vm, uint64_t size);
 uint64_t mew_vm_alloc_pages(MewVm *vm, uint64_t size, uint8_t prot);
+void     mew_vm_decommit_pages(MewVm *vm, uint64_t va, uint64_t size);
 void     mew_vm_free_pages(MewVm *vm, uint64_t va);
 uint64_t mew_vm_heap_alloc(MewVm *vm, uint64_t size, bool zero_init);
 uint64_t mew_vm_heap_realloc(MewVm *vm, uint64_t va, uint64_t new_size, bool zero_init);
@@ -254,8 +297,10 @@ uint64_t mew_vm_register_hle(MewVm *vm, const char *name, MewHleFn fn, void *use
 /* Load Mewgenics.exe (PE64) into VM and wire IAT + SDL3 + FAudio HLE */
 bool     mew_vm_load_exe(MewVm *vm, const char *exe_path);
 
-/* Initialize a CPU thread context (allocates 4 MB stack + Win64 TEB + TLS copy) */
+/* Initialize / destroy a CPU thread context (allocates stack + Win64 TEB + TLS copy) */
 bool     mew_cpu_init_thread(MewVm *vm, MewCpu *cpu, uint64_t start_rip, uint64_t arg_rcx);
+bool     mew_cpu_init_worker(MewVm *vm, MewCpu *cpu, uint64_t start_rip, uint64_t arg_rcx);
+void     mew_cpu_destroy_thread(MewVm *vm, MewCpu *cpu);
 
 /* ---------- Zero-JIT x86_64 Decoder & Executor (mew_x64_full.c) ---------- */
 bool     mew_x64_decode_one(const uint8_t *code, size_t avail, uint64_t rip, MewDecInsn *out);

@@ -10,6 +10,7 @@
 #import <OpenGLES/ES3/glext.h>
 #include <pthread.h>
 #include <string.h>
+#include <unistd.h>
 #include "mew_vm.h"
 
 typedef struct {
@@ -21,6 +22,8 @@ typedef struct {
     GLuint depthStencilRB;
     GLint  rbWidth;
     GLint  rbHeight;
+    volatile int needsResize;
+    uint64_t prevDraws;
     MewVm *vm;
 } IOSHostCtx;
 
@@ -123,13 +126,46 @@ static bool ios_create_gl_ctx_cb(void *ctx) {
     return (st == GL_FRAMEBUFFER_COMPLETE);
 }
 
+static void ios_rebuild_renderbuffers(IOSHostCtx *hc) {
+    if (!hc || !hc->glCtx || !hc->eaglLayer) return;
+    glBindFramebuffer(GL_FRAMEBUFFER, hc->fbo);
+    glBindRenderbuffer(GL_RENDERBUFFER, hc->colorRB);
+    CAEAGLLayer *layer = hc->eaglLayer;
+    EAGLContext *glc = hc->glCtx;
+    __block BOOL ok = NO;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        ok = [glc renderbufferStorage:GL_RENDERBUFFER fromDrawable:layer];
+    });
+    if (!ok) return;
+    glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &hc->rbWidth);
+    glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &hc->rbHeight);
+    if (hc->rbWidth <= 0) hc->rbWidth = 1280;
+    if (hc->rbHeight <= 0) hc->rbHeight = 720;
+    glBindRenderbuffer(GL_RENDERBUFFER, hc->depthStencilRB);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, hc->rbWidth, hc->rbHeight);
+    hc->vm->win_w = hc->rbWidth;
+    hc->vm->win_h = hc->rbHeight;
+    hc->view.backingWidth = hc->rbWidth;
+    hc->view.backingHeight = hc->rbHeight;
+    glViewport(0, 0, hc->rbWidth, hc->rbHeight);
+    mew_sdl_push_window_resized(hc->vm, hc->rbWidth, hc->rbHeight);
+}
+
 static void ios_swap_buffers_cb(void *ctx) {
     IOSHostCtx *hc = (IOSHostCtx *)ctx;
     if (!hc || !hc->glCtx) return;
+    if (hc->needsResize) {
+        hc->needsResize = 0;
+        ios_rebuild_renderbuffers(hc);
+    }
     glBindRenderbuffer(GL_RENDERBUFFER, hc->colorRB);
     [hc->glCtx presentRenderbuffer:GL_RENDERBUFFER];
     hc->view.frameCount = hc->vm->frame_count;
     hc->view.drawCallCount = hc->vm->draw_call_count;
+    /* Pace loader screen gently so worker threads get full Apple Silicon cores */
+    uint64_t fdraws = hc->vm->draw_call_count - hc->prevDraws;
+    hc->prevDraws = hc->vm->draw_call_count;
+    if (fdraws <= 6) usleep(8000);
 }
 
 static void ios_get_size_cb(void *ctx, int *ow, int *oh) {
@@ -147,6 +183,19 @@ static void *ios_game_thread_main(void *arg) {
         IOSHostCtx *hc = (IOSHostCtx *)arg;
         MewVm *vm = hc->vm;
         MewIOSCanvasView *view = hc->view;
+
+        /* Pre-seed iOS-optimal settings.txt on first launch (disables desktop DXT S3TC & 4x MSAA, cuts boot time & VRAM!) */
+        NSString *steamDir = [NSString stringWithFormat:@"%s/76561198000068606", vm->pref_dir];
+        NSString *settingsPath = [steamDir stringByAppendingPathComponent:@"settings.txt"];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:settingsPath]) {
+            [[NSFileManager defaultManager] createDirectoryAtPath:steamDir withIntermediateDirectories:YES attributes:nil error:nil];
+            NSString *prefLang = [NSLocale preferredLanguages].firstObject ?: @"en";
+            NSString *mewLang = @"en";
+            if ([prefLang hasPrefix:@"zh-Hant"] || [prefLang hasPrefix:@"zh-TW"] || [prefLang hasPrefix:@"zh-HK"]) mewLang = @"zh-TW";
+            else if ([prefLang hasPrefix:@"zh"]) mewLang = @"zh-CN";
+            NSString *defaults = [NSString stringWithFormat:@"antialias 0\ncurrent_language %@\nscreen_mode borderless\ntexture_atlas_size 2048\ntexture_compression false\nvsync true\n", mewLang];
+            [defaults writeToFile:settingsPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
 
         char exePath[640];
         snprintf(exePath, sizeof(exePath), "%s/Mewgenics.exe", vm->game_dir);
@@ -167,6 +216,7 @@ static void *ios_game_thread_main(void *arg) {
         MewCpu cpu;
         mew_cpu_init_thread(vm, &cpu, vm->exe_entry, 0);
         int rc = mew_x64_run(vm, &cpu, 0);
+        mew_cpu_destroy_thread(vm, &cpu);
 
         view.instructionCount = cpu.insn_count;
         char doneMsg[320];
@@ -241,13 +291,13 @@ static void *ios_game_thread_main(void *arg) {
     CGFloat sc = self.contentScaleFactor;
     NSInteger w = (NSInteger)(self.bounds.size.width * sc);
     NSInteger h = (NSInteger)(self.bounds.size.height * sc);
-    if (w > 0 && h > 0) {
+    if (w > 0 && h > 0 && (w != _backingWidth || h != _backingHeight)) {
         _backingWidth = w;
         _backingHeight = h;
         _host.rbWidth = (GLint)w;
         _host.rbHeight = (GLint)h;
         if (_vm && _isRunning) {
-            mew_sdl_push_window_resized(_vm, (int)w, (int)h);
+            _host.needsResize = 1;
         }
     }
 }
