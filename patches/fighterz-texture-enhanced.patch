@@ -2644,10 +2644,10 @@ index 0000000..11b01ba
 +NS_ASSUME_NONNULL_END
 diff --git a/dm/ios/Sources/DmViewportControl.m b/dm/ios/Sources/DmViewportControl.m
 new file mode 100644
-index 0000000..8a6de5e
+index 0000000..7376b16
 --- /dev/null
 +++ b/dm/ios/Sources/DmViewportControl.m
-@@ -0,0 +1,470 @@
+@@ -0,0 +1,479 @@
 +#import "DmViewportControl.h"
 +#import <math.h>
 +#import <string.h>
@@ -3024,6 +3024,14 @@ index 0000000..8a6de5e
 +    g_vp_relayout = [relayoutBlock copy];
 +}
 +
++static CGRect vp_aspect_fill(CGRect bounds, CGFloat aspect) {
++    CGFloat width = CGRectGetWidth(bounds), height = CGRectGetHeight(bounds);
++    if (width <= 0 || height <= 0 || aspect <= 0) return CGRectZero;
++    if (width / height > aspect) height = width / aspect;
++    else width = height * aspect;
++    return CGRectMake(CGRectGetMidX(bounds) - width / 2, CGRectGetMidY(bounds) - height / 2, width, height);
++}
++
 +DmLayout dm_viewport_apply(DmLayout base, CGRect containerBounds, UIEdgeInsets safeInsets,
 +                           BOOL partiallyOpen, BOOL duoPortrait, CGFloat aspect) {
 +    if (CGRectIsEmpty(containerBounds) || CGRectIsEmpty(base.game)) return base;
@@ -3052,7 +3060,7 @@ index 0000000..8a6de5e
 +
 +    CGRect r;
 +    if (cfg.mode == 1) {
-+        r = dm_aspect_fill(host, aspect > 0 ? aspect : DM_PICTURE_16_9);
++        r = vp_aspect_fill(host, aspect > 0 ? aspect : DM_PICTURE_16_9);
 +    } else if (cfg.mode == 2) {
 +        r = host;
 +    } else {
@@ -3064,6 +3072,7 @@ index 0000000..8a6de5e
 +    CGFloat cx = CGRectGetMidX(host) + cfg.offsetX * host.size.width;
 +    CGFloat cy = CGRectGetMidY(host) + cfg.offsetY * host.size.height;
 +    base.game = CGRectMake(floor(cx - w * 0.5), floor(cy - h * 0.5), floor(w), floor(h));
++    base.customPicture = YES;
 +    g_vp_last_game = base.game;
 +    return base;
 +}
@@ -5094,7 +5103,7 @@ index 4c67629..3f19e35 100644
 -    }
 -}
 diff --git a/dm/ios/Sources/front_ios.m b/dm/ios/Sources/front_ios.m
-index 379f9af..0b8ce05 100644
+index 379f9af..80e4533 100644
 --- a/dm/ios/Sources/front_ios.m
 +++ b/dm/ios/Sources/front_ios.m
 @@ -28,6 +28,11 @@ void dm_gamepad_active(void);
@@ -5132,14 +5141,14 @@ index 379f9af..0b8ce05 100644
      [self.view setNeedsLayout]; [self.view layoutIfNeeded];
      UIApplication.sharedApplication.idleTimerDisabled = YES;
      tv_attach();   // a TV connected while the launcher showed
-@@ -240,6 +252,7 @@ static void launcher_done(void) { [g_root startGame]; }
-     UIEdgeInsets gameInsets = dm_game_safe_insets(b, self.view.safeAreaInsets, duoPortrait);
-     BOOL onTV = self.game.superview != self.view;   // the TV's view lays the picture out; the phone is all pad
+@@ -242,6 +254,7 @@ static void launcher_done(void) { [g_root startGame]; }
      DmLayout layout = onTV ? dm_layout_pad_only(b) : dm_layout(b, gameInsets, self.partiallyOpen, division, g_picture_aspect);
-+    if (!onTV) layout = dm_viewport_apply(layout, b, gameInsets, self.partiallyOpen, duoPortrait, g_picture_aspect);
      if (!onTV && self.customPicture)
          layout = dm_layout_custom_picture(layout, b, self.pictureScale, self.pictureX, self.pictureY);
++    if (!onTV) layout = dm_viewport_apply(layout, b, gameInsets, self.partiallyOpen, duoPortrait, g_picture_aspect);
      if (!onTV) self.game.frame = layout.game;
+     layout.topSafeOnly = duoPortrait;
+     NSString *line = [NSString stringWithFormat:@"%@, hinge %ld%s, divisions %@, picture %@, controls %@", onTV ? @"pad only (picture on the TV)" : layout.separated ? @"split" : layout.customPicture ? @"overlay, Custom" : @"overlay",
 diff --git a/dm/ios/Sources/main.m b/dm/ios/Sources/main.m
 index b0f1030..df7bbbe 100644
 --- a/dm/ios/Sources/main.m
