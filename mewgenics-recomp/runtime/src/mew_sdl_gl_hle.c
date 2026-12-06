@@ -94,6 +94,7 @@ typedef struct {
 
 typedef struct {
     MewVaoAttrib attr[16];
+    int32_t      applied_bv;
 } MewVaoState;
 
 /* ---------- Subsystem State ---------- */
@@ -110,25 +111,60 @@ typedef struct {
     uint64_t gl_exts_va;
     /* Track shader type (vertex vs fragment) for ES 3.0 transpiler */
     uint32_t shader_types[4096];
-    /* Guest bounce buffers for glMapBufferRange */
+    /* Persistent reusable guest bounce buffers for glMapBufferRange (ZERO per-frame alloc/TLB flush!) */
     uint64_t map_va[4];
+    int64_t  map_cap[4];
     int64_t  map_off[4];
     int64_t  map_len[4];
     uint32_t map_tgt[4];
     bool     map_flushed[4];
+    /* Reusable host scratch buffer for GL uniform/buffer uploads (ZERO per-call malloc/free!) */
+    uint8_t *scratch;
+    size_t   scratch_cap;
     /* Track VAO vertex attrib descriptors for exact ES 3.0 glDrawElementsBaseVertex! */
     MewVaoState vaos[64];
     uint32_t    bound_vao;
     uint32_t    bound_array_vbo;
-    /* iOS GLES 3.0 GL_TEXTURE_BUFFER -> GL_TEXTURE_2D (1024xN GL_R32F) shadow emulation */
+    /* Track active texture unit + bound 2D textures & pixel store for zero-stall lazy TBO uploads */
+    uint32_t active_tex_unit;
+    uint32_t bound_tex2d[32];
+    int32_t  unpack_row_len;
+    /* iOS GLES 3.0 GL_TEXTURE_BUFFER -> GL_TEXTURE_2D (1024xN GL_R32F) lazy dirty-row shadow emulation */
     uint32_t bound_tbo_buf;
     uint32_t bound_tbo_tex;
     uint8_t *tbo_shadow_data;
     size_t   tbo_shadow_len;
+    size_t   tbo_shadow_cap;
+    uint32_t tbo_alloc_tex;
+    int      tbo_alloc_rows;
+    bool     tbo_needs_realloc;
+    bool     tbo_dirty;
+    size_t   tbo_dirty_lo;
+    size_t   tbo_dirty_hi;
     bool     win_created;
     bool     gl_created;
     uint64_t audio_start_ns;
 } SdlGlState;
+
+/* Zero-copy single-page fast path + reusable scratch buffer for guest -> GL uploads */
+static const void *gl_guest_read_fast(MewVm *vm, SdlGlState *st, uint64_t va, size_t len) {
+    if (!va || len == 0) return NULL;
+    size_t off = (size_t)(va & MEW_VM_PAGE_MASK);
+    if (__builtin_expect(off + len <= MEW_VM_PAGE_SIZE, 1)) {
+        uint8_t *pg = mew_vm_get_page(vm, va >> MEW_VM_PAGE_SHIFT);
+        if (__builtin_expect(pg != NULL, 1)) return pg + off;
+    }
+    if (len > st->scratch_cap) {
+        size_t ncap = (len + 4095u) & ~(size_t)4095u;
+        if (ncap < 65536u) ncap = 65536u;
+        uint8_t *nb = (uint8_t *)realloc(st->scratch, ncap);
+        if (!nb) return NULL;
+        st->scratch = nb;
+        st->scratch_cap = ncap;
+    }
+    mew_vm_read(vm, va, st->scratch, len);
+    return st->scratch;
+}
 
 /* ---------- SDL3 Event Queue Push API (called by Windows or iOS UIKit host) ---------- */
 static void push_raw_event(MewVm *vm, const MewSdlEvent *ev) {
@@ -291,9 +327,10 @@ static void hle_SDL_GL_SwapWindow(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     vm->frame_count++;
     if (vm->host.swap_buffers) vm->host.swap_buffers(vm->host.host_ctx);
     if (vm->frame_count <= 5 || (vm->frame_count % 60) == 0) {
-        mew_vm_log(vm, "[sdl] Frame #%llu swapped (draw_calls=%llu, insns=%llu)",
+        mew_vm_log(vm, "[sdl] Frame #%llu swapped (draw_calls=%llu, insns=%llu, aot=%llu)",
                    (unsigned long long)vm->frame_count, (unsigned long long)vm->draw_call_count,
-                   (unsigned long long)c->insn_count);
+                   (unsigned long long)(c->insn_count + c->aot_insn_count),
+                   (unsigned long long)c->aot_insn_count);
     }
     w64_ret(c, 1);
 }
@@ -341,6 +378,9 @@ static void hle_SDL_DelayPrecise(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     if (us > 16000u) us = 16000u;
 #ifdef _WIN32
     if (us >= 1000u) Sleep(us / 1000u);
+#elif defined(MEW_USE_GLES3)
+    /* On iOS, presentRenderbuffer: already syncs to CoreAnimation vsync; avoid usleep timer coalescing oversleep! */
+    if (us >= 2500u) usleep(us - 1000u);
 #else
     if (us > 0) usleep(us);
 #endif
@@ -583,7 +623,10 @@ static void hle_glGetIntegerv(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
 
 static void hle_glGetError(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)vm; (void)id; (void)ud;
-#if defined(_WIN32) || defined(MEW_USE_GLES3)
+#if defined(MEW_USE_GLES3)
+    /* Never call glGetError() in the hot render loop on iOS — it forces a full CPU<->GPU sync stall! */
+    w64_ret(c, 0);
+#elif defined(_WIN32)
     w64_ret(c, glGetError());
 #else
     w64_ret(c, 0);
@@ -698,8 +741,13 @@ static void hle_glStencilMask(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
 }
 static void hle_glPixelStorei(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
+    uint32_t pn = (uint32_t)w64_arg(vm,c,0);
+    int32_t pv = (int32_t)w64_arg(vm,c,1);
+    if (pn == 0x0CF2u /* GL_UNPACK_ROW_LENGTH */) {
+        ((SdlGlState *)vm->gl_state)->unpack_row_len = pv;
+    }
 #if defined(_WIN32) || defined(MEW_USE_GLES3)
-    glPixelStorei((GLenum)w64_arg(vm,c,0), (GLint)w64_arg(vm,c,1));
+    glPixelStorei((GLenum)pn, (GLint)pv);
 #endif
 }
 static void hle_glLineWidth(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
@@ -737,13 +785,19 @@ static void hle_glDeleteTextures(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
 static void hle_glBindTexture(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     uint32_t tgt = (uint32_t)w64_arg(vm,c,0), tex = (uint32_t)w64_arg(vm,c,1);
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
 #if defined(MEW_USE_GLES3)
     if (tgt == 0x8C2Au /* GL_TEXTURE_BUFFER */) {
-        SdlGlState *st = (SdlGlState *)vm->gl_state;
         st->bound_tbo_tex = tex;
+        st->bound_tex2d[st->active_tex_unit & 31u] = tex;
         glBindTexture(GL_TEXTURE_2D, tex);
         return;
     }
+    if (tgt == GL_TEXTURE_2D) {
+        st->bound_tex2d[st->active_tex_unit & 31u] = tex;
+    }
+#else
+    (void)st;
 #endif
 #if defined(_WIN32) || defined(MEW_USE_GLES3)
     glBindTexture((GLenum)tgt, (GLuint)tex);
@@ -751,12 +805,15 @@ static void hle_glBindTexture(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
 }
 static void hle_glActiveTexture(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
+    uint32_t unit = (uint32_t)w64_arg(vm,c,0);
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
+    if (unit >= 0x84C0u && unit < 0x84E0u) st->active_tex_unit = unit - 0x84C0u;
 #if defined(MEW_USE_GLES3)
-    glActiveTexture((GLenum)w64_arg(vm,c,0));
+    glActiveTexture((GLenum)unit);
 #elif defined(_WIN32)
     GL_PROC_TYPED(void, glActiveTexture, (GLenum));
     pfn_glActiveTexture fn = GET_WIN_GL(glActiveTexture);
-    if (fn) fn((GLenum)w64_arg(vm,c,0));
+    if (fn) fn((GLenum)unit);
 #endif
 }
 static void hle_glTexParameteri(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
@@ -826,32 +883,93 @@ static void hle_glTexSubImage2D(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     size_t bpp = (fmt == 0x1903 || fmt == 0x1906) ? 1 : (fmt == 0x1907 ? 3 : 4);
     if (typ == 0x1406) bpp *= 4;
     size_t sz = (size_t)w * (size_t)h * bpp;
-    uint8_t *tmp = (uint8_t *)malloc(sz);
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
+    const void *tmp = gl_guest_read_fast(vm, st, pix_va, sz);
     if (tmp) {
-        mew_vm_read(vm, pix_va, tmp, sz);
 #if defined(_WIN32) || defined(MEW_USE_GLES3)
         glTexSubImage2D(tgt, (GLint)lvl, x, y, w, h, fmt, typ, tmp);
 #endif
-        free(tmp);
     }
 }
 #if defined(MEW_USE_GLES3)
-static void es3_upload_tbo_shadow(SdlGlState *st) {
-    if (!st || !st->bound_tbo_tex || !st->tbo_shadow_data || st->tbo_shadow_len == 0) return;
+static inline void es3_mark_tbo_dirty(SdlGlState *st, size_t lo, size_t hi) {
+    if (hi <= lo) return;
+    if (!st->tbo_dirty) {
+        st->tbo_dirty = true;
+        st->tbo_dirty_lo = lo;
+        st->tbo_dirty_hi = hi;
+    } else {
+        if (lo < st->tbo_dirty_lo) st->tbo_dirty_lo = lo;
+        if (hi > st->tbo_dirty_hi) st->tbo_dirty_hi = hi;
+    }
+}
+
+static void es3_flush_tbo_if_dirty(SdlGlState *st) {
+    if (!st || !st->tbo_dirty || !st->bound_tbo_tex || !st->tbo_shadow_data || st->tbo_shadow_len == 0) return;
     size_t nfloats = (st->tbo_shadow_len + 3u) / 4u;
     int rows = (int)((nfloats + 1023u) / 1024u);
     if (rows < 1) rows = 1;
-    size_t padded_bytes = (size_t)rows * 1024u * 4u;
-    float *padded = (float *)calloc(1, padded_bytes);
-    if (!padded) return;
-    memcpy(padded, st->tbo_shadow_data, st->tbo_shadow_len < padded_bytes ? st->tbo_shadow_len : padded_bytes);
-    glBindTexture(GL_TEXTURE_2D, st->bound_tbo_tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, 1024, rows, 0, GL_RED, GL_FLOAT, padded);
-    free(padded);
+
+    uint32_t unit = st->active_tex_unit & 31u;
+    uint32_t prev_tex = st->bound_tex2d[unit];
+    if (prev_tex != st->bound_tbo_tex) {
+        glBindTexture(GL_TEXTURE_2D, st->bound_tbo_tex);
+    }
+    if (st->unpack_row_len != 0) {
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    }
+
+    if (st->tbo_needs_realloc || st->tbo_alloc_tex != st->bound_tbo_tex || st->tbo_alloc_rows != rows) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, 1024, rows, 0, GL_RED, GL_FLOAT, st->tbo_shadow_data);
+        st->tbo_alloc_tex = st->bound_tbo_tex;
+        st->tbo_alloc_rows = rows;
+        st->tbo_needs_realloc = false;
+    } else if (st->tbo_dirty_hi > st->tbo_dirty_lo) {
+        int row0 = (int)(st->tbo_dirty_lo / 4096u);
+        int row1 = (int)((st->tbo_dirty_hi + 4095u) / 4096u);
+        if (row0 < 0) row0 = 0;
+        if (row1 > rows) row1 = rows;
+        if (row1 > row0) {
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, row0, 1024, row1 - row0, GL_RED, GL_FLOAT,
+                            st->tbo_shadow_data + (size_t)row0 * 4096u);
+        }
+    }
+
+    if (st->unpack_row_len != 0) {
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, st->unpack_row_len);
+    }
+    if (prev_tex != st->bound_tbo_tex) {
+        glBindTexture(GL_TEXTURE_2D, prev_tex);
+    }
+    st->tbo_dirty = false;
+    st->tbo_dirty_lo = ~(size_t)0;
+    st->tbo_dirty_hi = 0;
+}
+
+static inline void es3_apply_vao_bv(SdlGlState *st, int32_t bv) {
+    if (!st || st->bound_vao >= 64) return;
+    MewVaoState *vs = &st->vaos[st->bound_vao];
+    if (__builtin_expect(vs->applied_bv == bv, 1)) return;
+    uint32_t cur_vbo = st->bound_array_vbo;
+    for (int i = 0; i < 16; ++i) {
+        MewVaoAttrib *a = &vs->attr[i];
+        if (!a->enabled || a->divisor != 0 || a->stride <= 0) continue;
+        if (a->vbo != cur_vbo) {
+            glBindBuffer(GL_ARRAY_BUFFER, a->vbo);
+            cur_vbo = a->vbo;
+        }
+        uintptr_t shifted = (uintptr_t)(a->offset + (uint64_t)(int64_t)bv * (uint64_t)a->stride);
+        if (a->is_int) glVertexAttribIPointer((GLuint)i, a->size, a->type, a->stride, (const void *)shifted);
+        else           glVertexAttribPointer((GLuint)i, a->size, a->type, a->normalized, a->stride, (const void *)shifted);
+    }
+    if (cur_vbo != st->bound_array_vbo) {
+        glBindBuffer(GL_ARRAY_BUFFER, st->bound_array_vbo);
+    }
+    vs->applied_bv = bv;
 }
 #endif
 
@@ -860,7 +978,8 @@ static void hle_glTexBuffer(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
 #if defined(MEW_USE_GLES3)
     SdlGlState *st = (SdlGlState *)vm->gl_state;
     st->bound_tbo_buf = (uint32_t)w64_arg(vm,c,2);
-    es3_upload_tbo_shadow(st);
+    st->tbo_needs_realloc = true;
+    es3_mark_tbo_dirty(st, 0, st->tbo_shadow_len);
 #elif defined(_WIN32)
     GL_PROC_TYPED(void, glTexBuffer, (GLenum, GLenum, GLuint));
     pfn_glTexBuffer fn = GET_WIN_GL(glTexBuffer);
@@ -1204,8 +1323,9 @@ static void hle_glUniformVecF(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; int comps = (int)(uintptr_t)ud;
     int32_t loc = (int32_t)w64_arg(vm,c,0), cnt = (int32_t)w64_arg(vm,c,1); uint64_t p = w64_arg(vm,c,2);
     if (cnt <= 0 || !p) return;
-    float *buf = (float *)malloc((size_t)cnt * (size_t)comps * 4u);
-    mew_vm_read(vm, p, buf, (size_t)cnt * (size_t)comps * 4u);
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
+    const float *buf = (const float *)gl_guest_read_fast(vm, st, p, (size_t)cnt * (size_t)comps * 4u);
+    if (!buf) return;
 #if defined(MEW_USE_GLES3)
     if (comps==1) glUniform1fv(loc,cnt,buf); else if (comps==2) glUniform2fv(loc,cnt,buf);
     else if (comps==3) glUniform3fv(loc,cnt,buf); else glUniform4fv(loc,cnt,buf);
@@ -1215,14 +1335,14 @@ static void hle_glUniformVecF(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     pfn_glUniformFv fn = (pfn_glUniformFv)(vm->host.gl_get_proc ? vm->host.gl_get_proc(vm->host.host_ctx, nm) : NULL);
     if (fn) fn(loc, cnt, buf);
 #endif
-    free(buf);
 }
 static void hle_glUniformVecI(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; int comps = (int)(uintptr_t)ud;
     int32_t loc = (int32_t)w64_arg(vm,c,0), cnt = (int32_t)w64_arg(vm,c,1); uint64_t p = w64_arg(vm,c,2);
     if (cnt <= 0 || !p) return;
-    int32_t *buf = (int32_t *)malloc((size_t)cnt * (size_t)comps * 4u);
-    mew_vm_read(vm, p, buf, (size_t)cnt * (size_t)comps * 4u);
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
+    const int32_t *buf = (const int32_t *)gl_guest_read_fast(vm, st, p, (size_t)cnt * (size_t)comps * 4u);
+    if (!buf) return;
 #if defined(MEW_USE_GLES3)
     if (comps==1) glUniform1iv(loc,cnt,buf); else if (comps==2) glUniform2iv(loc,cnt,buf);
     else if (comps==3) glUniform3iv(loc,cnt,buf); else glUniform4iv(loc,cnt,buf);
@@ -1232,14 +1352,14 @@ static void hle_glUniformVecI(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     pfn_glUniformIv fn = (pfn_glUniformIv)(vm->host.gl_get_proc ? vm->host.gl_get_proc(vm->host.host_ctx, nm) : NULL);
     if (fn) fn(loc, cnt, buf);
 #endif
-    free(buf);
 }
 static void hle_glUniformVecUI(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; int comps = (int)(uintptr_t)ud;
     int32_t loc = (int32_t)w64_arg(vm,c,0), cnt = (int32_t)w64_arg(vm,c,1); uint64_t p = w64_arg(vm,c,2);
     if (cnt <= 0 || !p) return;
-    uint32_t *buf = (uint32_t *)malloc((size_t)cnt * (size_t)comps * 4u);
-    mew_vm_read(vm, p, buf, (size_t)cnt * (size_t)comps * 4u);
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
+    const uint32_t *buf = (const uint32_t *)gl_guest_read_fast(vm, st, p, (size_t)cnt * (size_t)comps * 4u);
+    if (!buf) return;
 #if defined(MEW_USE_GLES3)
     if (comps==1) glUniform1uiv(loc,cnt,buf); else if (comps==2) glUniform2uiv(loc,cnt,buf);
     else if (comps==3) glUniform3uiv(loc,cnt,buf); else glUniform4uiv(loc,cnt,buf);
@@ -1249,14 +1369,14 @@ static void hle_glUniformVecUI(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     pfn_glUniformUiv fn = (pfn_glUniformUiv)(vm->host.gl_get_proc ? vm->host.gl_get_proc(vm->host.host_ctx, nm) : NULL);
     if (fn) fn(loc, cnt, buf);
 #endif
-    free(buf);
 }
 static void hle_glUniformMatrix2x4fv(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     int32_t loc=(int32_t)w64_arg(vm,c,0), cnt=(int32_t)w64_arg(vm,c,1); uint8_t tr=(uint8_t)w64_arg(vm,c,2); uint64_t p=w64_arg(vm,c,3);
     if (cnt <= 0 || !p) return;
-    float *buf = (float *)malloc((size_t)cnt * 32u);
-    mew_vm_read(vm, p, buf, (size_t)cnt * 32u);
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
+    const float *buf = (const float *)gl_guest_read_fast(vm, st, p, (size_t)cnt * 32u);
+    if (!buf) return;
 #if defined(MEW_USE_GLES3)
     glUniformMatrix2x4fv(loc, cnt, tr, buf);
 #elif defined(_WIN32)
@@ -1264,14 +1384,14 @@ static void hle_glUniformMatrix2x4fv(MewVm *vm, MewCpu *c, uint32_t id, void *ud
     pfn_glUniformMatrix2x4fv fn = GET_WIN_GL(glUniformMatrix2x4fv);
     if (fn) fn(loc, cnt, tr, buf);
 #endif
-    free(buf);
 }
 static void hle_glUniformMatrix4fv(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     int32_t loc=(int32_t)w64_arg(vm,c,0), cnt=(int32_t)w64_arg(vm,c,1); uint8_t tr=(uint8_t)w64_arg(vm,c,2); uint64_t p=w64_arg(vm,c,3);
     if (cnt <= 0 || !p) return;
-    float *buf = (float *)malloc((size_t)cnt * 64u);
-    mew_vm_read(vm, p, buf, (size_t)cnt * 64u);
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
+    const float *buf = (const float *)gl_guest_read_fast(vm, st, p, (size_t)cnt * 64u);
+    if (!buf) return;
 #if defined(MEW_USE_GLES3)
     glUniformMatrix4fv(loc, cnt, tr, buf);
 #elif defined(_WIN32)
@@ -1279,7 +1399,6 @@ static void hle_glUniformMatrix4fv(MewVm *vm, MewCpu *c, uint32_t id, void *ud) 
     pfn_glUniformMatrix4fv fn = GET_WIN_GL(glUniformMatrix4fv);
     if (fn) fn(loc, cnt, tr, buf);
 #endif
-    free(buf);
 }
 
 /* Buffers, VAOs, Framebuffers & Draw Calls */
@@ -1326,50 +1445,58 @@ static void hle_glBindBuffer(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
 }
 static void hle_glBufferData(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
     uint32_t tgt=(uint32_t)w64_arg(vm,c,0), usage=(uint32_t)w64_arg(vm,c,3);
     int64_t sz=(int64_t)w64_arg(vm,c,1); uint64_t p=w64_arg(vm,c,2);
-    uint8_t *tmp = NULL;
-    if (p && sz > 0) { tmp=(uint8_t*)malloc((size_t)sz); if(tmp) mew_vm_read(vm,p,tmp,(size_t)sz); }
 #if defined(MEW_USE_GLES3)
     if (tgt == 0x8C2Au) {
-        SdlGlState *st = (SdlGlState *)vm->gl_state;
-        free(st->tbo_shadow_data);
-        st->tbo_shadow_data = (sz > 0) ? (uint8_t *)calloc(1, (size_t)sz) : NULL;
-        st->tbo_shadow_len = (sz > 0) ? (size_t)sz : 0;
-        if (st->tbo_shadow_data && tmp) memcpy(st->tbo_shadow_data, tmp, (size_t)sz);
-        es3_upload_tbo_shadow(st);
-        free(tmp);
+        if (sz > 0) {
+            size_t nfloats = ((size_t)sz + 3u) / 4u;
+            size_t rows = (nfloats + 1023u) / 1024u;
+            if (rows < 1u) rows = 1u;
+            size_t padded = rows * 4096u;
+            if (padded > st->tbo_shadow_cap) {
+                uint8_t *nb = (uint8_t *)realloc(st->tbo_shadow_data, padded);
+                if (nb) { st->tbo_shadow_data = nb; st->tbo_shadow_cap = padded; }
+            }
+            st->tbo_shadow_len = st->tbo_shadow_data ? (size_t)sz : 0;
+            if (st->tbo_shadow_data) {
+                if (p) mew_vm_read(vm, p, st->tbo_shadow_data, (size_t)sz);
+                if (padded > (size_t)sz) memset(st->tbo_shadow_data + sz, 0, padded - (size_t)sz);
+                st->tbo_needs_realloc = true;
+                es3_mark_tbo_dirty(st, 0, (size_t)sz);
+            }
+        } else {
+            st->tbo_shadow_len = 0;
+        }
         return;
     }
+    const void *tmp = (p && sz > 0) ? gl_guest_read_fast(vm, st, p, (size_t)sz) : NULL;
     glBufferData(tgt, (GLsizeiptr)sz, tmp, usage);
 #elif defined(_WIN32)
+    const void *tmp = (p && sz > 0) ? gl_guest_read_fast(vm, st, p, (size_t)sz) : NULL;
     GL_PROC_TYPED(void, glBufferData, (GLenum,GLsizeiptr,const void*,GLenum)); pfn_glBufferData fn=GET_WIN_GL(glBufferData); if(fn) fn(tgt,(GLsizeiptr)sz,tmp,usage);
 #endif
-    free(tmp);
 }
 static void hle_glBufferSubData(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
     uint32_t tgt=(uint32_t)w64_arg(vm,c,0); int64_t off=(int64_t)w64_arg(vm,c,1), sz=(int64_t)w64_arg(vm,c,2); uint64_t p=w64_arg(vm,c,3);
     if (!p || sz <= 0) return;
-    uint8_t *tmp=(uint8_t*)malloc((size_t)sz);
-    if (tmp) {
-        mew_vm_read(vm, p, tmp, (size_t)sz);
 #if defined(MEW_USE_GLES3)
-        if (tgt == 0x8C2Au) {
-            SdlGlState *st = (SdlGlState *)vm->gl_state;
-            if (st->tbo_shadow_data && off >= 0 && (size_t)(off + sz) <= st->tbo_shadow_len) {
-                memcpy(st->tbo_shadow_data + off, tmp, (size_t)sz);
-                es3_upload_tbo_shadow(st);
-            }
-            free(tmp);
-            return;
+    if (tgt == 0x8C2Au) {
+        if (st->tbo_shadow_data && off >= 0 && (size_t)(off + sz) <= st->tbo_shadow_len) {
+            mew_vm_read(vm, p, st->tbo_shadow_data + off, (size_t)sz);
+            es3_mark_tbo_dirty(st, (size_t)off, (size_t)(off + sz));
         }
-        glBufferSubData(tgt, (GLintptr)off, (GLsizeiptr)sz, tmp);
-#elif defined(_WIN32)
-        GL_PROC_TYPED(void, glBufferSubData, (GLenum,GLintptr,GLsizeiptr,const void*)); pfn_glBufferSubData fn=GET_WIN_GL(glBufferSubData); if(fn) fn(tgt,(GLintptr)off,(GLsizeiptr)sz,tmp);
-#endif
-        free(tmp);
+        return;
     }
+    const void *tmp = gl_guest_read_fast(vm, st, p, (size_t)sz);
+    if (tmp) glBufferSubData(tgt, (GLintptr)off, (GLsizeiptr)sz, tmp);
+#elif defined(_WIN32)
+    const void *tmp = gl_guest_read_fast(vm, st, p, (size_t)sz);
+    GL_PROC_TYPED(void, glBufferSubData, (GLenum,GLintptr,GLsizeiptr,const void*)); pfn_glBufferSubData fn=GET_WIN_GL(glBufferSubData); if(fn && tmp) fn(tgt,(GLintptr)off,(GLsizeiptr)sz,tmp);
+#endif
 }
 static void hle_glGenVertexArrays(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
@@ -1411,6 +1538,9 @@ static void hle_glEnableVertexAttribArray(MewVm *vm, MewCpu *c, uint32_t id, voi
     (void)id; (void)ud;
     SdlGlState *st = (SdlGlState *)vm->gl_state;
     uint32_t idx = (uint32_t)w64_arg(vm,c,0);
+#if defined(MEW_USE_GLES3)
+    es3_apply_vao_bv(st, 0);
+#endif
     if (st->bound_vao < 64 && idx < 16) st->vaos[st->bound_vao].attr[idx].enabled = true;
 #if defined(MEW_USE_GLES3)
     glEnableVertexAttribArray((GLuint)idx);
@@ -1422,6 +1552,9 @@ static void hle_glDisableVertexAttribArray(MewVm *vm, MewCpu *c, uint32_t id, vo
     (void)id; (void)ud;
     SdlGlState *st = (SdlGlState *)vm->gl_state;
     uint32_t idx = (uint32_t)w64_arg(vm,c,0);
+#if defined(MEW_USE_GLES3)
+    es3_apply_vao_bv(st, 0);
+#endif
     if (st->bound_vao < 64 && idx < 16) st->vaos[st->bound_vao].attr[idx].enabled = false;
 #if defined(MEW_USE_GLES3)
     glDisableVertexAttribArray((GLuint)idx);
@@ -1435,6 +1568,9 @@ static void hle_glVertexAttribPointer(MewVm *vm, MewCpu *c, uint32_t id, void *u
     uint32_t idx=(uint32_t)w64_arg(vm,c,0); int32_t sz=(int32_t)w64_arg(vm,c,1);
     uint32_t typ=(uint32_t)w64_arg(vm,c,2); uint8_t norm=(uint8_t)w64_arg(vm,c,3);
     int32_t str=(int32_t)w64_arg(vm,c,4); uint64_t off=w64_arg(vm,c,5);
+#if defined(MEW_USE_GLES3)
+    es3_apply_vao_bv(st, 0);
+#endif
     if (st->bound_vao < 64 && idx < 16) {
         MewVaoAttrib *a = &st->vaos[st->bound_vao].attr[idx];
         a->is_int = false; a->size = sz; a->type = typ; a->normalized = norm;
@@ -1453,6 +1589,9 @@ static void hle_glVertexAttribIPointer(MewVm *vm, MewCpu *c, uint32_t id, void *
     SdlGlState *st = (SdlGlState *)vm->gl_state;
     uint32_t idx=(uint32_t)w64_arg(vm,c,0); int32_t sz=(int32_t)w64_arg(vm,c,1);
     uint32_t typ=(uint32_t)w64_arg(vm,c,2); int32_t str=(int32_t)w64_arg(vm,c,3); uint64_t off=w64_arg(vm,c,4);
+#if defined(MEW_USE_GLES3)
+    es3_apply_vao_bv(st, 0);
+#endif
     if (st->bound_vao < 64 && idx < 16) {
         MewVaoAttrib *a = &st->vaos[st->bound_vao].attr[idx];
         a->is_int = true; a->size = sz; a->type = typ; a->normalized = 0;
@@ -1470,6 +1609,9 @@ static void hle_glVertexAttribDivisor(MewVm *vm, MewCpu *c, uint32_t id, void *u
     (void)id; (void)ud;
     SdlGlState *st = (SdlGlState *)vm->gl_state;
     uint32_t idx=(uint32_t)w64_arg(vm,c,0), div=(uint32_t)w64_arg(vm,c,1);
+#if defined(MEW_USE_GLES3)
+    es3_apply_vao_bv(st, 0);
+#endif
     if (st->bound_vao < 64 && idx < 16) st->vaos[st->bound_vao].attr[idx].divisor = div;
 #if defined(MEW_USE_GLES3)
     glVertexAttribDivisor((GLuint)idx,(GLuint)div);
@@ -1538,14 +1680,24 @@ static void hle_glCheckFramebufferStatus(MewVm *vm, MewCpu *c, uint32_t id, void
 static void hle_glDrawArrays(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     vm->draw_call_count++;
-#if defined(_WIN32) || defined(MEW_USE_GLES3)
+#if defined(MEW_USE_GLES3)
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
+    es3_flush_tbo_if_dirty(st);
+    es3_apply_vao_bv(st, 0);
+    glDrawArrays((GLenum)w64_arg(vm,c,0), (GLint)w64_arg(vm,c,1), (GLsizei)w64_arg(vm,c,2));
+#elif defined(_WIN32)
     glDrawArrays((GLenum)w64_arg(vm,c,0), (GLint)w64_arg(vm,c,1), (GLsizei)w64_arg(vm,c,2));
 #endif
 }
 static void hle_glDrawElements(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     vm->draw_call_count++;
-#if defined(_WIN32) || defined(MEW_USE_GLES3)
+#if defined(MEW_USE_GLES3)
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
+    es3_flush_tbo_if_dirty(st);
+    es3_apply_vao_bv(st, 0);
+    glDrawElements((GLenum)w64_arg(vm,c,0), (GLsizei)w64_arg(vm,c,1), (GLenum)w64_arg(vm,c,2), (const void*)(uintptr_t)w64_arg(vm,c,3));
+#elif defined(_WIN32)
     glDrawElements((GLenum)w64_arg(vm,c,0), (GLsizei)w64_arg(vm,c,1), (GLenum)w64_arg(vm,c,2), (const void*)(uintptr_t)w64_arg(vm,c,3));
 #endif
 }
@@ -1553,6 +1705,9 @@ static void hle_glDrawArraysInstanced(MewVm *vm, MewCpu *c, uint32_t id, void *u
     (void)id; (void)ud;
     vm->draw_call_count++;
 #if defined(MEW_USE_GLES3)
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
+    es3_flush_tbo_if_dirty(st);
+    es3_apply_vao_bv(st, 0);
     glDrawArraysInstanced((GLenum)w64_arg(vm,c,0),(GLint)w64_arg(vm,c,1),(GLsizei)w64_arg(vm,c,2),(GLsizei)w64_arg(vm,c,3));
 #elif defined(_WIN32)
     GL_PROC_TYPED(void, glDrawArraysInstanced, (GLenum,GLint,GLsizei,GLsizei));
@@ -1728,8 +1883,13 @@ static void hle_glMapBufferRange(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     SdlGlState *st = (SdlGlState *)vm->gl_state;
     uint32_t tgt=(uint32_t)w64_arg(vm,c,0); int64_t off=(int64_t)w64_arg(vm,c,1), len=(int64_t)w64_arg(vm,c,2);
     int slot = map_slot_for_tgt(tgt);
-    if (st->map_va[slot]) mew_vm_heap_free(vm, st->map_va[slot]);
-    st->map_va[slot] = mew_vm_heap_alloc(vm, len > 0 ? (uint64_t)len : 16, true);
+    int64_t need = len > 0 ? len : 16;
+    if (!st->map_va[slot] || need > st->map_cap[slot]) {
+        if (st->map_va[slot]) mew_vm_heap_free(vm, st->map_va[slot]);
+        int64_t alloc_sz = need < 262144 ? 262144 : need;
+        st->map_va[slot] = mew_vm_heap_alloc(vm, (uint64_t)alloc_sz, false);
+        st->map_cap[slot] = st->map_va[slot] ? alloc_sz : 0;
+    }
     st->map_off[slot] = off; st->map_len[slot] = len; st->map_tgt[slot] = tgt;
     st->map_flushed[slot] = false;
     w64_ret(c, st->map_va[slot]);
@@ -1741,25 +1901,23 @@ static void hle_glFlushMappedBufferRange(MewVm *vm, MewCpu *c, uint32_t id, void
     int slot = map_slot_for_tgt(tgt);
     if (!st->map_va[slot] || len <= 0) return;
     st->map_flushed[slot] = true;
-    uint8_t *tmp = (uint8_t*)malloc((size_t)len);
-    if (tmp) {
-        mew_vm_read(vm, st->map_va[slot] + (uint64_t)off, tmp, (size_t)len);
 #if defined(MEW_USE_GLES3)
-        if (tgt == 0x8C2Au) {
-            if (st->tbo_shadow_data && st->map_off[slot] + off >= 0 && (size_t)(st->map_off[slot] + off + len) <= st->tbo_shadow_len) {
-                memcpy(st->tbo_shadow_data + st->map_off[slot] + off, tmp, (size_t)len);
-                es3_upload_tbo_shadow(st);
-            }
-        } else {
-            glBufferSubData(tgt, (GLintptr)(st->map_off[slot] + off), (GLsizeiptr)len, tmp);
+    if (tgt == 0x8C2Au) {
+        int64_t dst_off = st->map_off[slot] + off;
+        if (st->tbo_shadow_data && dst_off >= 0 && (size_t)(dst_off + len) <= st->tbo_shadow_len) {
+            mew_vm_read(vm, st->map_va[slot] + (uint64_t)off, st->tbo_shadow_data + dst_off, (size_t)len);
+            es3_mark_tbo_dirty(st, (size_t)dst_off, (size_t)(dst_off + len));
         }
-#elif defined(_WIN32)
-        GL_PROC_TYPED(void, glBufferSubData, (GLenum,GLintptr,GLsizeiptr,const void*));
-        pfn_glBufferSubData fn=GET_WIN_GL(glBufferSubData);
-        if(fn) fn(tgt, (GLintptr)(st->map_off[slot] + off), (GLsizeiptr)len, tmp);
-#endif
-        free(tmp);
+        return;
     }
+    const void *tmp = gl_guest_read_fast(vm, st, st->map_va[slot] + (uint64_t)off, (size_t)len);
+    if (tmp) glBufferSubData(tgt, (GLintptr)(st->map_off[slot] + off), (GLsizeiptr)len, tmp);
+#elif defined(_WIN32)
+    const void *tmp = gl_guest_read_fast(vm, st, st->map_va[slot] + (uint64_t)off, (size_t)len);
+    GL_PROC_TYPED(void, glBufferSubData, (GLenum,GLintptr,GLsizeiptr,const void*));
+    pfn_glBufferSubData fn=GET_WIN_GL(glBufferSubData);
+    if(fn && tmp) fn(tgt, (GLintptr)(st->map_off[slot] + off), (GLsizeiptr)len, tmp);
+#endif
 }
 static void hle_glUnmapBuffer(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
@@ -1767,30 +1925,26 @@ static void hle_glUnmapBuffer(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     uint32_t tgt=(uint32_t)w64_arg(vm,c,0);
     int slot = map_slot_for_tgt(tgt);
     if (st->map_va[slot] && st->map_len[slot] > 0 && !st->map_flushed[slot]) {
-        uint8_t *tmp = (uint8_t*)malloc((size_t)st->map_len[slot]);
-        if (tmp) {
-            mew_vm_read(vm, st->map_va[slot], tmp, (size_t)st->map_len[slot]);
 #if defined(MEW_USE_GLES3)
-            if (tgt == 0x8C2Au) {
-                if (st->tbo_shadow_data && st->map_off[slot] >= 0 && (size_t)(st->map_off[slot] + st->map_len[slot]) <= st->tbo_shadow_len) {
-                    memcpy(st->tbo_shadow_data + st->map_off[slot], tmp, (size_t)st->map_len[slot]);
-                    es3_upload_tbo_shadow(st);
-                }
-            } else {
-                glBufferSubData(tgt, (GLintptr)st->map_off[slot], (GLsizeiptr)st->map_len[slot], tmp);
+        if (tgt == 0x8C2Au) {
+            if (st->tbo_shadow_data && st->map_off[slot] >= 0 && (size_t)(st->map_off[slot] + st->map_len[slot]) <= st->tbo_shadow_len) {
+                mew_vm_read(vm, st->map_va[slot], st->tbo_shadow_data + st->map_off[slot], (size_t)st->map_len[slot]);
+                es3_mark_tbo_dirty(st, (size_t)st->map_off[slot], (size_t)(st->map_off[slot] + st->map_len[slot]));
             }
-#elif defined(_WIN32)
-            GL_PROC_TYPED(void, glBufferSubData, (GLenum,GLintptr,GLsizeiptr,const void*));
-            pfn_glBufferSubData fn=GET_WIN_GL(glBufferSubData);
-            if(fn) fn(tgt, (GLintptr)st->map_off[slot], (GLsizeiptr)st->map_len[slot], tmp);
-#endif
-            free(tmp);
+        } else {
+            const void *tmp = gl_guest_read_fast(vm, st, st->map_va[slot], (size_t)st->map_len[slot]);
+            if (tmp) glBufferSubData(tgt, (GLintptr)st->map_off[slot], (GLsizeiptr)st->map_len[slot], tmp);
         }
+#elif defined(_WIN32)
+        const void *tmp = gl_guest_read_fast(vm, st, st->map_va[slot], (size_t)st->map_len[slot]);
+        GL_PROC_TYPED(void, glBufferSubData, (GLenum,GLintptr,GLsizeiptr,const void*));
+        pfn_glBufferSubData fn=GET_WIN_GL(glBufferSubData);
+        if(fn && tmp) fn(tgt, (GLintptr)st->map_off[slot], (GLsizeiptr)st->map_len[slot], tmp);
+#endif
     }
-    if (st->map_va[slot]) {
-        mew_vm_heap_free(vm, st->map_va[slot]);
-        st->map_va[slot] = 0; st->map_len[slot] = 0; st->map_flushed[slot] = false;
-    }
+    /* Keep st->map_va[slot] allocated for reuse — avoids per-frame heap_free & global TLB flushes! */
+    st->map_len[slot] = 0;
+    st->map_flushed[slot] = false;
     w64_ret(c, 1);
 }
 static void hle_glDrawElementsBaseVertex(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
@@ -1801,29 +1955,9 @@ static void hle_glDrawElementsBaseVertex(MewVm *vm, MewCpu *c, uint32_t id, void
     uint64_t idx=w64_arg(vm,c,3);
 #if defined(MEW_USE_GLES3)
     SdlGlState *st = (SdlGlState *)vm->gl_state;
-    if (bv != 0 && st->bound_vao < 64) {
-        MewVaoState *vs = &st->vaos[st->bound_vao];
-        uint32_t saved_vbo = st->bound_array_vbo;
-        for (int i = 0; i < 16; ++i) {
-            MewVaoAttrib *a = &vs->attr[i];
-            if (!a->enabled || a->divisor != 0 || a->stride <= 0) continue;
-            glBindBuffer(GL_ARRAY_BUFFER, a->vbo);
-            uintptr_t shifted = (uintptr_t)(a->offset + (uint64_t)(int64_t)bv * (uint64_t)a->stride);
-            if (a->is_int) glVertexAttribIPointer((GLuint)i, a->size, a->type, a->stride, (const void *)shifted);
-            else           glVertexAttribPointer((GLuint)i, a->size, a->type, a->normalized, a->stride, (const void *)shifted);
-        }
-        glDrawElements((GLenum)mode,(GLsizei)cnt,(GLenum)typ,(const void*)(uintptr_t)idx);
-        for (int i = 0; i < 16; ++i) {
-            MewVaoAttrib *a = &vs->attr[i];
-            if (!a->enabled || a->divisor != 0 || a->stride <= 0) continue;
-            glBindBuffer(GL_ARRAY_BUFFER, a->vbo);
-            if (a->is_int) glVertexAttribIPointer((GLuint)i, a->size, a->type, a->stride, (const void *)(uintptr_t)a->offset);
-            else           glVertexAttribPointer((GLuint)i, a->size, a->type, a->normalized, a->stride, (const void *)(uintptr_t)a->offset);
-        }
-        glBindBuffer(GL_ARRAY_BUFFER, saved_vbo);
-    } else {
-        glDrawElements((GLenum)mode,(GLsizei)cnt,(GLenum)typ,(const void*)(uintptr_t)idx);
-    }
+    es3_flush_tbo_if_dirty(st);
+    es3_apply_vao_bv(st, bv);
+    glDrawElements((GLenum)mode,(GLsizei)cnt,(GLenum)typ,(const void*)(uintptr_t)idx);
 #elif defined(_WIN32)
     GL_PROC_TYPED(void, glDrawElementsBaseVertex, (GLenum,GLsizei,GLenum,const void*,GLint));
     pfn_glDrawElementsBaseVertex fn=GET_WIN_GL(glDrawElementsBaseVertex);
@@ -1862,6 +1996,9 @@ static void hle_glDrawElementsInstanced(MewVm *vm, MewCpu *c, uint32_t id, void 
     (void)id; (void)ud;
     vm->draw_call_count++;
 #if defined(MEW_USE_GLES3)
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
+    es3_flush_tbo_if_dirty(st);
+    es3_apply_vao_bv(st, 0);
     glDrawElementsInstanced((GLenum)w64_arg(vm,c,0),(GLsizei)w64_arg(vm,c,1),(GLenum)w64_arg(vm,c,2),(const void*)(uintptr_t)w64_arg(vm,c,3),(GLsizei)w64_arg(vm,c,4));
 #elif defined(_WIN32)
     GL_PROC_TYPED(void, glDrawElementsInstanced, (GLenum,GLsizei,GLenum,const void*,GLsizei));
@@ -1877,6 +2014,7 @@ void mew_sdl_gl_init(MewVm *vm) {
 void mew_sdl_gl_destroy(MewVm *vm) {
     SdlGlState *st = (SdlGlState *)vm->gl_state;
     if (st) {
+        free(st->scratch);
         free(st->tbo_shadow_data);
         free(st);
     }

@@ -123,6 +123,42 @@ void mew_vm_destroy(MewVm *vm) {
     vm->quit_requested = true;
     mew_sdl_gl_destroy(vm);
     mew_win32_destroy(vm);
+    /* First release any remaining contiguous allocations (e.g. unfreed stacks) & exe_host cleanly */
+    for (uint32_t b = 0; b < MEW_ALLOC_BUCKETS; ++b) {
+        MewAllocRec *r = vm->alloc_buckets[b];
+        while (r) {
+            MewAllocRec *nx = r->next;
+            if (r->contiguous_host) {
+                uint64_t p0 = r->va >> MEW_VM_PAGE_SHIFT;
+                uint64_t p1 = p0 + (uint64_t)r->pages;
+                for (uint64_t p = p0; p < p1; ++p) {
+                    MewPageL2 *pt = vm->l1_pages[p >> MEW_VM_L2_BITS];
+                    if (pt) pt->pages[p & MEW_VM_L2_MASK] = NULL;
+                }
+                free(r->contiguous_host);
+            }
+            free(r);
+            r = nx;
+        }
+        vm->alloc_buckets[b] = NULL;
+    }
+    if (vm->exe_host) {
+        uint64_t p0 = vm->exe_base >> MEW_VM_PAGE_SHIFT;
+        uint64_t p1 = p0 + (vm->exe_host_size >> MEW_VM_PAGE_SHIFT);
+        for (uint64_t p = p0; p < p1; ++p) {
+            MewPageL2 *pt = vm->l1_pages[p >> MEW_VM_L2_BITS];
+            if (pt) pt->pages[p & MEW_VM_L2_MASK] = NULL;
+        }
+        free(vm->exe_host);
+        vm->exe_host = NULL;
+        vm->exe_host_size = 0;
+    }
+    for (uint32_t q = 0; q < 64u; ++q) {
+        if (vm->page_quarantine[q]) {
+            free(vm->page_quarantine[q]);
+            vm->page_quarantine[q] = NULL;
+        }
+    }
     for (uint32_t l1 = 0; l1 < MEW_VM_L1_COUNT; ++l1) {
         MewPageL2 *pt = vm->l1_pages[l1];
         if (pt) {
@@ -147,11 +183,6 @@ void mew_vm_destroy(MewVm *vm) {
             free(dt);
             vm->l1_dec[l1] = NULL;
         }
-    }
-    for (uint32_t b = 0; b < MEW_ALLOC_BUCKETS; ++b) {
-        MewAllocRec *r = vm->alloc_buckets[b];
-        while (r) { MewAllocRec *nx = r->next; free(r); r = nx; }
-        vm->alloc_buckets[b] = NULL;
     }
     if (vm->heap_state) {
         free(vm->heap_state);
@@ -301,7 +332,68 @@ uint64_t mew_vm_alloc_pages(MewVm *vm, uint64_t size, uint8_t prot) {
     return va;
 }
 
-static void unmap_page_range_locked(MewVm *vm, uint64_t p0, uint64_t p1) {
+static void quarantine_free_locked(MewVm *vm, void *ptr) {
+    if (!ptr) return;
+    uint32_t pos = vm->page_quarantine_pos & 63u;
+    if (vm->page_quarantine[pos]) free(vm->page_quarantine[pos]);
+    vm->page_quarantine[pos] = ptr;
+    vm->page_quarantine_pos = (pos + 1u) & 63u;
+}
+
+static uint64_t mew_vm_map_contiguous_at(MewVm *vm, uint64_t va, uint64_t size, uint8_t **out_host) {
+    if (!vm || size == 0) return 0;
+    mew_vm_lock(vm);
+    uint64_t start = va & ~(uint64_t)MEW_VM_PAGE_MASK;
+    uint64_t end   = align_up_64k(va + size);
+    if (end > MEW_VM_MAX_ADDR || end < start) {
+        mew_vm_unlock(vm);
+        return 0;
+    }
+    uint64_t total = end - start;
+    uint8_t *host = (uint8_t *)calloc(1, (size_t)total);
+    if (!host) { mew_vm_unlock(vm); return 0; }
+    uint64_t p0 = start >> MEW_VM_PAGE_SHIFT;
+    uint64_t p1 = end >> MEW_VM_PAGE_SHIFT;
+    for (uint64_t p = p0; p < p1; ++p) {
+        uint64_t l1 = p >> MEW_VM_L2_BITS;
+        uint64_t l2 = p & MEW_VM_L2_MASK;
+        MewPageL2 *pt = vm->l1_pages[l1];
+        if (!pt) {
+            pt = (MewPageL2 *)calloc(1, sizeof(MewPageL2));
+            if (!pt) { free(host); mew_vm_unlock(vm); return 0; }
+            __atomic_store_n(&vm->l1_pages[l1], pt, __ATOMIC_RELEASE);
+        }
+        uint8_t *slice = host + ((p - p0) << MEW_VM_PAGE_SHIFT);
+        __atomic_store_n(&pt->pages[l2], slice, __ATOMIC_RELEASE);
+        vm->committed_pages++;
+        if (vm->committed_pages > vm->peak_committed_pages)
+            vm->peak_committed_pages = vm->committed_pages;
+    }
+    if (out_host) *out_host = host;
+    mew_vm_unlock(vm);
+    return start;
+}
+
+static uint64_t mew_vm_alloc_contiguous_pages(MewVm *vm, uint64_t size, uint8_t **out_host) {
+    uint64_t va = mew_vm_reserve_va(vm, size);
+    if (!va) return 0;
+    uint64_t aligned = align_up_64k(size);
+    uint8_t *host = NULL;
+    if (!mew_vm_map_contiguous_at(vm, va, aligned, &host)) {
+        mew_vm_free_pages(vm, va);
+        return 0;
+    }
+    mew_vm_lock(vm);
+    uint32_t b = alloc_bucket_idx(va);
+    for (MewAllocRec *r = vm->alloc_buckets[b]; r; r = r->next) {
+        if (r->va == va) { r->contiguous_host = host; break; }
+    }
+    mew_vm_unlock(vm);
+    if (out_host) *out_host = host;
+    return va;
+}
+
+static void unmap_page_range_locked(MewVm *vm, uint64_t p0, uint64_t p1, bool free_individual_pages) {
     if (p1 > MEW_VM_PAGE_COUNT) p1 = MEW_VM_PAGE_COUNT;
     uint64_t p = p0;
     while (p < p1) {
@@ -319,8 +411,9 @@ static void unmap_page_range_locked(MewVm *vm, uint64_t p0, uint64_t p1) {
         while (p < l1_end) {
             l2 = p & MEW_VM_L2_MASK;
             if (pt && pt->pages[l2]) {
-                free(pt->pages[l2]);
+                uint8_t *old = pt->pages[l2];
                 __atomic_store_n(&pt->pages[l2], NULL, __ATOMIC_RELEASE);
+                if (free_individual_pages) quarantine_free_locked(vm, old);
                 if (vm->committed_pages > 0) vm->committed_pages--;
             }
             if (dt && dt->dec[l2]) {
@@ -341,7 +434,7 @@ void mew_vm_decommit_pages(MewVm *vm, uint64_t va, uint64_t size) {
     uint64_t e = (va + size) & ~(uint64_t)MEW_VM_PAGE_MASK;
     if (e <= s) return;
     mew_vm_lock(vm);
-    unmap_page_range_locked(vm, s >> MEW_VM_PAGE_SHIFT, e >> MEW_VM_PAGE_SHIFT);
+    unmap_page_range_locked(vm, s >> MEW_VM_PAGE_SHIFT, e >> MEW_VM_PAGE_SHIFT, true);
     mew_vm_unlock(vm);
 }
 
@@ -355,7 +448,11 @@ void mew_vm_free_pages(MewVm *vm, uint64_t va) {
             MewAllocRec *rec = *pp;
             *pp = rec->next;
             uint64_t p0 = rec->va >> MEW_VM_PAGE_SHIFT;
-            unmap_page_range_locked(vm, p0, p0 + (uint64_t)rec->pages);
+            unmap_page_range_locked(vm, p0, p0 + (uint64_t)rec->pages, rec->contiguous_host == NULL);
+            if (rec->contiguous_host) {
+                quarantine_free_locked(vm, rec->contiguous_host);
+                rec->contiguous_host = NULL;
+            }
             /* Insert into sorted free-VA list and coalesce adjacent ranges so VA never fragments! */
             MewFreeVa **head = vm_free_vas(vm);
             uint64_t r_start = rec->va;
@@ -805,11 +902,14 @@ bool mew_vm_load_exe(MewVm *vm, const char *exe_path) {
     uint32_t hdr_size   = rd32(opt + 60);
     uint32_t num_dirs   = rd32(opt + 108);
 
-    if (!mew_vm_map_at(vm, image_base, image_size, 7 /* R|W|X */)) {
+    uint8_t *exe_host = NULL;
+    if (!mew_vm_map_contiguous_at(vm, image_base, image_size, &exe_host)) {
         mew_vm_log(vm, "[pe] Failed to map image at 0x%llx (size=0x%x)",
                    (unsigned long long)image_base, image_size);
         free(raw); return false;
     }
+    vm->exe_host = exe_host;
+    vm->exe_host_size = align_up_64k(image_size);
     /* Copy PE headers */
     mew_vm_write(vm, image_base, raw, hdr_size < (uint32_t)fsz ? hdr_size : (uint32_t)fsz);
 
@@ -938,10 +1038,11 @@ static bool cpu_init_common(MewVm *vm, MewCpu *cpu, uint64_t start_rip, uint64_t
     if (!vm || !cpu) return false;
     memset(cpu, 0, sizeof(*cpu));
 
-    /* Allocate stack & TEB from recyclable page allocator so worker threads NEVER leak RAM! */
-    uint64_t stack_low = mew_vm_alloc_pages(vm, stack_sz, 3);
+    /* Allocate contiguous stack & TEB from recyclable page allocator (zero TLB lookups on stack!) */
+    uint8_t *stack_host = NULL;
+    uint64_t stack_low = mew_vm_alloc_contiguous_pages(vm, stack_sz, &stack_host);
     uint64_t teb_va    = mew_vm_alloc_pages(vm, MEW_VM_PAGE_SIZE, 3);
-    if (!stack_low || !teb_va) {
+    if (!stack_low || !stack_host || !teb_va) {
         if (stack_low) mew_vm_free_pages(vm, stack_low);
         if (teb_va) mew_vm_free_pages(vm, teb_va);
         return false;
@@ -992,11 +1093,15 @@ static bool cpu_init_common(MewVm *vm, MewCpu *cpu, uint64_t start_rip, uint64_t
     cpu->rflags       = 0x202;
     cpu->mxcsr        = 0x1F80;
     cpu->gs_base      = teb_va;
+    cpu->stack_host   = stack_host;
     cpu->stack_low    = stack_low;
     cpu->stack_size   = stack_sz;
     cpu->thread_id    = tid;
     cpu->tlb_epoch    = __atomic_load_n(&vm->tlb_epoch, __ATOMIC_ACQUIRE);
-    for (uint32_t i = 0; i < MEW_CPU_TLB_SIZE; ++i) cpu->tlb_tag[i] = ~0ULL;
+    for (uint32_t i = 0; i < MEW_CPU_TLB_SIZE; ++i) {
+        cpu->tlb[i].tag = ~0ULL;
+        cpu->tlb[i].ptr = NULL;
+    }
     return true;
 }
 

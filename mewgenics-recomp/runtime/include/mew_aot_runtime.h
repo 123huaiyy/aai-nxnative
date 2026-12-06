@@ -36,6 +36,7 @@ extern MewAotHostApi g_mew_aot_api __attribute__((visibility("hidden")));
 #define mew_aot_dispatch_call (g_mew_aot_api.dispatch_call)
 #define mew_aot_call_hle_at   (g_mew_aot_api.call_hle_at)
 #define mew_aot_tlb_miss      (g_mew_aot_api.tlb_miss)
+#define mew_aot_tlb_flush     (g_mew_aot_api.tlb_flush)
 #define mew_aot_rd_slow       (g_mew_aot_api.rd_slow)
 #define mew_aot_wr_slow       (g_mew_aot_api.wr_slow)
 #define mew_aot_rdx_slow      (g_mew_aot_api.rdx_slow)
@@ -70,6 +71,7 @@ extern "C" {
 #endif
 
 uint8_t *mew_aot_tlb_miss(MewVm *vm, MewCpu *c, uint64_t p) __attribute__((cold));
+void     mew_aot_tlb_flush(MewVm *vm, MewCpu *c) __attribute__((cold));
 bool     mew_aot_rd_slow(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint8_t sz, uint64_t *out) __attribute__((cold));
 bool     mew_aot_wr_slow(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint8_t sz, uint64_t v) __attribute__((cold));
 bool     mew_aot_rdx_slow(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint8_t sz, MewXmm *out) __attribute__((cold));
@@ -102,46 +104,73 @@ bool mew_aot_bt_mem(MewVm *vm, MewCpu *c, uint64_t ea, int64_t bit_idx, uint8_t 
 #endif
 #endif /* MEW_AOT_DYLIB */
 
-/* ---------- Per-Thread L1 Direct-Mapped Guest-Page TLB (4-insn fast path!) ---------- */
+/* ---------- Per-Thread 1024-Entry AoS L1 TLB + Contiguous Stack & EXE Direct Fast Paths ---------- */
 static inline void aot_tlb_sync(MewVm *vm, MewCpu *c) {
-    (void)vm; (void)c;
-}
-
-static inline uint8_t *aot_tlb_page(MewVm *vm, MewCpu *c, uint64_t p) {
-    uint32_t s = (uint32_t)p & MEW_CPU_TLB_MASK;
-    if (__builtin_expect(c->tlb_tag[s] == p && __atomic_load_n(&vm->tlb_epoch, __ATOMIC_RELAXED) == c->tlb_epoch, 1))
-        return c->tlb_ptr[s];
-    return mew_aot_tlb_miss(vm, c, p);
+    if (__builtin_expect(__atomic_load_n(&vm->tlb_epoch, __ATOMIC_RELAXED) != c->tlb_epoch, 0)) {
+        mew_aot_tlb_flush(vm, c);
+    }
 }
 
 static inline bool aot_rd8(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint64_t *out) {
-    uint8_t *pg = aot_tlb_page(vm, c, va >> MEW_VM_PAGE_SHIFT);
-    if (__builtin_expect(pg != NULL, 1)) { *out = pg[va & MEW_VM_PAGE_MASK]; return true; }
-    return mew_aot_rd_slow(vm, c, va, rip, 1, out);
+    uint64_t p = va >> MEW_VM_PAGE_SHIFT;
+    const MewTlbEntry *e = &c->tlb[(uint32_t)p & MEW_CPU_TLB_MASK];
+    uint8_t *pg;
+    if (__builtin_expect(e->tag == p, 1)) {
+        pg = e->ptr;
+    } else {
+        pg = mew_aot_tlb_miss(vm, c, p);
+        if (__builtin_expect(!pg, 0)) return mew_aot_rd_slow(vm, c, va, rip, 1, out);
+    }
+    *out = pg[va & MEW_VM_PAGE_MASK];
+    return true;
 }
 
 static inline bool aot_rd16(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint64_t *out) {
+    uint64_t p = va >> MEW_VM_PAGE_SHIFT;
     size_t off = (size_t)(va & MEW_VM_PAGE_MASK);
-    uint8_t *pg = aot_tlb_page(vm, c, va >> MEW_VM_PAGE_SHIFT);
-    if (__builtin_expect(pg != NULL && off <= MEW_VM_PAGE_SIZE - 2u, 1)) {
+    const MewTlbEntry *e = &c->tlb[(uint32_t)p & MEW_CPU_TLB_MASK];
+    uint8_t *pg;
+    if (__builtin_expect(e->tag == p, 1)) {
+        pg = e->ptr;
+    } else {
+        pg = mew_aot_tlb_miss(vm, c, p);
+        if (__builtin_expect(!pg, 0)) return mew_aot_rd_slow(vm, c, va, rip, 2, out);
+    }
+    if (__builtin_expect(off <= MEW_VM_PAGE_SIZE - 2u, 1)) {
         uint16_t v; __builtin_memcpy(&v, pg + off, 2); *out = v; return true;
     }
     return mew_aot_rd_slow(vm, c, va, rip, 2, out);
 }
 
 static inline bool aot_rd32(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint64_t *out) {
+    uint64_t p = va >> MEW_VM_PAGE_SHIFT;
     size_t off = (size_t)(va & MEW_VM_PAGE_MASK);
-    uint8_t *pg = aot_tlb_page(vm, c, va >> MEW_VM_PAGE_SHIFT);
-    if (__builtin_expect(pg != NULL && off <= MEW_VM_PAGE_SIZE - 4u, 1)) {
+    const MewTlbEntry *e = &c->tlb[(uint32_t)p & MEW_CPU_TLB_MASK];
+    uint8_t *pg;
+    if (__builtin_expect(e->tag == p, 1)) {
+        pg = e->ptr;
+    } else {
+        pg = mew_aot_tlb_miss(vm, c, p);
+        if (__builtin_expect(!pg, 0)) return mew_aot_rd_slow(vm, c, va, rip, 4, out);
+    }
+    if (__builtin_expect(off <= MEW_VM_PAGE_SIZE - 4u, 1)) {
         uint32_t v; __builtin_memcpy(&v, pg + off, 4); *out = v; return true;
     }
     return mew_aot_rd_slow(vm, c, va, rip, 4, out);
 }
 
 static inline bool aot_rd64(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint64_t *out) {
+    uint64_t p = va >> MEW_VM_PAGE_SHIFT;
     size_t off = (size_t)(va & MEW_VM_PAGE_MASK);
-    uint8_t *pg = aot_tlb_page(vm, c, va >> MEW_VM_PAGE_SHIFT);
-    if (__builtin_expect(pg != NULL && off <= MEW_VM_PAGE_SIZE - 8u, 1)) {
+    const MewTlbEntry *e = &c->tlb[(uint32_t)p & MEW_CPU_TLB_MASK];
+    uint8_t *pg;
+    if (__builtin_expect(e->tag == p, 1)) {
+        pg = e->ptr;
+    } else {
+        pg = mew_aot_tlb_miss(vm, c, p);
+        if (__builtin_expect(!pg, 0)) return mew_aot_rd_slow(vm, c, va, rip, 8, out);
+    }
+    if (__builtin_expect(off <= MEW_VM_PAGE_SIZE - 8u, 1)) {
         uint64_t v; __builtin_memcpy(&v, pg + off, 8); *out = v; return true;
     }
     return mew_aot_rd_slow(vm, c, va, rip, 8, out);
@@ -149,49 +178,164 @@ static inline bool aot_rd64(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uin
 
 static inline bool aot_rdx(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint8_t sz, MewXmm *out) {
     out->u64[0] = 0; out->u64[1] = 0;
+    uint64_t p = va >> MEW_VM_PAGE_SHIFT;
     size_t off = (size_t)(va & MEW_VM_PAGE_MASK);
-    uint8_t *pg = aot_tlb_page(vm, c, va >> MEW_VM_PAGE_SHIFT);
-    if (__builtin_expect(pg != NULL && off + sz <= MEW_VM_PAGE_SIZE, 1)) {
+    const MewTlbEntry *e = &c->tlb[(uint32_t)p & MEW_CPU_TLB_MASK];
+    uint8_t *pg;
+    if (__builtin_expect(e->tag == p, 1)) {
+        pg = e->ptr;
+    } else {
+        pg = mew_aot_tlb_miss(vm, c, p);
+        if (__builtin_expect(!pg, 0)) return mew_aot_rdx_slow(vm, c, va, rip, sz, out);
+    }
+    if (__builtin_expect(off + sz <= MEW_VM_PAGE_SIZE, 1)) {
         __builtin_memcpy(out->u8, pg + off, sz); return true;
     }
     return mew_aot_rdx_slow(vm, c, va, rip, sz, out);
 }
 
 static inline bool aot_wr8(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint64_t v) {
-    uint8_t *pg = aot_tlb_page(vm, c, va >> MEW_VM_PAGE_SHIFT);
-    if (__builtin_expect(pg != NULL, 1)) { pg[va & MEW_VM_PAGE_MASK] = (uint8_t)v; return true; }
-    return mew_aot_wr_slow(vm, c, va, rip, 1, v);
+    uint64_t p = va >> MEW_VM_PAGE_SHIFT;
+    const MewTlbEntry *e = &c->tlb[(uint32_t)p & MEW_CPU_TLB_MASK];
+    uint8_t *pg;
+    if (__builtin_expect(e->tag == p, 1)) {
+        pg = e->ptr;
+    } else {
+        pg = mew_aot_tlb_miss(vm, c, p);
+        if (__builtin_expect(!pg, 0)) return mew_aot_wr_slow(vm, c, va, rip, 1, v);
+    }
+    pg[va & MEW_VM_PAGE_MASK] = (uint8_t)v;
+    return true;
 }
 
 static inline bool aot_wr16(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint64_t v) {
     uint16_t t = (uint16_t)v;
+    uint64_t p = va >> MEW_VM_PAGE_SHIFT;
     size_t off = (size_t)(va & MEW_VM_PAGE_MASK);
-    uint8_t *pg = aot_tlb_page(vm, c, va >> MEW_VM_PAGE_SHIFT);
-    if (__builtin_expect(pg != NULL && off <= MEW_VM_PAGE_SIZE - 2u, 1)) { __builtin_memcpy(pg + off, &t, 2); return true; }
+    const MewTlbEntry *e = &c->tlb[(uint32_t)p & MEW_CPU_TLB_MASK];
+    uint8_t *pg;
+    if (__builtin_expect(e->tag == p, 1)) {
+        pg = e->ptr;
+    } else {
+        pg = mew_aot_tlb_miss(vm, c, p);
+        if (__builtin_expect(!pg, 0)) return mew_aot_wr_slow(vm, c, va, rip, 2, v);
+    }
+    if (__builtin_expect(off <= MEW_VM_PAGE_SIZE - 2u, 1)) { __builtin_memcpy(pg + off, &t, 2); return true; }
     return mew_aot_wr_slow(vm, c, va, rip, 2, v);
 }
 
 static inline bool aot_wr32(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint64_t v) {
     uint32_t t = (uint32_t)v;
+    uint64_t p = va >> MEW_VM_PAGE_SHIFT;
     size_t off = (size_t)(va & MEW_VM_PAGE_MASK);
-    uint8_t *pg = aot_tlb_page(vm, c, va >> MEW_VM_PAGE_SHIFT);
-    if (__builtin_expect(pg != NULL && off <= MEW_VM_PAGE_SIZE - 4u, 1)) { __builtin_memcpy(pg + off, &t, 4); return true; }
+    const MewTlbEntry *e = &c->tlb[(uint32_t)p & MEW_CPU_TLB_MASK];
+    uint8_t *pg;
+    if (__builtin_expect(e->tag == p, 1)) {
+        pg = e->ptr;
+    } else {
+        pg = mew_aot_tlb_miss(vm, c, p);
+        if (__builtin_expect(!pg, 0)) return mew_aot_wr_slow(vm, c, va, rip, 4, v);
+    }
+    if (__builtin_expect(off <= MEW_VM_PAGE_SIZE - 4u, 1)) { __builtin_memcpy(pg + off, &t, 4); return true; }
     return mew_aot_wr_slow(vm, c, va, rip, 4, v);
 }
 
 static inline bool aot_wr64(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint64_t v) {
+    uint64_t p = va >> MEW_VM_PAGE_SHIFT;
     size_t off = (size_t)(va & MEW_VM_PAGE_MASK);
-    uint8_t *pg = aot_tlb_page(vm, c, va >> MEW_VM_PAGE_SHIFT);
-    if (__builtin_expect(pg != NULL && off <= MEW_VM_PAGE_SIZE - 8u, 1)) { __builtin_memcpy(pg + off, &v, 8); return true; }
+    const MewTlbEntry *e = &c->tlb[(uint32_t)p & MEW_CPU_TLB_MASK];
+    uint8_t *pg;
+    if (__builtin_expect(e->tag == p, 1)) {
+        pg = e->ptr;
+    } else {
+        pg = mew_aot_tlb_miss(vm, c, p);
+        if (__builtin_expect(!pg, 0)) return mew_aot_wr_slow(vm, c, va, rip, 8, v);
+    }
+    if (__builtin_expect(off <= MEW_VM_PAGE_SIZE - 8u, 1)) { __builtin_memcpy(pg + off, &v, 8); return true; }
     return mew_aot_wr_slow(vm, c, va, rip, 8, v);
 }
 
 static inline bool aot_wrx(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint8_t sz, const void *src) {
+    uint64_t p = va >> MEW_VM_PAGE_SHIFT;
     size_t off = (size_t)(va & MEW_VM_PAGE_MASK);
-    uint8_t *pg = aot_tlb_page(vm, c, va >> MEW_VM_PAGE_SHIFT);
-    if (__builtin_expect(pg != NULL && off + sz <= MEW_VM_PAGE_SIZE, 1)) { __builtin_memcpy(pg + off, src, sz); return true; }
+    const MewTlbEntry *e = &c->tlb[(uint32_t)p & MEW_CPU_TLB_MASK];
+    uint8_t *pg;
+    if (__builtin_expect(e->tag == p, 1)) {
+        pg = e->ptr;
+    } else {
+        pg = mew_aot_tlb_miss(vm, c, p);
+        if (__builtin_expect(!pg, 0)) return mew_aot_wrx_slow(vm, c, va, rip, sz, src);
+    }
+    if (__builtin_expect(off + sz <= MEW_VM_PAGE_SIZE, 1)) { __builtin_memcpy(pg + off, src, sz); return true; }
     return mew_aot_wrx_slow(vm, c, va, rip, sz, src);
 }
+
+/* Direct Contiguous Stack Fast Path (4 ARM64 insns, zero TLB lookup, zero cross-page slow path!) */
+static inline bool aot_stk_rd8(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint64_t *out) {
+    uint64_t off = va - c->stack_low;
+    if (__builtin_expect(off < c->stack_size, 1)) { *out = c->stack_host[off]; return true; }
+    return aot_rd8(vm, c, va, rip, out);
+}
+static inline bool aot_stk_rd16(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint64_t *out) {
+    uint64_t off = va - c->stack_low;
+    if (__builtin_expect(off <= c->stack_size - 2u, 1)) { uint16_t v; __builtin_memcpy(&v, c->stack_host + off, 2); *out = v; return true; }
+    return aot_rd16(vm, c, va, rip, out);
+}
+static inline bool aot_stk_rd32(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint64_t *out) {
+    uint64_t off = va - c->stack_low;
+    if (__builtin_expect(off <= c->stack_size - 4u, 1)) { uint32_t v; __builtin_memcpy(&v, c->stack_host + off, 4); *out = v; return true; }
+    return aot_rd32(vm, c, va, rip, out);
+}
+static inline bool aot_stk_rd64(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint64_t *out) {
+    uint64_t off = va - c->stack_low;
+    if (__builtin_expect(off <= c->stack_size - 8u, 1)) { uint64_t v; __builtin_memcpy(&v, c->stack_host + off, 8); *out = v; return true; }
+    return aot_rd64(vm, c, va, rip, out);
+}
+static inline bool aot_stk_rdx(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint8_t sz, MewXmm *out) {
+    out->u64[0] = 0; out->u64[1] = 0;
+    uint64_t off = va - c->stack_low;
+    if (__builtin_expect(off <= c->stack_size - (uint64_t)sz, 1)) { __builtin_memcpy(out->u8, c->stack_host + off, sz); return true; }
+    return aot_rdx(vm, c, va, rip, sz, out);
+}
+static inline bool aot_stk_wr8(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint64_t v) {
+    uint64_t off = va - c->stack_low;
+    if (__builtin_expect(off < c->stack_size, 1)) { c->stack_host[off] = (uint8_t)v; return true; }
+    return aot_wr8(vm, c, va, rip, v);
+}
+static inline bool aot_stk_wr16(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint64_t v) {
+    uint64_t off = va - c->stack_low;
+    if (__builtin_expect(off <= c->stack_size - 2u, 1)) { uint16_t t = (uint16_t)v; __builtin_memcpy(c->stack_host + off, &t, 2); return true; }
+    return aot_wr16(vm, c, va, rip, v);
+}
+static inline bool aot_stk_wr32(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint64_t v) {
+    uint64_t off = va - c->stack_low;
+    if (__builtin_expect(off <= c->stack_size - 4u, 1)) { uint32_t t = (uint32_t)v; __builtin_memcpy(c->stack_host + off, &t, 4); return true; }
+    return aot_wr32(vm, c, va, rip, v);
+}
+static inline bool aot_stk_wr64(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint64_t v) {
+    uint64_t off = va - c->stack_low;
+    if (__builtin_expect(off <= c->stack_size - 8u, 1)) { __builtin_memcpy(c->stack_host + off, &v, 8); return true; }
+    return aot_wr64(vm, c, va, rip, v);
+}
+static inline bool aot_stk_wrx(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint8_t sz, const void *src) {
+    uint64_t off = va - c->stack_low;
+    if (__builtin_expect(off <= c->stack_size - (uint64_t)sz, 1)) { __builtin_memcpy(c->stack_host + off, src, sz); return true; }
+    return aot_wrx(vm, c, va, rip, sz, src);
+}
+
+/* Direct Contiguous PE Image (.rdata/.data) Fast Path (2 ARM64 insns, zero TLB lookup, never faults!) */
+static inline uint64_t aot_exe_rd8(const MewVm *vm, uint64_t off)  { return vm->exe_host[off]; }
+static inline uint64_t aot_exe_rd16(const MewVm *vm, uint64_t off) { uint16_t v; __builtin_memcpy(&v, vm->exe_host + off, 2); return v; }
+static inline uint64_t aot_exe_rd32(const MewVm *vm, uint64_t off) { uint32_t v; __builtin_memcpy(&v, vm->exe_host + off, 4); return v; }
+static inline uint64_t aot_exe_rd64(const MewVm *vm, uint64_t off) { uint64_t v; __builtin_memcpy(&v, vm->exe_host + off, 8); return v; }
+static inline void aot_exe_rdx(const MewVm *vm, uint64_t off, uint8_t sz, MewXmm *out) {
+    out->u64[0] = 0; out->u64[1] = 0; __builtin_memcpy(out->u8, vm->exe_host + off, sz);
+}
+static inline void aot_exe_wr8(MewVm *vm, uint64_t off, uint64_t v)  { vm->exe_host[off] = (uint8_t)v; }
+static inline void aot_exe_wr16(MewVm *vm, uint64_t off, uint64_t v) { uint16_t t = (uint16_t)v; __builtin_memcpy(vm->exe_host + off, &t, 2); }
+static inline void aot_exe_wr32(MewVm *vm, uint64_t off, uint64_t v) { uint32_t t = (uint32_t)v; __builtin_memcpy(vm->exe_host + off, &t, 4); }
+static inline void aot_exe_wr64(MewVm *vm, uint64_t off, uint64_t v) { __builtin_memcpy(vm->exe_host + off, &v, 8); }
+static inline void aot_exe_wrx(MewVm *vm, uint64_t off, uint8_t sz, const void *src) { __builtin_memcpy(vm->exe_host + off, src, sz); }
 
 /* ---------- Exact x86_64 Register & Flag Helpers ---------- */
 static inline uint64_t aot_mask(uint8_t sz) {

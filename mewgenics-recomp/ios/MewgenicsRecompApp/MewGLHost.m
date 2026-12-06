@@ -20,7 +20,12 @@ extern void mew_aot_register_all(MewVm *vm);
 static NSString *mew_aot_dylib_path(void) {
     NSString *fw = [NSBundle mainBundle].privateFrameworksPath;
     if (!fw) return nil;
-    return [fw stringByAppendingPathComponent:@"libmew_aot_arm64.dylib"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *fwBin = [fw stringByAppendingPathComponent:@"MewAotEngine.framework/MewAotEngine"];
+    if ([fm fileExistsAtPath:fwBin]) return fwBin;
+    NSString *rawLib = [fw stringByAppendingPathComponent:@"libmew_aot_arm64.dylib"];
+    if ([fm fileExistsAtPath:rawLib]) return rawLib;
+    return nil;
 }
 
 static uint32_t mew_try_load_aot_dylib(MewVm *vm, char *errBuf, size_t errCap) {
@@ -28,7 +33,10 @@ static uint32_t mew_try_load_aot_dylib(MewVm *vm, char *errBuf, size_t errCap) {
     static MewAotDylibInitFn s_init = NULL;
     if (!s_init) {
         NSString *p = mew_aot_dylib_path();
-        if (!p || ![[NSFileManager defaultManager] fileExistsAtPath:p]) return 0;
+        if (!p) {
+            if (errBuf && errCap) snprintf(errBuf, errCap, "AOT binary missing from Frameworks/");
+            return 0;
+        }
         s_handle = dlopen(p.UTF8String, RTLD_NOW | RTLD_LOCAL);
         if (!s_handle) {
             if (errBuf && errCap) snprintf(errBuf, errCap, "dlopen failed: %s", dlerror() ?: "unknown");
@@ -42,7 +50,12 @@ static uint32_t mew_try_load_aot_dylib(MewVm *vm, char *errBuf, size_t errCap) {
     }
     MewAotHostApi api;
     mew_aot_fill_host_api(&api);
-    return s_init(vm, &api);
+    uint32_t n = s_init(vm, &api);
+    if (n == 0 && errBuf && errCap) {
+        snprintf(errBuf, errCap, "mew_aot_dylib_init ABI mismatch (host api_v=%u vm=%u cpu=%u)",
+                 api.abi_version, api.vm_size, api.cpu_size);
+    }
+    return n;
 }
 
 typedef struct {
@@ -56,6 +69,9 @@ typedef struct {
     GLint  rbHeight;
     volatile int needsResize;
     uint64_t prevDraws;
+    uint64_t fpsPrevFrames;
+    CFTimeInterval fpsPrevTime;
+    MewCpu *mainCpu;
     MewVm *vm;
 } IOSHostCtx;
 
@@ -73,6 +89,7 @@ typedef struct {
     NSString *_dllModsDir;
     CGPoint _lastTouchPt;
     NSUInteger _activeTouchCount;
+    NSInteger _resolutionPreset;
 }
 @property (nonatomic, readwrite) NSInteger backingWidth;
 @property (nonatomic, readwrite) NSInteger backingHeight;
@@ -80,9 +97,14 @@ typedef struct {
 @property (nonatomic, readwrite) uint64_t frameCount;
 @property (nonatomic, readwrite) uint64_t drawCallCount;
 @property (nonatomic, readwrite) uint64_t instructionCount;
+@property (nonatomic, readwrite) double currentFps;
+@property (nonatomic, readwrite) double aotPercent;
+@property (nonatomic, readwrite) uint32_t aotLoadedCount;
+@property (nonatomic, readwrite, copy) NSString *aotErrorText;
 @property (nonatomic, readwrite, copy) NSString *statusText;
 @property (nonatomic, strong, nullable) EAGLContext *strongGlCtx;
 - (void)appendLogLine:(NSString *)line;
+- (void)applyResolutionScale;
 @end
 
 static void ios_log_cb(void *ctx, const char *line) {
@@ -190,10 +212,36 @@ static void ios_swap_buffers_cb(void *ctx) {
         hc->needsResize = 0;
         ios_rebuild_renderbuffers(hc);
     }
+    /* Tell Apple TBDR GPU to discard depth+stencil tiles instead of writing them back to DRAM! */
+    static const GLenum kDiscard[2] = { GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT };
+    glBindFramebuffer(GL_FRAMEBUFFER, hc->fbo);
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, kDiscard);
+
     glBindRenderbuffer(GL_RENDERBUFFER, hc->colorRB);
     [hc->glCtx presentRenderbuffer:GL_RENDERBUFFER];
-    hc->view.frameCount = hc->vm->frame_count;
+
+    uint64_t fc = hc->vm->frame_count;
+    hc->view.frameCount = fc;
     hc->view.drawCallCount = hc->vm->draw_call_count;
+
+    /* Live rolling FPS + native AOT% every ~0.5s */
+    CFTimeInterval now = CACurrentMediaTime();
+    if (hc->fpsPrevTime == 0.0) {
+        hc->fpsPrevTime = now;
+        hc->fpsPrevFrames = fc;
+    } else if (now - hc->fpsPrevTime >= 0.5) {
+        double dt = now - hc->fpsPrevTime;
+        double fps = (double)(fc - hc->fpsPrevFrames) / dt;
+        hc->fpsPrevTime = now;
+        hc->fpsPrevFrames = fc;
+        hc->view.currentFps = fps;
+        MewCpu *mc = hc->mainCpu;
+        if (mc) {
+            uint64_t tot = mc->insn_count + mc->aot_insn_count;
+            hc->view.aotPercent = tot ? (100.0 * (double)mc->aot_insn_count / (double)tot) : 0.0;
+        }
+    }
+
     /* Pace loader screen gently so worker threads get full Apple Silicon cores */
     uint64_t fdraws = hc->vm->draw_call_count - hc->prevDraws;
     hc->prevDraws = hc->vm->draw_call_count;
@@ -211,6 +259,7 @@ static void ios_pump_cb(void *ctx, MewVm *vm) {
 }
 
 static void *ios_game_thread_main(void *arg) {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     @autoreleasepool {
         IOSHostCtx *hc = (IOSHostCtx *)arg;
         MewVm *vm = hc->vm;
@@ -225,7 +274,7 @@ static void *ios_game_thread_main(void *arg) {
             NSString *mewLang = @"en";
             if ([prefLang hasPrefix:@"zh-Hant"] || [prefLang hasPrefix:@"zh-TW"] || [prefLang hasPrefix:@"zh-HK"]) mewLang = @"zh-TW";
             else if ([prefLang hasPrefix:@"zh"]) mewLang = @"zh-CN";
-            NSString *defaults = [NSString stringWithFormat:@"antialias 0\ncurrent_language %@\nscreen_mode borderless\ntexture_atlas_size 2048\ntexture_compression false\nvsync true\n", mewLang];
+            NSString *defaults = [NSString stringWithFormat:@"antialias 0\ncurrent_language %@\ncurve_resolution 3\nnoise_and_grain off\nscreen_mode borderless\nsoundeffect_cache_size_mb 32\ntexture_atlas_size 2048\ntexture_compression false\nvignette_flicker off\nvsync true\n", mewLang];
             [defaults writeToFile:settingsPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
         }
 
@@ -242,37 +291,46 @@ static void *ios_game_thread_main(void *arg) {
         }
 #ifdef MEW_WITH_AOT_LIB
         mew_aot_register_all(vm);
+        view.aotLoadedCount = vm->aot_fn_count;
         dispatch_async(dispatch_get_main_queue(), ^{
             view.statusText = @"原生 ARM64 静态重编译引擎运行中（零 JIT）...";
         });
 #else
-        char aotErr[256] = {0};
+        char aotErr[384] = {0};
         uint32_t aotLoaded = mew_try_load_aot_dylib(vm, aotErr, sizeof(aotErr));
         if (aotLoaded > 0) {
+            view.aotLoadedCount = aotLoaded;
             char msg[192];
-            snprintf(msg, sizeof(msg), "[ios-aot] Loaded libmew_aot_arm64.dylib: %u native ARM64 functions (ZERO JIT)!", aotLoaded);
+            snprintf(msg, sizeof(msg), "[ios-aot] Loaded MewAotEngine: %u native ARM64 functions (ZERO JIT)!", aotLoaded);
             ios_log_cb(hc, msg);
             dispatch_async(dispatch_get_main_queue(), ^{
+                view.aotErrorText = @"";
                 view.statusText = [NSString stringWithFormat:@"真原生 ARM64 AOT 引擎运行中（%u 函数 · 零 JIT）...", aotLoaded];
             });
         } else {
+            view.aotLoadedCount = 0;
+            NSString *errStr = aotErr[0] ? [NSString stringWithUTF8String:aotErr] : @"AOT 模块未加载";
             if (aotErr[0]) ios_log_cb(hc, aotErr);
             dispatch_async(dispatch_get_main_queue(), ^{
-                view.statusText = @"无 JIT 引擎运行中（首次加载 5GB 资源包约需 1-2 分钟）...";
+                view.aotErrorText = errStr ?: @"AOT 模块未加载";
+                view.statusText = [NSString stringWithFormat:@"⚠️ AOT未加载，已回退解释器：%@", errStr ?: @""];
             });
         }
 #endif
 
         MewCpu cpu;
         mew_cpu_init_thread(vm, &cpu, vm->exe_entry, 0);
+        hc->mainCpu = &cpu;
         int rc = mew_x64_run(vm, &cpu, 0);
+        hc->mainCpu = NULL;
         mew_cpu_destroy_thread(vm, &cpu);
 
-        view.instructionCount = cpu.insn_count;
-        double aotPct = cpu.insn_count ? (100.0 * (double)cpu.aot_insn_count / (double)cpu.insn_count) : 0.0;
+        uint64_t totalInsns = cpu.insn_count + cpu.aot_insn_count;
+        view.instructionCount = totalInsns;
+        double aotPct = totalInsns ? (100.0 * (double)cpu.aot_insn_count / (double)totalInsns) : 0.0;
         char doneMsg[320];
         snprintf(doneMsg, sizeof(doneMsg), "[ios-recomp] Session ended rc=%d frames=%llu insns=%llu (AOT=%.1f%%) %s",
-                 rc, (unsigned long long)vm->frame_count, (unsigned long long)cpu.insn_count, aotPct, cpu.fault_msg);
+                 rc, (unsigned long long)vm->frame_count, (unsigned long long)totalInsns, aotPct, cpu.fault_msg);
         ios_log_cb(hc, doneMsg);
 
         if (hc->glCtx) {
@@ -316,20 +374,54 @@ static void *ios_game_thread_main(void *arg) {
         self.opaque = YES;
         self.multipleTouchEnabled = YES;
         self.backgroundColor = [UIColor blackColor];
-        CGFloat scale = [UIScreen mainScreen].scale;
-        if (scale > 2.0) scale = 2.0; /* Keep crisp & fast on 3x ProMotion displays */
-        self.contentScaleFactor = scale;
+        _resolutionPreset = 0; /* Default: 720p-class (~1280px max edge) for peak Apple GPU framerate & cool thermals */
         CAEAGLLayer *eagl = (CAEAGLLayer *)self.layer;
         eagl.opaque = YES;
         eagl.drawableProperties = @{
             kEAGLDrawablePropertyRetainedBacking: @NO,
             kEAGLDrawablePropertyColorFormat: kEAGLColorFormatRGBA8
         };
+        [self applyResolutionScale];
         _logLock = [[NSLock alloc] init];
         _logRing = [[NSMutableArray alloc] init];
         _statusText = @"准备就绪";
+        _aotErrorText = @"";
     }
     return self;
+}
+
+- (NSInteger)resolutionPreset {
+    return _resolutionPreset;
+}
+
+- (void)setResolutionPreset:(NSInteger)preset {
+    if (preset < 0) preset = 0;
+    if (preset > 2) preset = 2;
+    _resolutionPreset = preset;
+    [self applyResolutionScale];
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
+}
+
+- (void)applyResolutionScale {
+    CGFloat screenScale = [UIScreen mainScreen].scale;
+    if (screenScale > 2.0) screenScale = 2.0;
+    CGFloat longPt = MAX(self.bounds.size.width, self.bounds.size.height);
+    if (longPt < 320.0) {
+        CGRect sb = [UIScreen mainScreen].bounds;
+        longPt = MAX(sb.size.width, sb.size.height);
+    }
+    CGFloat scale = screenScale;
+    if (_resolutionPreset == 0) {
+        /* 720p performance target: ~1280px long edge */
+        scale = MIN(screenScale, 1280.0 / longPt);
+    } else if (_resolutionPreset == 1) {
+        /* 900p balanced target: ~1600px long edge */
+        scale = MIN(screenScale, 1600.0 / longPt);
+    }
+    if (scale < 1.0) scale = 1.0;
+    self.contentScaleFactor = scale;
+    self.layer.contentsScale = scale;
 }
 
 - (void)appendLogLine:(NSString *)line {
@@ -348,6 +440,7 @@ static void *ios_game_thread_main(void *arg) {
 
 - (void)layoutSubviews {
     [super layoutSubviews];
+    [self applyResolutionScale];
     CGFloat sc = self.contentScaleFactor;
     NSInteger w = (NSInteger)(self.bounds.size.width * sc);
     NSInteger h = (NSInteger)(self.bounds.size.height * sc);

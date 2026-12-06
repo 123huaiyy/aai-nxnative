@@ -1752,7 +1752,6 @@ void mew_aot_dispatch_call(MewVm *vm, MewCpu *c, uint64_t ret_va, uint64_t ret_r
             if (g_read(vm, ptr_va, &target, 8)) {
                 c->rip = target;
                 c->aot_insn_count++;
-                c->insn_count++;
                 pg = mew_vm_get_page(vm, c->rip >> MEW_VM_PAGE_SHIFT);
                 off = (size_t)(c->rip & MEW_VM_PAGE_MASK);
             }
@@ -1762,7 +1761,6 @@ void mew_aot_dispatch_call(MewVm *vm, MewCpu *c, uint64_t ret_va, uint64_t ret_r
             uint64_t next_rip = c->rip + 4;
             c->rip = next_rip;
             c->aot_insn_count++;
-            c->insn_count++;
             if (id < vm->hle_count && vm->hle[id].fn) {
                 if (__builtin_expect(vm->trace_hle, 0)) {
                     mew_vm_log(vm, "[hle-aot] %s(rcx=0x%llx, rdx=0x%llx, r8=0x%llx, r9=0x%llx)",
@@ -1793,18 +1791,24 @@ void mew_aot_call_hle_at(MewVm *vm, MewCpu *c, uint64_t target_va, uint64_t ret_
     mew_aot_dispatch_call(vm, c, ret_va, ret_rsp);
 }
 
-/* Cold out-of-line TLB miss, cross-page, fault, shift/mul/div helpers */
+/* Cold out-of-line TLB flush, miss, cross-page, fault, shift/mul/div helpers */
+void mew_aot_tlb_flush(MewVm *vm, MewCpu *c) {
+    uint64_t ep = __atomic_load_n(&vm->tlb_epoch, __ATOMIC_ACQUIRE);
+    c->tlb_epoch = ep;
+    for (uint32_t i = 0; i < MEW_CPU_TLB_SIZE; ++i) c->tlb[i].tag = ~0ULL;
+}
+
 uint8_t *mew_aot_tlb_miss(MewVm *vm, MewCpu *c, uint64_t p) {
     uint64_t ep = __atomic_load_n(&vm->tlb_epoch, __ATOMIC_ACQUIRE);
-    if (ep != c->tlb_epoch) {
+    if (__builtin_expect(ep != c->tlb_epoch, 0)) {
         c->tlb_epoch = ep;
-        for (uint32_t i = 0; i < MEW_CPU_TLB_SIZE; ++i) c->tlb_tag[i] = ~0ULL;
+        for (uint32_t i = 0; i < MEW_CPU_TLB_SIZE; ++i) c->tlb[i].tag = ~0ULL;
     }
     uint8_t *pg = mew_vm_get_page(vm, p);
-    if (pg) {
+    if (__builtin_expect(pg != NULL, 1)) {
         uint32_t s = (uint32_t)p & MEW_CPU_TLB_MASK;
-        c->tlb_tag[s] = p;
-        c->tlb_ptr[s] = pg;
+        c->tlb[s].tag = p;
+        c->tlb[s].ptr = pg;
     }
     return pg;
 }
@@ -2182,23 +2186,27 @@ bool mew_aot_bt_mem(MewVm *vm, MewCpu *c, uint64_t ea, int64_t bit_idx, uint8_t 
     return true;
 }
 
-/* Populate host runtime callback table for dynamically loaded libmew_aot_arm64.dylib */
+/* Populate host runtime callback table for dynamically loaded MewAotEngine.framework */
 void mew_aot_fill_host_api(MewAotHostApi *api) {
     if (!api) return;
     memset(api, 0, sizeof(*api));
-    api->abi_version   = MEW_AOT_HOST_API_VERSION;
-    api->struct_size   = (uint32_t)sizeof(*api);
-    api->vm_size       = (uint32_t)sizeof(MewVm);
-    api->cpu_size      = (uint32_t)sizeof(MewCpu);
-    api->off_tlb_epoch = (uint32_t)offsetof(MewVm, tlb_epoch);
-    api->off_quit_req  = (uint32_t)offsetof(MewVm, quit_requested);
-    api->register_fn   = mew_aot_register_fn;
-    api->vm_lock       = mew_vm_lock;
-    api->vm_unlock     = mew_vm_unlock;
-    api->dispatch_call = mew_aot_dispatch_call;
-    api->call_hle_at   = mew_aot_call_hle_at;
-    api->tlb_miss      = mew_aot_tlb_miss;
-    api->rd_slow       = mew_aot_rd_slow;
+    api->abi_version        = MEW_AOT_HOST_API_VERSION;
+    api->struct_size        = (uint32_t)sizeof(*api);
+    api->vm_size            = (uint32_t)sizeof(MewVm);
+    api->cpu_size           = (uint32_t)sizeof(MewCpu);
+    api->off_tlb_epoch      = (uint32_t)offsetof(MewVm, tlb_epoch);
+    api->off_quit_req       = (uint32_t)offsetof(MewVm, quit_requested);
+    api->off_exe_host       = (uint32_t)offsetof(MewVm, exe_host);
+    api->off_cpu_stack_host = (uint32_t)offsetof(MewCpu, stack_host);
+    api->off_cpu_tlb        = (uint32_t)offsetof(MewCpu, tlb);
+    api->register_fn        = mew_aot_register_fn;
+    api->vm_lock            = mew_vm_lock;
+    api->vm_unlock          = mew_vm_unlock;
+    api->dispatch_call      = mew_aot_dispatch_call;
+    api->call_hle_at        = mew_aot_call_hle_at;
+    api->tlb_miss           = mew_aot_tlb_miss;
+    api->tlb_flush          = mew_aot_tlb_flush;
+    api->rd_slow            = mew_aot_rd_slow;
     api->wr_slow       = mew_aot_wr_slow;
     api->rdx_slow      = mew_aot_rdx_slow;
     api->wrx_slow      = mew_aot_wrx_slow;

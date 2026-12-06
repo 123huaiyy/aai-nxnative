@@ -122,34 +122,39 @@ typedef struct {
 #define MEW_AOT_HASH_SIZE (1u << MEW_AOT_HASH_BITS) /* 262,144 slots */
 #define MEW_AOT_HASH_MASK (MEW_AOT_HASH_SIZE - 1u)
 
-#define MEW_CPU_TLB_SIZE  64u
+#define MEW_CPU_TLB_SIZE  1024u
 #define MEW_CPU_TLB_MASK  (MEW_CPU_TLB_SIZE - 1u)
 
-/* Per-thread CPU execution state */
+typedef struct {
+    uint64_t tag;
+    uint8_t *ptr;
+} MewTlbEntry;
+
+/* Per-thread CPU execution state (hot AOT fields first for single-instruction ARM64 immediate loads!) */
 struct MewCpu {
-    uint64_t gpr[16];
-    MewXmm   xmm[16];
-    uint64_t rip;
-    uint32_t rflags;
-    uint32_t mxcsr;
-    uint64_t gs_base;      /* Win64 TEB guest VA */
-    uint64_t fs_base;
-    uint64_t stack_low;    /* Allocated stack base VA (freed on thread exit) */
-    uint64_t stack_size;
-    uint32_t thread_id;
-    uint32_t last_error;
-    int      fault_code;
-    uint64_t fault_va;
-    uint64_t insn_count;
-    uint64_t aot_insn_count; /* Instructions executed in native compiled AOT C11 code */
-    bool     stop_requested;
-    char     fault_msg[256];
-    uint64_t tls_slots[128];
-    uint64_t fls_slots[128];
-    /* Per-thread 64-entry L1 direct-mapped guest-page TLB */
-    uint64_t tlb_epoch;
-    uint64_t tlb_tag[MEW_CPU_TLB_SIZE];
-    uint8_t *tlb_ptr[MEW_CPU_TLB_SIZE];
+    uint64_t    gpr[16];
+    MewXmm      xmm[16];
+    uint64_t    rip;
+    uint32_t    rflags;
+    uint32_t    mxcsr;
+    uint64_t    gs_base;      /* Win64 TEB guest VA */
+    uint64_t    fs_base;
+    uint8_t    *stack_host;   /* Contiguous host backing for [stack_low, stack_low + stack_size) */
+    uint64_t    stack_low;    /* Allocated stack base VA (freed on thread exit) */
+    uint64_t    stack_size;
+    uint64_t    tlb_epoch;
+    uint64_t    insn_count;     /* Instructions executed in interpreter */
+    uint64_t    aot_insn_count; /* Instructions executed in native compiled AOT C11 code */
+    uint32_t    thread_id;
+    uint32_t    last_error;
+    int         fault_code;
+    bool        stop_requested;
+    uint64_t    fault_va;
+    /* Per-thread 1024-entry (64 MB working set) AoS direct-mapped guest-page TLB (single ARM64 ldp!) */
+    MewTlbEntry tlb[MEW_CPU_TLB_SIZE];
+    char        fault_msg[256];
+    uint64_t    tls_slots[128];
+    uint64_t    fls_slots[128];
 };
 
 /* Platform host graphics / audio / input callbacks (Windows WGL or iOS EAGL/UIKit) */
@@ -178,6 +183,7 @@ typedef struct MewAllocRec {
     uint64_t size;
     uint32_t pages;
     uint32_t flags;
+    uint8_t *contiguous_host; /* Non-NULL if all pages belong to one contiguous host buffer (e.g. thread stack) */
     struct MewAllocRec *next;
 } MewAllocRec;
 
@@ -200,8 +206,23 @@ typedef struct {
 /* Guest VA allocator hash table size (O(1) VirtualFree / free_pages!) */
 #define MEW_ALLOC_BUCKETS 4096u
 
-/* Main Zero-JIT VM instance */
+/* Main Zero-JIT VM instance (hot AOT fields at offset 0..127 for 1-instruction ARM64 loads!) */
 struct MewVm {
+    bool        quit_requested;
+    int         exit_code;
+    uint8_t    *exe_host;        /* Contiguous host backing for [exe_base, exe_base + exe_host_size) */
+    uint64_t    exe_base;
+    uint64_t    exe_size;
+    uint64_t    exe_host_size;
+    MewAotSlot *aot_slots;
+    uint32_t    aot_fn_count;
+    uint32_t    _hot_pad0;
+    uint64_t    _hot_pad1;
+
+    /* Dedicated 64-byte cacheline (offset 64) for global page-unmap TLB invalidation epoch! */
+    uint64_t    tlb_epoch;
+    uint64_t    _tlb_pad[7];
+
     MewPageL2  *l1_pages[MEW_VM_L1_COUNT];
     MewDecL2   *l1_dec[MEW_VM_L1_COUNT];
     uint64_t    committed_pages;
@@ -216,10 +237,10 @@ struct MewVm {
     MewAllocRec *alloc_buckets[MEW_ALLOC_BUCKETS];
     void        *heap_state;
     void        *free_vas;
+    void        *page_quarantine[64];
+    uint32_t     page_quarantine_pos;
 
     /* Loaded main executable info */
-    uint64_t    exe_base;
-    uint64_t    exe_size;
     uint64_t    exe_entry;
     uint32_t    pdata_rva;
     uint32_t    pdata_size;
@@ -251,8 +272,6 @@ struct MewVm {
     uint32_t    mouse_buttons;
     int         win_w;
     int         win_h;
-    bool        quit_requested;
-    int         exit_code;
     uint64_t    frame_count;
     uint64_t    draw_call_count;
 
@@ -265,11 +284,6 @@ struct MewVm {
     void       *vm_lock;
     bool        trace_hle;
     bool        trace_insns;
-
-    /* Global page-unmap TLB invalidation epoch & AOT native function dispatch table */
-    uint64_t    tlb_epoch;
-    MewAotSlot *aot_slots;
-    uint32_t    aot_fn_count;
 };
 
 /* ---------- VM Lifecycle & Memory API (mew_vm_mem.c) ---------- */
@@ -334,8 +348,8 @@ int      mew_x64_call_guest(MewVm *vm, MewCpu *cpu, uint64_t fn_va,
                             uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9,
                             uint64_t max_insns);
 
-/* AOT native function registry (populated by static lib OR dynamic libmew_aot_arm64.dylib) */
-#define MEW_AOT_HOST_API_VERSION 1u
+/* AOT native function registry (populated by static lib OR dynamic MewAotEngine.framework) */
+#define MEW_AOT_HOST_API_VERSION 2u
 typedef struct MewAotHostApi {
     uint32_t abi_version;
     uint32_t struct_size;
@@ -343,12 +357,17 @@ typedef struct MewAotHostApi {
     uint32_t cpu_size;
     uint32_t off_tlb_epoch;
     uint32_t off_quit_req;
+    uint32_t off_exe_host;
+    uint32_t off_cpu_stack_host;
+    uint32_t off_cpu_tlb;
+    uint32_t _pad0;
     void     (*register_fn)(MewVm *vm, uint64_t va, MewAotFn fn);
     void     (*vm_lock)(MewVm *vm);
     void     (*vm_unlock)(MewVm *vm);
     void     (*dispatch_call)(MewVm *vm, MewCpu *c, uint64_t ret_va, uint64_t ret_rsp);
     void     (*call_hle_at)(MewVm *vm, MewCpu *c, uint64_t target_va, uint64_t ret_va, uint64_t ret_rsp);
     uint8_t *(*tlb_miss)(MewVm *vm, MewCpu *c, uint64_t p);
+    void     (*tlb_flush)(MewVm *vm, MewCpu *c);
     bool     (*rd_slow)(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint8_t sz, uint64_t *out);
     bool     (*wr_slow)(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint8_t sz, uint64_t v);
     bool     (*rdx_slow)(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint8_t sz, MewXmm *out);

@@ -10,8 +10,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) uint64_t frameCount;
 @property (nonatomic, readonly) uint64_t drawCallCount;
 @property (nonatomic, readonly) uint64_t instructionCount;
+@property (nonatomic, readonly) double currentFps;
+@property (nonatomic, readonly) double aotPercent;
+@property (nonatomic, readonly) uint32_t aotLoadedCount;
+@property (nonatomic, readonly, copy) NSString *aotErrorText;
 @property (nonatomic, readonly, copy) NSString *statusText;
 @property (nonatomic, readonly, copy) NSString *recentLogs;
+@property (nonatomic, assign) NSInteger resolutionPreset; /* 0=720p(1280), 1=900p(1600), 2=Native 2x */
 
 + (BOOL)isNativeAotBuild;
 - (void)startGameWithGameDir:(NSString *)gameDir

@@ -556,14 +556,18 @@ static DWORD WINAPI guest_thread_trampoline(LPVOID arg)
 static void *guest_thread_trampoline(void *arg)
 #endif
 {
+#if defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
     ThreadArgs *ta = (ThreadArgs *)arg;
     MewCpu cpu;
     mew_cpu_init_worker(ta->vm, &cpu, ta->start_va, ta->param);
     mew_vm_log(ta->vm, "[thread] Worker #%u started at RIP=0x%llx param=0x%llx",
                cpu.thread_id, (unsigned long long)ta->start_va, (unsigned long long)ta->param);
     int rc = mew_x64_run(ta->vm, &cpu, 0);
-    mew_vm_log(ta->vm, "[thread] Worker #%u ended rc=%d insns=%llu RIP=0x%llx %s",
-               cpu.thread_id, rc, (unsigned long long)cpu.insn_count,
+    mew_vm_log(ta->vm, "[thread] Worker #%u ended rc=%d insns=%llu (AOT=%llu) RIP=0x%llx %s",
+               cpu.thread_id, rc, (unsigned long long)(cpu.insn_count + cpu.aot_insn_count),
+               (unsigned long long)cpu.aot_insn_count,
                (unsigned long long)cpu.rip, cpu.fault_msg);
     mew_cpu_destroy_thread(ta->vm, &cpu);
     Win32State *ws = (Win32State *)ta->vm->win32_state;
@@ -726,6 +730,9 @@ static DWORD WINAPI tp_work_runner(LPVOID arg)
 static void *tp_work_runner(void *arg)
 #endif
 {
+#if defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
     TpWork *w = (TpWork *)arg;
 #ifdef _WIN32
     const int max_tp = 6;
@@ -743,13 +750,13 @@ static void *tp_work_runner(void *arg)
         mew_vm_lock(w->vm); g_active_tp_workers++; mew_vm_unlock(w->vm);
         MewCpu cpu;
         mew_cpu_init_worker(w->vm, &cpu, w->fn_va, 0);
-        cpu.gpr[MEW_RCX] = 0;            /* PTP_CALLBACK_INSTANCE */
-        cpu.gpr[MEW_RDX] = w->ctx_va;    /* PVOID Context */
+        cpu.gpr[MEW_RCX] = 0;              /* PTP_CALLBACK_INSTANCE */
+        cpu.gpr[MEW_RDX] = w->ctx_va;      /* PVOID Context */
         cpu.gpr[MEW_R8]  = w->work_handle; /* PTP_WORK Work */
         int tp_rc = mew_x64_run(w->vm, &cpu, 0);
         if (tp_rc != MEW_RUN_OK && tp_rc != MEW_RUN_HALTED && tp_rc != MEW_RUN_EXIT_PROC) {
             mew_vm_log(w->vm, "[thread] TPWork #%u FAULT rc=%d insns=%llu RIP=0x%llx %s",
-                       cpu.thread_id, tp_rc, (unsigned long long)cpu.insn_count,
+                       cpu.thread_id, tp_rc, (unsigned long long)(cpu.insn_count + cpu.aot_insn_count),
                        (unsigned long long)cpu.rip, cpu.fault_msg);
         }
         mew_cpu_destroy_thread(w->vm, &cpu);

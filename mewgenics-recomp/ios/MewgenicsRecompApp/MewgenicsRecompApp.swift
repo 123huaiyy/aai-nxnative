@@ -186,8 +186,21 @@ struct MewPlayOverlayView: View {
     @State private var statusLine = "正在初始化无 JIT OpenGL ES 3.0 引擎..."
     @State private var frames: UInt64 = 0
     @State private var draws: UInt64 = 0
+    @State private var fps: Double = 0
+    @State private var aotPct: Double = 0
+    @State private var aotCount: UInt32 = 0
+    @State private var aotError = ""
+    @State private var resPreset: Int = 0
     @State private var logsText = ""
     let timer = Timer.publish(every: 0.4, on: .main, in: .common).autoconnect()
+
+    private var resLabel: String {
+        switch resPreset {
+        case 0: return "720p"
+        case 1: return "900p"
+        default: return "2x高清"
+        }
+    }
 
     var body: some View {
         ZStack {
@@ -206,13 +219,24 @@ struct MewPlayOverlayView: View {
                             .background(.ultraThinMaterial, in: Capsule())
                     }
                     if showHud {
-                        Text("0-JIT · 帧:\(frames) · Draw:\(draws)")
+                        Text(aotCount > 0
+                             ? String(format: "AOT · %.0f FPS · %.0f%%原生 · %dx%d", fps, aotPct, canvas.backingWidth, canvas.backingHeight)
+                             : String(format: "解释器 · %.0f FPS · 帧:%llu", fps, frames))
                             .font(.system(.caption2, design: .monospaced))
                             .padding(.horizontal, 10).padding(.vertical, 6)
-                            .background(.black.opacity(0.6), in: Capsule())
-                            .foregroundStyle(.white)
+                            .background(.black.opacity(0.65), in: Capsule())
+                            .foregroundStyle(aotCount > 0 ? .green : .orange)
                     }
                     Spacer()
+                    Button {
+                        resPreset = (resPreset + 1) % 3
+                        canvas.resolutionPreset = resPreset
+                    } label: {
+                        Text(resLabel)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 9).padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
                     Button {
                         showLogs.toggle()
                     } label: {
@@ -227,6 +251,15 @@ struct MewPlayOverlayView: View {
                     }
                 }
                 .padding(.horizontal, 12).padding(.top, 8)
+
+                if !aotError.isEmpty {
+                    Text("⚠️ AOT未生效：\(aotError)")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(.red.opacity(0.85), in: RoundedRectangle(cornerRadius: 8))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                }
 
                 if frames == 0 {
                     Text(statusLine)
@@ -268,6 +301,7 @@ struct MewPlayOverlayView: View {
         .statusBarHidden(true)
         .onAppear {
             MewRecompFolders.ensure()
+            canvas.resolutionPreset = resPreset
             canvas.startGame(
                 withGameDir: MewRecompFolders.game.path,
                 prefDir: MewRecompFolders.saves.path,
@@ -281,6 +315,10 @@ struct MewPlayOverlayView: View {
         .onReceive(timer) { _ in
             frames = canvas.frameCount
             draws = canvas.drawCallCount
+            fps = canvas.currentFps
+            aotPct = canvas.aotPercent
+            aotCount = canvas.aotLoadedCount
+            aotError = canvas.aotErrorText
             statusLine = canvas.statusText
             if showLogs { logsText = canvas.recentLogs }
         }
@@ -340,11 +378,11 @@ struct MewRecompRootView: View {
                             .overlay(LinearGradient(colors: [.clear, .black.opacity(0.85)], startPoint: .top, endPoint: .bottom))
                         VStack(alignment: .leading, spacing: 3) {
                             Text(MewIOSCanvasView.isNativeAotBuild()
-                                 ? "喵喵的结合 · 真原生 ARM64 AOT 版 v0.3"
-                                 : "喵喵的结合 · 免 JIT 静态重编译版 v0.2")
+                                 ? "喵喵的结合 · 真原生 ARM64 AOT 版 v0.3.1 极速版"
+                                 : "喵喵的结合 · 免 JIT 静态重编译版 v0.3.1")
                                 .font(.headline.weight(.bold)).foregroundStyle(.white)
                             Text(MewIOSCanvasView.isNativeAotBuild()
-                                 ? "57,174 原生 ARM64 静态编译函数（零 JIT）+ 硬件 OpenGL ES 3.0 + MewAutoFix"
+                                 ? "57,174 原生 ARM64 静态编译（零 JIT）· 1024项TLB · 脏行TBO · P核QoS"
                                  : "零 JIT 预解码 x86_64 引擎 + 硬件 OpenGL ES 3.0 + MewAutoFix")
                                 .font(.caption2).foregroundStyle(.white.opacity(0.85))
                         }.padding(10)

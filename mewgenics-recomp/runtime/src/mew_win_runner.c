@@ -152,13 +152,29 @@ static void host_swap_buffers(void *ctx) {
             }
             if (pBindFB && cur_fb != 0) pBindFB(0x8CA8, (GLuint)cur_fb);
         }
-        if (live_captured && post_load_frames >= live_capture_at + 60) {
+        if (live_captured && post_load_frames >= live_capture_at + 80) {
             wh->vm->quit_requested = true;
         }
     }
     if (wh->hdc) SwapBuffers(wh->hdc);
     if (wh->headless && wh->vm) {
-        Sleep(16); /* Pace main loop at 60Hz so worker threads get full CPU cores! */
+        static uint64_t bench_start_ms = 0;
+        static uint64_t bench_start_frames = 0;
+        if (post_load_frames == 0) {
+            Sleep(16); /* Pace loader loop at 60Hz so worker threads get full CPU cores! */
+        } else if (post_load_frames >= 20) {
+            if (bench_start_ms == 0) {
+                bench_start_ms = GetTickCount64();
+                bench_start_frames = post_load_frames;
+            } else if (post_load_frames == bench_start_frames + 60) {
+                uint64_t dt_ms = GetTickCount64() - bench_start_ms;
+                double fps = dt_ms ? (60000.0 / (double)dt_ms) : 0.0;
+                printf("[bench] Live Title Screen 60 steady frames (post=%llu..%llu) in %llu ms = %.1f FPS (uncapped CPU+GL)!\n",
+                       (unsigned long long)bench_start_frames, (unsigned long long)post_load_frames,
+                       (unsigned long long)dt_ms, fps);
+                fflush(stdout);
+            }
+        }
         if (post_load_frames >= 600 || wh->vm->frame_count >= 14000) wh->vm->quit_requested = true;
     }
 }
@@ -197,9 +213,10 @@ static DWORD WINAPI watchdog_thread(LPVOID arg) {
         Sleep(10000);
         if (w->vm->quit_requested) break;
         double elapsed_s = g_start_ms ? (double)(GetTickCount64() - g_start_ms) / 1000.0 : 0.0;
-        double aot_pct = w->cpu->insn_count ? (100.0 * (double)w->cpu->aot_insn_count / (double)w->cpu->insn_count) : 0.0;
+        uint64_t tot_insns = w->cpu->insn_count + w->cpu->aot_insn_count;
+        double aot_pct = tot_insns ? (100.0 * (double)w->cpu->aot_insn_count / (double)tot_insns) : 0.0;
         printf("[watchdog t=%.1fs] main RIP=0x%llx insns=%llu (AOT=%.2f%%) frames=%llu draws=%llu ram=%llu/%llu MB\n",
-               elapsed_s, (unsigned long long)w->cpu->rip, (unsigned long long)w->cpu->insn_count, aot_pct,
+               elapsed_s, (unsigned long long)w->cpu->rip, (unsigned long long)tot_insns, aot_pct,
                (unsigned long long)w->vm->frame_count, (unsigned long long)w->vm->draw_call_count,
                (unsigned long long)(w->vm->committed_pages * 64ULL / 1024ULL),
                (unsigned long long)(w->vm->peak_committed_pages * 64ULL / 1024ULL));
@@ -276,9 +293,10 @@ int main(int argc, char **argv) {
 
     int rc = mew_x64_run(vm, &cpu, max_insns);
     double total_s = (double)(GetTickCount64() - g_start_ms) / 1000.0;
-    double aot_pct = cpu.insn_count ? (100.0 * (double)cpu.aot_insn_count / (double)cpu.insn_count) : 0.0;
+    uint64_t tot_insns = cpu.insn_count + cpu.aot_insn_count;
+    double aot_pct = tot_insns ? (100.0 * (double)cpu.aot_insn_count / (double)tot_insns) : 0.0;
     printf("[runner] Stopped: rc=%d time=%.2fs insns=%llu aot_insns=%llu (%.2f%% native) RIP=0x%llx RSP=0x%llx frames=%llu draws=%llu ram=%llu/%llu MB\n",
-           rc, total_s, (unsigned long long)cpu.insn_count, (unsigned long long)cpu.aot_insn_count, aot_pct,
+           rc, total_s, (unsigned long long)tot_insns, (unsigned long long)cpu.aot_insn_count, aot_pct,
            (unsigned long long)cpu.rip,
            (unsigned long long)cpu.gpr[MEW_RSP], (unsigned long long)vm->frame_count,
            (unsigned long long)vm->draw_call_count,

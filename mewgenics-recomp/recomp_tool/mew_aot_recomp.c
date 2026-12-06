@@ -35,6 +35,7 @@ typedef struct {
     uint8_t *data;
     size_t   size;
     uint64_t img_base;
+    uint32_t img_size;
     uint32_t entry_rva;
     PeSec    secs[32];
     uint32_t nsec;
@@ -82,6 +83,7 @@ static bool pe_load(PeFile *pe, const char *path) {
     const uint8_t *opt = pe->data + pe_off + 24;
     pe->entry_rva = rd32(opt + 16);
     pe->img_base  = rd64(opt + 24);
+    pe->img_size  = rd32(opt + 56);
     pe->exp_rva   = rd32(opt + 112);
     pe->exp_sz    = rd32(opt + 116);
     pe->exc_rva   = rd32(opt + 136);
@@ -184,6 +186,27 @@ static void emit_write_gpr_stmt(FILE *f, uint8_t reg, uint8_t sz, const char *va
     }
 }
 
+static const PeFile *g_emit_pe = NULL;
+static uint64_t      g_emit_next_rip = 0;
+
+static bool is_stack_mem_op(const MewDecInsn *ins) {
+    return (ins->flags & MDEC_HAS_MEM) &&
+           ins->rm_reg == MEW_RSP &&
+           ins->idx_reg == MDEC_REG_NONE &&
+           !(ins->flags & (MDEC_SEG_GS | MDEC_SEG_FS));
+}
+
+static bool is_exe_rip_mem_op(const PeFile *pe, const MewDecInsn *ins, uint64_t next_rip, uint8_t sz, uint64_t *out_off) {
+    if (!pe || !(ins->flags & MDEC_HAS_MEM) || ins->rm_reg != MDEC_REG_RIP || ins->idx_reg != MDEC_REG_NONE) return false;
+    if (ins->flags & (MDEC_SEG_GS | MDEC_SEG_FS)) return false;
+    uint64_t ea = next_rip + (uint64_t)(int64_t)ins->disp;
+    if (ea >= pe->img_base && ea + (uint64_t)sz <= pe->img_base + (uint64_t)pe->img_size) {
+        if (out_off) *out_off = ea - pe->img_base;
+        return true;
+    }
+    return false;
+}
+
 static const char *rd_fn_for(uint8_t sz) {
     if (sz == 8) return "aot_rd64";
     if (sz == 4) return "aot_rd32";
@@ -196,6 +219,30 @@ static const char *wr_fn_for(uint8_t sz) {
     if (sz == 2) return "aot_wr16";
     return "aot_wr8";
 }
+static const char *stk_rd_fn_for(uint8_t sz) {
+    if (sz == 8) return "aot_stk_rd64";
+    if (sz == 4) return "aot_stk_rd32";
+    if (sz == 2) return "aot_stk_rd16";
+    return "aot_stk_rd8";
+}
+static const char *stk_wr_fn_for(uint8_t sz) {
+    if (sz == 8) return "aot_stk_wr64";
+    if (sz == 4) return "aot_stk_wr32";
+    if (sz == 2) return "aot_stk_wr16";
+    return "aot_stk_wr8";
+}
+static const char *exe_rd_fn_for(uint8_t sz) {
+    if (sz == 8) return "aot_exe_rd64";
+    if (sz == 4) return "aot_exe_rd32";
+    if (sz == 2) return "aot_exe_rd16";
+    return "aot_exe_rd8";
+}
+static const char *exe_wr_fn_for(uint8_t sz) {
+    if (sz == 8) return "aot_exe_wr64";
+    if (sz == 4) return "aot_exe_wr32";
+    if (sz == 2) return "aot_exe_wr16";
+    return "aot_exe_wr8";
+}
 
 static void emit_read_rm_ex(FILE *f, const MewDecInsn *ins, uint64_t rip, uint64_t next_rip, uint8_t sz, const char *dst_var, bool save_ea, bool unlock_on_fault) {
     if (!(ins->flags & MDEC_HAS_MEM)) {
@@ -203,12 +250,18 @@ static void emit_read_rm_ex(FILE *f, const MewDecInsn *ins, uint64_t rip, uint64
         emit_read_gpr_expr(f, ins->rm_reg, sz);
         fputs("; ", f);
     } else {
+        uint64_t exe_off = 0;
+        if (!unlock_on_fault && is_exe_rip_mem_op(g_emit_pe, ins, next_rip, sz, &exe_off)) {
+            fprintf(f, "%s = %s(vm, 0x%llxULL); ", dst_var, exe_rd_fn_for(sz), (unsigned long long)exe_off);
+            return;
+        }
+        const char *rfn = (!unlock_on_fault && is_stack_mem_op(ins)) ? stk_rd_fn_for(sz) : rd_fn_for(sz);
         const char *fail = unlock_on_fault ? "{ mew_vm_unlock(vm); return; }" : "return;";
         if (save_ea) {
             fputs("ea = ", f); emit_ea(f, ins, next_rip);
-            fprintf(f, "; if (!%s(vm, c, ea, 0x%llxULL, &%s)) %s ", rd_fn_for(sz), (unsigned long long)rip, dst_var, fail);
+            fprintf(f, "; if (!%s(vm, c, ea, 0x%llxULL, &%s)) %s ", rfn, (unsigned long long)rip, dst_var, fail);
         } else {
-            fprintf(f, "if (!%s(vm, c, ", rd_fn_for(sz));
+            fprintf(f, "if (!%s(vm, c, ", rfn);
             emit_ea(f, ins, next_rip);
             fprintf(f, ", 0x%llxULL, &%s)) %s ", (unsigned long long)rip, dst_var, fail);
         }
@@ -223,7 +276,13 @@ static void emit_write_rm_ea(FILE *f, const MewDecInsn *ins, uint64_t rip, uint8
         emit_write_gpr_stmt(f, ins->rm_reg, sz, val_expr);
         fputc(' ', f);
     } else {
-        fprintf(f, "if (!%s(vm, c, ea, 0x%llxULL, %s)) return; ", wr_fn_for(sz), (unsigned long long)rip, val_expr);
+        uint64_t exe_off = 0;
+        if (is_exe_rip_mem_op(g_emit_pe, ins, g_emit_next_rip, sz, &exe_off)) {
+            fprintf(f, "%s(vm, 0x%llxULL, %s); ", exe_wr_fn_for(sz), (unsigned long long)exe_off, val_expr);
+            return;
+        }
+        const char *wfn = is_stack_mem_op(ins) ? stk_wr_fn_for(sz) : wr_fn_for(sz);
+        fprintf(f, "if (!%s(vm, c, ea, 0x%llxULL, %s)) return; ", wfn, (unsigned long long)rip, val_expr);
     }
 }
 
@@ -231,7 +290,13 @@ static void emit_read_xm(FILE *f, const MewDecInsn *ins, uint64_t rip, uint64_t 
     if (!(ins->flags & MDEC_HAS_MEM)) {
         fprintf(f, "%s = x[%u]; ", dst_var, ins->rm_reg & 15u);
     } else {
-        fprintf(f, "if (!aot_rdx(vm, c, "); emit_ea(f, ins, next_rip);
+        uint64_t exe_off = 0;
+        if (is_exe_rip_mem_op(g_emit_pe, ins, next_rip, sz, &exe_off)) {
+            fprintf(f, "aot_exe_rdx(vm, 0x%llxULL, %u, &%s); ", (unsigned long long)exe_off, sz, dst_var);
+            return;
+        }
+        const char *rfn = is_stack_mem_op(ins) ? "aot_stk_rdx" : "aot_rdx";
+        fprintf(f, "if (!%s(vm, c, ", rfn); emit_ea(f, ins, next_rip);
         fprintf(f, ", 0x%llxULL, %u, &%s)) return; ", (unsigned long long)rip, sz, dst_var);
     }
 }
@@ -244,7 +309,6 @@ static bool op_reads_flags(uint16_t op) {
         case MOP_JCC_REL: case MOP_CMOVCC: case MOP_SETCC:
         case MOP_LOOPE: case MOP_LOOPNE:
         case MOP_PUSHFQ: case MOP_LAHF: case MOP_CMC:
-        case MOP_INC_RM: case MOP_DEC_RM: /* preserves CF! */
             return true;
         default: return false;
     }
@@ -445,15 +509,31 @@ static bool decode_function_bfs(const PeFile *pe, uint32_t begin_rva, uint32_t e
 
 static void emit_bb_count(FILE *f, uint32_t *bb_insns) {
     if (*bb_insns > 0) {
-        fprintf(f, "c->aot_insn_count += %u; c->insn_count += %u; ", *bb_insns, *bb_insns);
+        fprintf(f, "c->aot_insn_count += %u; ", *bb_insns);
         *bb_insns = 0;
     }
+}
+
+static void emit_write_xm_mem(FILE *f, const MewDecInsn *ins, uint64_t rip, uint64_t next_rip, uint8_t sz, const char *src_expr) {
+    uint64_t exe_off = 0;
+    if (is_exe_rip_mem_op(g_emit_pe, ins, next_rip, sz, &exe_off)) {
+        if (sz == 4) fprintf(f, "aot_exe_wr32(vm, 0x%llxULL, %s);\n", (unsigned long long)exe_off, src_expr);
+        else if (sz == 8) fprintf(f, "aot_exe_wr64(vm, 0x%llxULL, %s);\n", (unsigned long long)exe_off, src_expr);
+        else fprintf(f, "aot_exe_wrx(vm, 0x%llxULL, %u, %s);\n", (unsigned long long)exe_off, sz, src_expr);
+        return;
+    }
+    fputs("ea = ", f); emit_ea(f, ins, next_rip);
+    bool is_stk = is_stack_mem_op(ins);
+    if (sz == 4) fprintf(f, "; if (!%s(vm, c, ea, 0x%llxULL, %s)) return;\n", is_stk ? "aot_stk_wr32" : "aot_wr32", (unsigned long long)rip, src_expr);
+    else if (sz == 8) fprintf(f, "; if (!%s(vm, c, ea, 0x%llxULL, %s)) return;\n", is_stk ? "aot_stk_wr64" : "aot_wr64", (unsigned long long)rip, src_expr);
+    else fprintf(f, "; if (!%s(vm, c, ea, 0x%llxULL, %u, %s)) return;\n", is_stk ? "aot_stk_wrx" : "aot_wrx", (unsigned long long)rip, sz, src_expr);
 }
 
 static void emit_function_c(FILE *f, const PeFile *pe, const uint8_t *lifted_bs,
                             uint32_t begin_rva, uint32_t end_rva,
                             const DecItem *items, size_t cnt, const uint8_t *labels,
                             const uint8_t *sw_targets) {
+    g_emit_pe = pe;
     uint64_t fn_va = pe->img_base + begin_rva;
     uint32_t fn_sz = end_rva - begin_rva;
     bool has_sw_targets = false;
@@ -461,7 +541,37 @@ static void emit_function_c(FILE *f, const PeFile *pe, const uint8_t *lifted_bs,
         for (uint32_t k = 0; k < fn_sz; ++k) { if (sw_targets[k]) { has_sw_targets = true; break; } }
     }
 
-    /* Exact intra-function CFG backward flag-liveness fixed-point (zero stale-flag bugs!) */
+    /* Pre-scan function properties: calls, back-edges, loop headers, non-stack/exe mem */
+    bool has_call = false, has_back_edge = false, uses_tlb_mem = false;
+    uint8_t *back_targets = (uint8_t *)calloc(fn_sz, 1);
+    for (size_t i = 0; i < cnt; ++i) {
+        const MewDecInsn *ins = &items[i].ins;
+        uint64_t rip = fn_va + items[i].off;
+        uint64_t next_rip = rip + ins->len;
+        if (ins->op == MOP_CALL_REL || ins->op == MOP_CALL_RM) has_call = true;
+        if (ins->op == MOP_JMP_REL || ins->op == MOP_JCC_REL || ins->op == MOP_JRCXZ ||
+            ins->op == MOP_LOOP || ins->op == MOP_LOOPE || ins->op == MOP_LOOPNE) {
+            uint64_t tva = next_rip + (int64_t)ins->disp;
+            if (tva >= fn_va && tva < fn_va + fn_sz && labels[tva - fn_va] && tva <= rip) {
+                has_back_edge = true;
+                back_targets[tva - fn_va] = 1;
+            }
+        }
+        if ((ins->flags & MDEC_HAS_MEM) && ins->op != MOP_LEA) {
+            uint8_t msz = ins->opsize ? ins->opsize : 8;
+            if (!is_stack_mem_op(ins) && !is_exe_rip_mem_op(pe, ins, next_rip, msz, NULL)) {
+                uses_tlb_mem = true;
+            }
+        }
+        if (ins->op == MOP_MOVS || ins->op == MOP_STOS || ins->op == MOP_LODS ||
+            ins->op == MOP_CMPS || ins->op == MOP_SCAS ||
+            ins->op == MOP_XCHG_RM_R || ins->op == MOP_CMPXCHG_RM_R ||
+            ins->op == MOP_CMPXCHG16B || ins->op == MOP_XADD_RM_R) {
+            uses_tlb_mem = true;
+        }
+    }
+
+    /* Exact intra-function CFG backward flag-liveness fixed-point with Win64 ABI CALL/RET dead flags! */
     int32_t *off_to_idx = (int32_t *)malloc(fn_sz * sizeof(int32_t));
     for (uint32_t k = 0; k < fn_sz; ++k) off_to_idx[k] = -1;
     for (size_t i = 0; i < cnt; ++i) off_to_idx[items[i].off] = (int32_t)i;
@@ -475,9 +585,10 @@ static void emit_function_c(FILE *f, const PeFile *pe, const uint8_t *lifted_bs,
             const MewDecInsn *ins = &items[i].ins;
             bool has_ft = (i + 1 < cnt) && (items[i].off + ins->len == items[i + 1].off);
             uint8_t out = 0;
-            if (ins->op == MOP_RET || ins->op == MOP_RET_I || ins->op == MOP_INT3 ||
-                ins->op == MOP_JMP_RM || ins->op == MOP_HLE ||
+            if (ins->op == MOP_RET || ins->op == MOP_RET_I ||
                 ins->op == MOP_CALL_REL || ins->op == MOP_CALL_RM) {
+                out = 0; /* Win64 x64 ABI: arithmetic flags are caller-clobbered across CALL and RET! */
+            } else if (ins->op == MOP_INT3 || ins->op == MOP_JMP_RM || ins->op == MOP_HLE) {
                 out = 1;
             } else if (ins->op == MOP_JMP_REL) {
                 uint64_t tva = fn_va + items[i].off + ins->len + (int64_t)ins->disp;
@@ -506,12 +617,14 @@ static void emit_function_c(FILE *f, const PeFile *pe, const uint8_t *lifted_bs,
     free(off_to_idx);
     free(live_in);
 
-    fprintf(f, "void mew_fn_%llx(MewVm *vm, MewCpu *c) {\n", (unsigned long long)fn_va);
+    fprintf(f, "void mew_fn_%llx(MewVm *restrict vm, MewCpu *restrict c) {\n", (unsigned long long)fn_va);
     fputs("    uint64_t *restrict r = c->gpr; MewXmm *restrict x = c->xmm;\n", f);
     fputs("    uint64_t a=0, b=0, t=0, ea=0; MewXmm xa, xb;\n", f);
     fputs("    (void)vm;(void)r;(void)x;(void)a;(void)b;(void)t;(void)ea;(void)xa;(void)xb;\n", f);
-    fputs("    aot_tlb_sync(vm, c);\n", f);
-    fprintf(f, "    if (__builtin_expect(vm->quit_requested, 0)) { c->rip = 0x%llxULL; return; }\n", (unsigned long long)fn_va);
+    if (uses_tlb_mem) fputs("    aot_tlb_sync(vm, c);\n", f);
+    if (has_call || has_back_edge) {
+        fprintf(f, "    if (__builtin_expect(vm->quit_requested, 0)) { c->rip = 0x%llxULL; return; }\n", (unsigned long long)fn_va);
+    }
 
     uint32_t bb_insns = 0;
 
@@ -520,12 +633,13 @@ static void emit_function_c(FILE *f, const PeFile *pe, const uint8_t *lifted_bs,
         const MewDecInsn *ins = &items[i].ins;
         uint64_t rip = fn_va + off;
         uint64_t next_rip = rip + ins->len;
+        g_emit_next_rip = next_rip;
         uint8_t sz = ins->opsize;
         bool nf = need_flags[i] != 0;
         bool locked = ((ins->flags & (MDEC_LOCK | MDEC_HAS_MEM)) == (MDEC_LOCK | MDEC_HAS_MEM));
 
         if (labels[off]) {
-            if (bb_insns > 0) { fputs("    ", f); emit_bb_count(f, &bb_insns); fputc('\n', f); }
+            if (bb_insns > 0 && back_targets[off]) { fputs("    ", f); emit_bb_count(f, &bb_insns); fputc('\n', f); }
             fprintf(f, "L_%llx:\n", (unsigned long long)rip);
         }
 
@@ -549,10 +663,14 @@ static void emit_function_c(FILE *f, const PeFile *pe, const uint8_t *lifted_bs,
                     emit_read_rm(f, ins, rip, next_rip, sz, "a", false);
                     fprintf(f, "b = 0x%llxULL; ", (unsigned long long)((uint64_t)ins->imm & ((sz==8)?~0ULL:((1ULL<<(sz*8))-1ULL))));
                 }
-                emit_bb_count(f, &bb_insns);
-                fputs("if (", f); emit_fused_cmp_cond(f, jcc->reg, sz);
-                if (j_targ <= rip) fprintf(f, ") { if (__builtin_expect(vm->quit_requested, 0)) { c->rip = 0x%llxULL; return; } goto L_%llx; }\n", (unsigned long long)j_targ, (unsigned long long)j_targ);
-                else fprintf(f, ") goto L_%llx;\n", (unsigned long long)j_targ);
+                if (j_targ <= rip) {
+                    emit_bb_count(f, &bb_insns);
+                    fputs("if (", f); emit_fused_cmp_cond(f, jcc->reg, sz);
+                    fprintf(f, ") { aot_tlb_sync(vm, c); if (__builtin_expect(vm->quit_requested, 0)) { c->rip = 0x%llxULL; return; } goto L_%llx; }\n", (unsigned long long)j_targ, (unsigned long long)j_targ);
+                } else {
+                    fputs("if (", f); emit_fused_cmp_cond(f, jcc->reg, sz);
+                    fprintf(f, ") goto L_%llx;\n", (unsigned long long)j_targ);
+                }
                 i++;
                 continue;
             }
@@ -565,10 +683,14 @@ static void emit_function_c(FILE *f, const PeFile *pe, const uint8_t *lifted_bs,
                 } else {
                     fprintf(f, "t = a & 0x%llxULL; ", (unsigned long long)((uint64_t)ins->imm & ((sz==8)?~0ULL:((1ULL<<(sz*8))-1ULL))));
                 }
-                emit_bb_count(f, &bb_insns);
-                fputs("if (", f); emit_fused_test_cond(f, jcc->reg, sz);
-                if (j_targ <= rip) fprintf(f, ") { if (__builtin_expect(vm->quit_requested, 0)) { c->rip = 0x%llxULL; return; } goto L_%llx; }\n", (unsigned long long)j_targ, (unsigned long long)j_targ);
-                else fprintf(f, ") goto L_%llx;\n", (unsigned long long)j_targ);
+                if (j_targ <= rip) {
+                    emit_bb_count(f, &bb_insns);
+                    fputs("if (", f); emit_fused_test_cond(f, jcc->reg, sz);
+                    fprintf(f, ") { aot_tlb_sync(vm, c); if (__builtin_expect(vm->quit_requested, 0)) { c->rip = 0x%llxULL; return; } goto L_%llx; }\n", (unsigned long long)j_targ, (unsigned long long)j_targ);
+                } else {
+                    fputs("if (", f); emit_fused_test_cond(f, jcc->reg, sz);
+                    fprintf(f, ") goto L_%llx;\n", (unsigned long long)j_targ);
+                }
                 i++;
                 continue;
             }
@@ -731,11 +853,13 @@ static void emit_function_c(FILE *f, const PeFile *pe, const uint8_t *lifted_bs,
             case MOP_IMUL_R_RM:
                 emit_read_rm(f, ins, rip, next_rip, sz, "b", false);
                 fputs("a = ", f); emit_read_gpr_expr(f, ins->reg, sz);
-                fprintf(f, "; t = aot_imul2(c, a, b, %u); ", sz);
+                if (!nf) fputs("; t = a * b; ", f);
+                else fprintf(f, "; t = aot_imul2(c, a, b, %u); ", sz);
                 emit_write_gpr_stmt(f, ins->reg, sz, "t"); fputc('\n', f); break;
             case MOP_IMUL_R_RM_I:
                 emit_read_rm(f, ins, rip, next_rip, sz, "b", false);
-                fprintf(f, "t = aot_imul2(c, b, 0x%llxULL, %u); ", (unsigned long long)(uint64_t)ins->imm, sz);
+                if (!nf) fprintf(f, "t = b * 0x%llxULL; ", (unsigned long long)(uint64_t)ins->imm);
+                else fprintf(f, "t = aot_imul2(c, b, 0x%llxULL, %u); ", (unsigned long long)(uint64_t)ins->imm, sz);
                 emit_write_gpr_stmt(f, ins->reg, sz, "t"); fputc('\n', f); break;
             case MOP_DIV_RM:
                 emit_read_rm(f, ins, rip, next_rip, sz, "b", false);
@@ -800,36 +924,36 @@ static void emit_function_c(FILE *f, const PeFile *pe, const uint8_t *lifted_bs,
                 else fputs("r[2] = ((int64_t)r[0] < 0) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;", f);
                 fputc('\n', f); break;
 
-            /* ---- Stack & Flags ---- */
+            /* ---- Stack & Flags (Contiguous Stack Fast Path!) ---- */
             case MOP_PUSH_R:
-                fprintf(f, "a = r[%u]; r[4] -= 8; if (!aot_wr64(vm, c, r[4], 0x%llxULL, a)) return;\n",
+                fprintf(f, "a = r[%u]; r[4] -= 8; if (!aot_stk_wr64(vm, c, r[4], 0x%llxULL, a)) return;\n",
                         ins->rm_reg & 15u, (unsigned long long)rip); break;
             case MOP_PUSH_RM:
                 emit_read_rm(f, ins, rip, next_rip, 8, "a", false);
-                fprintf(f, "r[4] -= 8; if (!aot_wr64(vm, c, r[4], 0x%llxULL, a)) return;\n", (unsigned long long)rip); break;
+                fprintf(f, "r[4] -= 8; if (!aot_stk_wr64(vm, c, r[4], 0x%llxULL, a)) return;\n", (unsigned long long)rip); break;
             case MOP_PUSH_I:
-                fprintf(f, "r[4] -= 8; if (!aot_wr64(vm, c, r[4], 0x%llxULL, 0x%llxULL)) return;\n",
+                fprintf(f, "r[4] -= 8; if (!aot_stk_wr64(vm, c, r[4], 0x%llxULL, 0x%llxULL)) return;\n",
                         (unsigned long long)rip, (unsigned long long)(uint64_t)ins->imm); break;
             case MOP_POP_R:
-                fprintf(f, "if (!aot_rd64(vm, c, r[4], 0x%llxULL, &a)) return; r[4] += 8; r[%u] = a;\n",
+                fprintf(f, "if (!aot_stk_rd64(vm, c, r[4], 0x%llxULL, &a)) return; r[4] += 8; r[%u] = a;\n",
                         (unsigned long long)rip, ins->rm_reg & 15u); break;
             case MOP_POP_RM:
-                fprintf(f, "if (!aot_rd64(vm, c, r[4], 0x%llxULL, &a)) return; r[4] += 8; ", (unsigned long long)rip);
+                fprintf(f, "if (!aot_stk_rd64(vm, c, r[4], 0x%llxULL, &a)) return; r[4] += 8; ", (unsigned long long)rip);
                 if (ins->flags & MDEC_HAS_MEM) { fputs("ea = ", f); emit_ea(f, ins, next_rip); fputs("; ", f); }
                 emit_write_rm_ea(f, ins, rip, 8, "a"); fputc('\n', f); break;
             case MOP_LEAVE:
-                fprintf(f, "r[4] = r[5]; if (!aot_rd64(vm, c, r[4], 0x%llxULL, &a)) return; r[4] += 8; r[5] = a;\n",
+                fprintf(f, "r[4] = r[5]; if (!aot_stk_rd64(vm, c, r[4], 0x%llxULL, &a)) return; r[4] += 8; r[5] = a;\n",
                         (unsigned long long)rip); break;
             case MOP_PUSHFQ:
-                fprintf(f, "a = (uint64_t)c->rflags | 0x202ULL; r[4] -= 8; if (!aot_wr64(vm, c, r[4], 0x%llxULL, a)) return;\n",
+                fprintf(f, "a = (uint64_t)c->rflags | 0x202ULL; r[4] -= 8; if (!aot_stk_wr64(vm, c, r[4], 0x%llxULL, a)) return;\n",
                         (unsigned long long)rip); break;
             case MOP_POPFQ:
-                fprintf(f, "if (!aot_rd64(vm, c, r[4], 0x%llxULL, &a)) return; r[4] += 8; c->rflags = (uint32_t)(a & 0x0FFFULL) | 0x202u;\n",
+                fprintf(f, "if (!aot_stk_rd64(vm, c, r[4], 0x%llxULL, &a)) return; r[4] += 8; c->rflags = (uint32_t)(a & 0x0FFFULL) | 0x202u;\n",
                         (unsigned long long)rip); break;
             case MOP_SAHF: fputs("c->rflags = (c->rflags & ~0xD5u) | (((uint32_t)(r[0] >> 8)) & 0xD5u);\n", f); break;
             case MOP_LAHF: emit_write_gpr_stmt(f, MDEC_REG_AH, 1, "(c->rflags & 0xD5u) | 2u"); fputc('\n', f); break;
 
-            /* ---- Shifts & Rotates ---- */
+            /* ---- Shifts & Rotates (Inline Dead-Flag Imm + CL + Rotates!) ---- */
             case MOP_SHL_RM: case MOP_SHR_RM: case MOP_SAR_RM:
             case MOP_ROL_RM: case MOP_ROR_RM: case MOP_RCL_RM: case MOP_RCR_RM: {
                 uint8_t k = (ins->op == MOP_SHL_RM) ? 0 : (ins->op == MOP_SHR_RM ? 1 : (ins->op == MOP_SAR_RM ? 2 :
@@ -840,6 +964,18 @@ static void emit_function_c(FILE *f, const PeFile *pe, const uint8_t *lifted_bs,
                     if (k == 0) fprintf(f, "t = a << %u; ", c_imm);
                     else if (k == 1) fprintf(f, "t = a >> %u; ", c_imm);
                     else fprintf(f, "t = (uint64_t)(aot_sext(a, %u) >> %u); ", sz, c_imm);
+                } else if (!nf && k <= 2 && ins->imm < 0 && (sz == 4 || sz == 8)) {
+                    uint32_t sm = (sz == 8) ? 63u : 31u;
+                    if (k == 0) fprintf(f, "t = a << ((uint32_t)r[1] & %uu); ", sm);
+                    else if (k == 1) fprintf(f, "t = a >> ((uint32_t)r[1] & %uu); ", sm);
+                    else if (sz == 8) fputs("t = (uint64_t)((int64_t)a >> ((uint32_t)r[1] & 63u)); ", f);
+                    else fputs("t = (uint32_t)((int32_t)a >> ((uint32_t)r[1] & 31u)); ", f);
+                } else if (!nf && (k == 3 || k == 4) && ins->imm >= 0 && (sz == 4 || sz == 8)) {
+                    uint32_t bits = sz * 8u;
+                    uint32_t rc = (uint32_t)ins->imm & (bits - 1u);
+                    if (rc == 0) fputs("t = a; ", f);
+                    else if (k == 3) fprintf(f, "t = (a << %uu) | (a >> %uu); ", rc, bits - rc);
+                    else             fprintf(f, "t = (a >> %uu) | (a << %uu); ", rc, bits - rc);
                 } else {
                     if (ins->imm < 0) fprintf(f, "t = aot_shift(c, %u, a, (uint32_t)(r[1] & 0xFFu), %u); ", k, sz);
                     else              fprintf(f, "t = aot_shift(c, %u, a, %uu, %u); ", k, (unsigned)ins->imm, sz);
@@ -900,14 +1036,19 @@ static void emit_function_c(FILE *f, const PeFile *pe, const uint8_t *lifted_bs,
             /* ---- Control Flow ---- */
             case MOP_JMP_REL: {
                 uint64_t tva = next_rip + (int64_t)ins->disp;
-                emit_bb_count(f, &bb_insns);
                 if (tva >= fn_va && tva < fn_va + fn_sz && labels[tva - fn_va]) {
-                    if (tva <= rip) fprintf(f, "if (__builtin_expect(vm->quit_requested, 0)) { c->rip = 0x%llxULL; return; } goto L_%llx;\n", (unsigned long long)tva, (unsigned long long)tva);
-                    else fprintf(f, "goto L_%llx;\n", (unsigned long long)tva);
+                    if (tva <= rip) {
+                        emit_bb_count(f, &bb_insns);
+                        fprintf(f, "aot_tlb_sync(vm, c); if (__builtin_expect(vm->quit_requested, 0)) { c->rip = 0x%llxULL; return; } goto L_%llx;\n", (unsigned long long)tva, (unsigned long long)tva);
+                    } else {
+                        fprintf(f, "goto L_%llx;\n", (unsigned long long)tva);
+                    }
                 } else if (tva >= pe->img_base + pe->text_va && tva < pe->img_base + pe->text_va + pe->text_rs &&
                            bs_get(lifted_bs, (uint32_t)(tva - (pe->img_base + pe->text_va)))) {
+                    emit_bb_count(f, &bb_insns);
                     fprintf(f, "c->rip = 0x%llxULL; mew_fn_%llx(vm, c); return;\n", (unsigned long long)tva, (unsigned long long)tva);
                 } else {
+                    emit_bb_count(f, &bb_insns);
                     fprintf(f, "c->rip = 0x%llxULL; return;\n", (unsigned long long)tva);
                 }
                 break;
@@ -930,22 +1071,32 @@ static void emit_function_c(FILE *f, const PeFile *pe, const uint8_t *lifted_bs,
                 break;
             case MOP_JCC_REL: {
                 uint64_t tva = next_rip + (int64_t)ins->disp;
-                emit_bb_count(f, &bb_insns);
                 if (tva >= fn_va && tva < fn_va + fn_sz && labels[tva - fn_va]) {
-                    if (tva <= rip) fprintf(f, "if (aot_cc(c->rflags, %u)) { if (__builtin_expect(vm->quit_requested, 0)) { c->rip = 0x%llxULL; return; } goto L_%llx; }\n", ins->reg, (unsigned long long)tva, (unsigned long long)tva);
-                    else fprintf(f, "if (aot_cc(c->rflags, %u)) goto L_%llx;\n", ins->reg, (unsigned long long)tva);
+                    if (tva <= rip) {
+                        emit_bb_count(f, &bb_insns);
+                        fprintf(f, "if (aot_cc(c->rflags, %u)) { aot_tlb_sync(vm, c); if (__builtin_expect(vm->quit_requested, 0)) { c->rip = 0x%llxULL; return; } goto L_%llx; }\n", ins->reg, (unsigned long long)tva, (unsigned long long)tva);
+                    } else {
+                        fprintf(f, "if (aot_cc(c->rflags, %u)) goto L_%llx;\n", ins->reg, (unsigned long long)tva);
+                    }
                 } else {
+                    emit_bb_count(f, &bb_insns);
                     fprintf(f, "if (aot_cc(c->rflags, %u)) { c->rip = 0x%llxULL; return; }\n", ins->reg, (unsigned long long)tva);
                 }
                 break;
             }
             case MOP_JRCXZ: {
                 uint64_t tva = next_rip + (int64_t)ins->disp;
-                emit_bb_count(f, &bb_insns);
-                if (tva >= fn_va && tva < fn_va + fn_sz && labels[tva - fn_va])
-                    fprintf(f, "if (r[1] == 0) goto L_%llx;\n", (unsigned long long)tva);
-                else
+                if (tva >= fn_va && tva < fn_va + fn_sz && labels[tva - fn_va]) {
+                    if (tva <= rip) {
+                        emit_bb_count(f, &bb_insns);
+                        fprintf(f, "if (r[1] == 0) { aot_tlb_sync(vm, c); goto L_%llx; }\n", (unsigned long long)tva);
+                    } else {
+                        fprintf(f, "if (r[1] == 0) goto L_%llx;\n", (unsigned long long)tva);
+                    }
+                } else {
+                    emit_bb_count(f, &bb_insns);
                     fprintf(f, "if (r[1] == 0) { c->rip = 0x%llxULL; return; }\n", (unsigned long long)tva);
+                }
                 break;
             }
             case MOP_LOOP: case MOP_LOOPE: case MOP_LOOPNE: {
@@ -955,7 +1106,7 @@ static void emit_function_c(FILE *f, const PeFile *pe, const uint8_t *lifted_bs,
                                    (ins->op == MOP_LOOPE ? "(--r[1] != 0 && (c->rflags & MEW_FLAG_ZF))" :
                                                            "(--r[1] != 0 && !(c->rflags & MEW_FLAG_ZF))");
                 if (tva >= fn_va && tva < fn_va + fn_sz && labels[tva - fn_va])
-                    fprintf(f, "if (%s) goto L_%llx;\n", cond, (unsigned long long)tva);
+                    fprintf(f, "if (%s) { aot_tlb_sync(vm, c); goto L_%llx; }\n", cond, (unsigned long long)tva);
                 else
                     fprintf(f, "if (%s) { c->rip = 0x%llxULL; return; }\n", cond, (unsigned long long)tva);
                 break;
@@ -963,7 +1114,7 @@ static void emit_function_c(FILE *f, const PeFile *pe, const uint8_t *lifted_bs,
             case MOP_CALL_REL: {
                 uint64_t tva = next_rip + (int64_t)ins->disp;
                 emit_bb_count(f, &bb_insns);
-                fprintf(f, "t = r[4]; r[4] = t - 8; if (!aot_wr64(vm, c, r[4], 0x%llxULL, 0x%llxULL)) return; ",
+                fprintf(f, "t = r[4]; r[4] = t - 8; if (!aot_stk_wr64(vm, c, r[4], 0x%llxULL, 0x%llxULL)) return; ",
                         (unsigned long long)rip, (unsigned long long)next_rip);
                 if (tva >= pe->img_base + pe->text_va && tva < pe->img_base + pe->text_va + pe->text_rs &&
                     bs_get(lifted_bs, (uint32_t)(tva - (pe->img_base + pe->text_va)))) {
@@ -978,16 +1129,18 @@ static void emit_function_c(FILE *f, const PeFile *pe, const uint8_t *lifted_bs,
             case MOP_CALL_RM:
                 emit_read_rm(f, ins, rip, next_rip, 8, "a", false);
                 emit_bb_count(f, &bb_insns);
-                fprintf(f, "t = r[4]; r[4] = t - 8; if (!aot_wr64(vm, c, r[4], 0x%llxULL, 0x%llxULL)) return; c->rip = a; mew_aot_dispatch_call(vm, c, 0x%llxULL, t); if (__builtin_expect(c->rip != 0x%llxULL || c->fault_code || vm->quit_requested, 0)) return; aot_tlb_sync(vm, c);\n",
+                fprintf(f, "t = r[4]; r[4] = t - 8; if (!aot_stk_wr64(vm, c, r[4], 0x%llxULL, 0x%llxULL)) return; c->rip = a; mew_aot_dispatch_call(vm, c, 0x%llxULL, t); if (__builtin_expect(c->rip != 0x%llxULL || c->fault_code || vm->quit_requested, 0)) return; aot_tlb_sync(vm, c);\n",
                         (unsigned long long)rip, (unsigned long long)next_rip, (unsigned long long)next_rip, (unsigned long long)next_rip);
                 break;
             case MOP_RET:
+                if (bb_insns == 0) bb_insns = 1;
                 emit_bb_count(f, &bb_insns);
-                fprintf(f, "if (!aot_rd64(vm, c, r[4], 0x%llxULL, &a)) return; r[4] += 8; c->rip = a; return;\n", (unsigned long long)rip);
+                fprintf(f, "if (!aot_stk_rd64(vm, c, r[4], 0x%llxULL, &a)) return; r[4] += 8; c->rip = a; return;\n", (unsigned long long)rip);
                 break;
             case MOP_RET_I:
+                if (bb_insns == 0) bb_insns = 1;
                 emit_bb_count(f, &bb_insns);
-                fprintf(f, "if (!aot_rd64(vm, c, r[4], 0x%llxULL, &a)) return; r[4] += %lluULL; c->rip = a; return;\n",
+                fprintf(f, "if (!aot_stk_rd64(vm, c, r[4], 0x%llxULL, &a)) return; r[4] += %lluULL; c->rip = a; return;\n",
                         (unsigned long long)rip, (unsigned long long)(8ULL + (uint64_t)ins->imm));
                 break;
 
@@ -1021,7 +1174,7 @@ static void emit_function_c(FILE *f, const PeFile *pe, const uint8_t *lifted_bs,
                 if (ins->flags & MDEC_HAS_MEM) { fputs("ea = ", f); emit_ea(f, ins, next_rip); fputs("; ", f); }
                 emit_write_rm_ea(f, ins, rip, 2, "0u"); fputc('\n', f); break;
             case MOP_RDTSC:
-                fputs("t = c->insn_count * 4ULL + 0x100000ULL; r[0] = (uint32_t)t; r[2] = (uint32_t)(t >> 32);\n", f); break;
+                fputs("t = (c->insn_count + c->aot_insn_count) * 4ULL + 0x100000ULL; r[0] = (uint32_t)t; r[2] = (uint32_t)(t >> 32);\n", f); break;
             case MOP_XGETBV:
                 fputs("r[0] = 3; r[2] = 0;\n", f); break;
             case MOP_CPUID:
@@ -1040,8 +1193,8 @@ static void emit_function_c(FILE *f, const PeFile *pe, const uint8_t *lifted_bs,
                 fprintf(f, "x[%u] = xb;\n", ins->reg & 15u); break;
             case MOP_MOVUPS_XM_X:
                 if (ins->flags & MDEC_HAS_MEM) {
-                    fputs("ea = ", f); emit_ea(f, ins, next_rip);
-                    fprintf(f, "; if (!aot_wrx(vm, c, ea, 0x%llxULL, 16, x[%u].u8)) return;\n", (unsigned long long)rip, ins->reg & 15u);
+                    char eb[32]; snprintf(eb, sizeof(eb), "x[%u].u8", ins->reg & 15u);
+                    emit_write_xm_mem(f, ins, rip, next_rip, 16, eb);
                 } else fprintf(f, "x[%u] = x[%u];\n", ins->rm_reg & 15u, ins->reg & 15u);
                 break;
             case MOP_MOVSS_X_XM:
@@ -1050,8 +1203,8 @@ static void emit_function_c(FILE *f, const PeFile *pe, const uint8_t *lifted_bs,
                 break;
             case MOP_MOVSS_XM_X:
                 if (ins->flags & MDEC_HAS_MEM) {
-                    fputs("ea = ", f); emit_ea(f, ins, next_rip);
-                    fprintf(f, "; if (!aot_wr32(vm, c, ea, 0x%llxULL, x[%u].u32[0])) return;\n", (unsigned long long)rip, ins->reg & 15u);
+                    char eb[32]; snprintf(eb, sizeof(eb), "x[%u].u32[0]", ins->reg & 15u);
+                    emit_write_xm_mem(f, ins, rip, next_rip, 4, eb);
                 } else fprintf(f, "x[%u].u32[0] = x[%u].u32[0];\n", ins->rm_reg & 15u, ins->reg & 15u);
                 break;
             case MOP_MOVSD_X_XM:
@@ -1060,8 +1213,8 @@ static void emit_function_c(FILE *f, const PeFile *pe, const uint8_t *lifted_bs,
                 break;
             case MOP_MOVSD_XM_X:
                 if (ins->flags & MDEC_HAS_MEM) {
-                    fputs("ea = ", f); emit_ea(f, ins, next_rip);
-                    fprintf(f, "; if (!aot_wr64(vm, c, ea, 0x%llxULL, x[%u].u64[0])) return;\n", (unsigned long long)rip, ins->reg & 15u);
+                    char eb[32]; snprintf(eb, sizeof(eb), "x[%u].u64[0]", ins->reg & 15u);
+                    emit_write_xm_mem(f, ins, rip, next_rip, 8, eb);
                 } else fprintf(f, "x[%u].u64[0] = x[%u].u64[0];\n", ins->rm_reg & 15u, ins->reg & 15u);
                 break;
             case MOP_MOVD_X_RM:
@@ -1076,24 +1229,26 @@ static void emit_function_c(FILE *f, const PeFile *pe, const uint8_t *lifted_bs,
                 fprintf(f, "x[%u].u64[0] = xb.u64[0]; x[%u].u64[1] = 0;\n", ins->reg & 15u, ins->reg & 15u); break;
             case MOP_MOVQ_XM_X:
                 if (ins->flags & MDEC_HAS_MEM) {
-                    fputs("ea = ", f); emit_ea(f, ins, next_rip);
-                    fprintf(f, "; if (!aot_wr64(vm, c, ea, 0x%llxULL, x[%u].u64[0])) return;\n", (unsigned long long)rip, ins->reg & 15u);
+                    char eb[32]; snprintf(eb, sizeof(eb), "x[%u].u64[0]", ins->reg & 15u);
+                    emit_write_xm_mem(f, ins, rip, next_rip, 8, eb);
                 } else fprintf(f, "x[%u].u64[0] = x[%u].u64[0]; x[%u].u64[1] = 0;\n", ins->rm_reg & 15u, ins->reg & 15u, ins->rm_reg & 15u);
                 break;
             case MOP_MOVLPS_X_M:
                 if (ins->flags & MDEC_HAS_MEM) { emit_read_xm(f, ins, rip, next_rip, 8, "xb"); fprintf(f, "x[%u].u64[0] = xb.u64[0];\n", ins->reg & 15u); }
                 else fprintf(f, "x[%u].u64[0] = x[%u].u64[1];\n", ins->reg & 15u, ins->rm_reg & 15u);
                 break;
-            case MOP_MOVLPS_M_X:
-                fputs("ea = ", f); emit_ea(f, ins, next_rip);
-                fprintf(f, "; if (!aot_wr64(vm, c, ea, 0x%llxULL, x[%u].u64[0])) return;\n", (unsigned long long)rip, ins->reg & 15u); break;
+            case MOP_MOVLPS_M_X: {
+                char eb[32]; snprintf(eb, sizeof(eb), "x[%u].u64[0]", ins->reg & 15u);
+                emit_write_xm_mem(f, ins, rip, next_rip, 8, eb); break;
+            }
             case MOP_MOVHPS_X_M:
                 if (ins->flags & MDEC_HAS_MEM) { emit_read_xm(f, ins, rip, next_rip, 8, "xb"); fprintf(f, "x[%u].u64[1] = xb.u64[0];\n", ins->reg & 15u); }
                 else fprintf(f, "x[%u].u64[1] = x[%u].u64[0];\n", ins->reg & 15u, ins->rm_reg & 15u);
                 break;
-            case MOP_MOVHPS_M_X:
-                fputs("ea = ", f); emit_ea(f, ins, next_rip);
-                fprintf(f, "; if (!aot_wr64(vm, c, ea, 0x%llxULL, x[%u].u64[1])) return;\n", (unsigned long long)rip, ins->reg & 15u); break;
+            case MOP_MOVHPS_M_X: {
+                char eb[32]; snprintf(eb, sizeof(eb), "x[%u].u64[1]", ins->reg & 15u);
+                emit_write_xm_mem(f, ins, rip, next_rip, 8, eb); break;
+            }
             case MOP_MOVDDUP:
                 emit_read_xm(f, ins, rip, next_rip, 8, "xb");
                 fprintf(f, "x[%u].u64[0] = xb.u64[0]; x[%u].u64[1] = xb.u64[0];\n", ins->reg & 15u, ins->reg & 15u); break;
@@ -1368,6 +1523,7 @@ static void emit_function_c(FILE *f, const PeFile *pe, const uint8_t *lifted_bs,
     fputs("    ", f); emit_bb_count(f, &bb_insns);
     uint64_t fallthrough_rip = fn_va + items[cnt - 1].off + items[cnt - 1].ins.len;
     fprintf(f, "c->rip = 0x%llxULL;\n}\n\n", (unsigned long long)fallthrough_rip);
+    free(back_targets);
     free(need_flags);
 }
 
@@ -1540,7 +1696,7 @@ int main(int argc, char **argv) {
     fputs("#pragma once\n#include \"mew_aot_runtime.h\"\n\n#ifdef MEW_AOT_DYLIB\n#pragma GCC visibility push(hidden)\n#endif\n\n", fp_h);
     for (size_t i = 0; i < fn_n; ++i) {
         if (!fns[i].lifted) continue;
-        fprintf(fp_h, "void mew_fn_%llx(MewVm *vm, MewCpu *c);\n", (unsigned long long)(pe.img_base + fns[i].begin_rva));
+        fprintf(fp_h, "void mew_fn_%llx(MewVm *restrict vm, MewCpu *restrict c);\n", (unsigned long long)(pe.img_base + fns[i].begin_rva));
     }
     fputs("\n#ifdef MEW_AOT_DYLIB\n#pragma GCC visibility pop\n__attribute__((visibility(\"default\")))\nuint32_t mew_aot_dylib_init(MewVm *vm, const MewAotHostApi *api);\n#else\nvoid mew_aot_register_all(MewVm *vm);\n#endif\n", fp_h);
     fclose(fp_h);
@@ -1601,7 +1757,10 @@ int main(int argc, char **argv) {
     fputs("        api->struct_size != sizeof(MewAotHostApi) ||\n", fp_d);
     fputs("        api->vm_size != sizeof(MewVm) || api->cpu_size != sizeof(MewCpu) ||\n", fp_d);
     fputs("        api->off_tlb_epoch != offsetof(MewVm, tlb_epoch) ||\n", fp_d);
-    fputs("        api->off_quit_req != offsetof(MewVm, quit_requested)) return 0;\n", fp_d);
+    fputs("        api->off_quit_req != offsetof(MewVm, quit_requested) ||\n", fp_d);
+    fputs("        api->off_exe_host != offsetof(MewVm, exe_host) ||\n", fp_d);
+    fputs("        api->off_cpu_stack_host != offsetof(MewCpu, stack_host) ||\n", fp_d);
+    fputs("        api->off_cpu_tlb != offsetof(MewCpu, tlb)) return 0;\n", fp_d);
     fputs("    g_mew_aot_api = *api;\n", fp_d);
     fputs("    const size_t n = sizeof(kMewAotTable) / sizeof(kMewAotTable[0]);\n", fp_d);
     fputs("    for (size_t i = 0; i < n; ++i) g_mew_aot_api.register_fn(vm, kMewAotTable[i].va, kMewAotTable[i].fn);\n", fp_d);
