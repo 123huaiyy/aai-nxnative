@@ -339,9 +339,13 @@ struct MewRecompRootView: View {
                             .frame(height: 150).clipped()
                             .overlay(LinearGradient(colors: [.clear, .black.opacity(0.85)], startPoint: .top, endPoint: .bottom))
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("喵喵的结合 · 免 JIT 静态重编译版 v0.2")
+                            Text(MewIOSCanvasView.isNativeAotBuild()
+                                 ? "喵喵的结合 · 真原生 ARM64 AOT 版 v0.3"
+                                 : "喵喵的结合 · 免 JIT 静态重编译版 v0.2")
                                 .font(.headline.weight(.bold)).foregroundStyle(.white)
-                            Text("零 JIT 预解码 x86_64 引擎 + 硬件 OpenGL ES 3.0 + MewAutoFix")
+                            Text(MewIOSCanvasView.isNativeAotBuild()
+                                 ? "57,174 原生 ARM64 静态编译函数（零 JIT）+ 硬件 OpenGL ES 3.0 + MewAutoFix"
+                                 : "零 JIT 预解码 x86_64 引擎 + 硬件 OpenGL ES 3.0 + MewAutoFix")
                                 .font(.caption2).foregroundStyle(.white.opacity(0.85))
                         }.padding(10)
                     }
@@ -375,6 +379,7 @@ struct MewRecompRootView: View {
                 }
 
                 Section("已链接至本 ARM64 二进制的重编译表（0 JIT）") {
+                    LabeledContent("执行引擎模式", value: MewIOSCanvasView.isNativeAotBuild() ? "真原生 ARM64 AOT 机器码（~95%+ 原生）" : "零 JIT 解释器")
                     LabeledContent("Mewgenics.exe 总函数 (.pdata)", value: "\(MEW_TOTAL_PDATA_FUNCS)")
                     LabeledContent("游戏与自研引擎区 (<0x0a80000)", value: "\(MEW_GAME_REGION_FUNCS)")
                     LabeledContent("原生 HLE 切面（SDL3 / FAudio / IAT）", value: "\(MEW_HLE_SDL3_EXPORTS) / \(MEW_HLE_FAUDIO_EXPORTS) / \(MEW_HLE_WIN32_IAT_COUNT)")

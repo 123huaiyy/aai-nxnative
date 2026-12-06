@@ -168,8 +168,30 @@ void mew_vm_destroy(MewVm *vm) {
         free(r);
         r = nx;
     }
+    if (vm->aot_slots) {
+        free(vm->aot_slots);
+        vm->aot_slots = NULL;
+    }
     lock_destroy((MewLock *)vm->vm_lock);
     free(vm);
+}
+
+void mew_aot_register_fn(MewVm *vm, uint64_t va, MewAotFn fn) {
+    if (!vm || !va || !fn) return;
+    if (!vm->aot_slots) {
+        vm->aot_slots = (MewAotSlot *)calloc(MEW_AOT_HASH_SIZE, sizeof(MewAotSlot));
+        if (!vm->aot_slots) return;
+    }
+    uint32_t idx = (uint32_t)(((va * 0x9E3779B97F4A7C15ULL) >> (64u - MEW_AOT_HASH_BITS)) & MEW_AOT_HASH_MASK);
+    for (uint32_t probes = 0; probes < MEW_AOT_HASH_SIZE; ++probes) {
+        if (vm->aot_slots[idx].va == 0 || vm->aot_slots[idx].va == va) {
+            if (vm->aot_slots[idx].va == 0) vm->aot_fn_count++;
+            vm->aot_slots[idx].va = va;
+            vm->aot_slots[idx].fn = fn;
+            return;
+        }
+        idx = (idx + 1u) & MEW_AOT_HASH_MASK;
+    }
 }
 
 /* ---------- Page Mapping & Memory Access ---------- */
@@ -309,6 +331,7 @@ static void unmap_page_range_locked(MewVm *vm, uint64_t p0, uint64_t p1) {
             p++;
         }
     }
+    __atomic_fetch_add(&vm->tlb_epoch, 1ULL, __ATOMIC_RELEASE);
 }
 
 void mew_vm_decommit_pages(MewVm *vm, uint64_t va, uint64_t size) {
@@ -379,6 +402,16 @@ void mew_vm_invalidate_code(MewVm *vm, uint64_t va, uint64_t size) {
         MewDecPage *dp = mew_vm_get_dec_page(vm, p);
         if (dp) {
             memset(dp->slots, 0, MEW_VM_PAGE_SIZE * sizeof(MewDecInsn));
+        }
+    }
+    /* Invalidate any AOT entries inside modified code range (e.g. DLL Mod inline hooks) */
+    if (vm->aot_slots) {
+        uint64_t end = va + size;
+        for (uint32_t i = 0; i < MEW_AOT_HASH_SIZE; ++i) {
+            uint64_t k = vm->aot_slots[i].va;
+            if (k >= va && k < end) {
+                vm->aot_slots[i].fn = NULL;
+            }
         }
     }
     mew_vm_unlock(vm);
@@ -962,6 +995,8 @@ static bool cpu_init_common(MewVm *vm, MewCpu *cpu, uint64_t start_rip, uint64_t
     cpu->stack_low    = stack_low;
     cpu->stack_size   = stack_sz;
     cpu->thread_id    = tid;
+    cpu->tlb_epoch    = __atomic_load_n(&vm->tlb_epoch, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < MEW_CPU_TLB_SIZE; ++i) cpu->tlb_tag[i] = ~0ULL;
     return true;
 }
 

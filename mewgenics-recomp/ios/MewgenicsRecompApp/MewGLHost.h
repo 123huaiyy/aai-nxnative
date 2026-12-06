@@ -13,6 +13,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly, copy) NSString *statusText;
 @property (nonatomic, readonly, copy) NSString *recentLogs;
 
++ (BOOL)isNativeAotBuild;
 - (void)startGameWithGameDir:(NSString *)gameDir
                      prefDir:(NSString *)prefDir
                      modsDir:(NSString *)modsDir

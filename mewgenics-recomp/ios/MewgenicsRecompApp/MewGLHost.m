@@ -8,10 +8,42 @@
 #import <OpenGLES/EAGL.h>
 #import <OpenGLES/ES3/gl.h>
 #import <OpenGLES/ES3/glext.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <string.h>
 #include <unistd.h>
 #include "mew_vm.h"
+#ifdef MEW_WITH_AOT_LIB
+extern void mew_aot_register_all(MewVm *vm);
+#endif
+
+static NSString *mew_aot_dylib_path(void) {
+    NSString *fw = [NSBundle mainBundle].privateFrameworksPath;
+    if (!fw) return nil;
+    return [fw stringByAppendingPathComponent:@"libmew_aot_arm64.dylib"];
+}
+
+static uint32_t mew_try_load_aot_dylib(MewVm *vm, char *errBuf, size_t errCap) {
+    static void *s_handle = NULL;
+    static MewAotDylibInitFn s_init = NULL;
+    if (!s_init) {
+        NSString *p = mew_aot_dylib_path();
+        if (!p || ![[NSFileManager defaultManager] fileExistsAtPath:p]) return 0;
+        s_handle = dlopen(p.UTF8String, RTLD_NOW | RTLD_LOCAL);
+        if (!s_handle) {
+            if (errBuf && errCap) snprintf(errBuf, errCap, "dlopen failed: %s", dlerror() ?: "unknown");
+            return 0;
+        }
+        s_init = (MewAotDylibInitFn)dlsym(s_handle, "mew_aot_dylib_init");
+        if (!s_init) {
+            if (errBuf && errCap) snprintf(errBuf, errCap, "dlsym(mew_aot_dylib_init) failed: %s", dlerror() ?: "unknown");
+            return 0;
+        }
+    }
+    MewAotHostApi api;
+    mew_aot_fill_host_api(&api);
+    return s_init(vm, &api);
+}
 
 typedef struct {
     __unsafe_unretained MewIOSCanvasView *view;
@@ -208,10 +240,28 @@ static void *ios_game_thread_main(void *arg) {
             });
             return NULL;
         }
-
+#ifdef MEW_WITH_AOT_LIB
+        mew_aot_register_all(vm);
         dispatch_async(dispatch_get_main_queue(), ^{
-            view.statusText = @"无 JIT 引擎运行中（首次加载 5GB 资源包约需 1-2 分钟）...";
+            view.statusText = @"原生 ARM64 静态重编译引擎运行中（零 JIT）...";
         });
+#else
+        char aotErr[256] = {0};
+        uint32_t aotLoaded = mew_try_load_aot_dylib(vm, aotErr, sizeof(aotErr));
+        if (aotLoaded > 0) {
+            char msg[192];
+            snprintf(msg, sizeof(msg), "[ios-aot] Loaded libmew_aot_arm64.dylib: %u native ARM64 functions (ZERO JIT)!", aotLoaded);
+            ios_log_cb(hc, msg);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                view.statusText = [NSString stringWithFormat:@"真原生 ARM64 AOT 引擎运行中（%u 函数 · 零 JIT）...", aotLoaded];
+            });
+        } else {
+            if (aotErr[0]) ios_log_cb(hc, aotErr);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                view.statusText = @"无 JIT 引擎运行中（首次加载 5GB 资源包约需 1-2 分钟）...";
+            });
+        }
+#endif
 
         MewCpu cpu;
         mew_cpu_init_thread(vm, &cpu, vm->exe_entry, 0);
@@ -219,9 +269,10 @@ static void *ios_game_thread_main(void *arg) {
         mew_cpu_destroy_thread(vm, &cpu);
 
         view.instructionCount = cpu.insn_count;
+        double aotPct = cpu.insn_count ? (100.0 * (double)cpu.aot_insn_count / (double)cpu.insn_count) : 0.0;
         char doneMsg[320];
-        snprintf(doneMsg, sizeof(doneMsg), "[ios-recomp] Session ended rc=%d frames=%llu insns=%llu %s",
-                 rc, (unsigned long long)vm->frame_count, (unsigned long long)cpu.insn_count, cpu.fault_msg);
+        snprintf(doneMsg, sizeof(doneMsg), "[ios-recomp] Session ended rc=%d frames=%llu insns=%llu (AOT=%.1f%%) %s",
+                 rc, (unsigned long long)vm->frame_count, (unsigned long long)cpu.insn_count, aotPct, cpu.fault_msg);
         ios_log_cb(hc, doneMsg);
 
         if (hc->glCtx) {
@@ -245,6 +296,15 @@ static void *ios_game_thread_main(void *arg) {
 }
 
 @implementation MewIOSCanvasView
+
++ (BOOL)isNativeAotBuild {
+#ifdef MEW_WITH_AOT_LIB
+    return YES;
+#else
+    NSString *p = mew_aot_dylib_path();
+    return p != nil && [[NSFileManager defaultManager] fileExistsAtPath:p];
+#endif
+}
 
 + (Class)layerClass {
     return [CAEAGLLayer class];
@@ -342,7 +402,7 @@ static void *ios_game_thread_main(void *arg) {
 
     pthread_attr_t attr;
     pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 4 * 1024 * 1024);
+    pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
     if (pthread_create(&_gameThread, &attr, ios_game_thread_main, &_host) == 0) {
         _threadStarted = YES;
     }

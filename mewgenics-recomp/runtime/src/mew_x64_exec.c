@@ -453,8 +453,8 @@ static inline const MewDecInsn *fetch_decode(MewVm *vm, MewCpu *c, uint64_t rip)
     return slot;
 }
 
-/* ---------- Main Zero-JIT Execution Loop ---------- */
-int mew_x64_run(MewVm *vm, MewCpu *c, uint64_t max_insns) {
+/* ---------- Main Zero-JIT Execution Loop (with O(1) AOT Native Dispatch!) ---------- */
+static int mew_x64_run_impl(MewVm *vm, MewCpu *c, uint64_t max_insns, uint64_t stop_rip, uint64_t stop_rsp) {
     if (!vm || !c) return MEW_RUN_MEM_FAULT;
     c->fault_code = MEW_RUN_OK;
     uint64_t executed = 0;
@@ -465,6 +465,20 @@ int mew_x64_run(MewVm *vm, MewCpu *c, uint64_t max_insns) {
         }
         if (__builtin_expect(c->rip == 0x0000DEAD00000000ULL, 0)) {
             return MEW_RUN_HALTED;
+        }
+        if (__builtin_expect(stop_rip != 0 && ((c->rip == stop_rip && c->gpr[MEW_RSP] == stop_rsp) ||
+                                               (stop_rsp != 0 && c->gpr[MEW_RSP] > stop_rsp)), 0)) {
+            return MEW_RUN_OK;
+        }
+
+        MewAotFn aot = mew_aot_lookup(vm, c->rip);
+        if (__builtin_expect(aot != NULL, 0)) {
+            uint64_t before = c->aot_insn_count;
+            aot(vm, c);
+            uint64_t delta = c->aot_insn_count - before;
+            executed += delta ? delta : 1ULL;
+            if (c->fault_code != MEW_RUN_OK) return c->fault_code;
+            continue;
         }
 
         const MewDecInsn *ins = fetch_decode(vm, c, c->rip);
@@ -1703,6 +1717,511 @@ int mew_x64_run(MewVm *vm, MewCpu *c, uint64_t max_insns) {
         c->insn_count++;
     }
     return MEW_RUN_STEP_LIMIT;
+}
+
+int mew_x64_run(MewVm *vm, MewCpu *c, uint64_t max_insns) {
+    return mew_x64_run_impl(vm, c, max_insns, 0, 0);
+}
+
+int mew_x64_run_until(MewVm *vm, MewCpu *c, uint64_t stop_rip, uint64_t stop_rsp) {
+    return mew_x64_run_impl(vm, c, 0, stop_rip, stop_rsp);
+}
+
+/* ---------- AOT Runtime Out-of-Line Helpers ---------- */
+void mew_aot_dispatch_call(MewVm *vm, MewCpu *c, uint64_t ret_va, uint64_t ret_rsp) {
+    for (;;) {
+        if (__builtin_expect(c->fault_code != MEW_RUN_OK || vm->quit_requested || c->stop_requested, 0)) return;
+        if (__builtin_expect(c->rip == ret_va && c->gpr[MEW_RSP] == ret_rsp, 0)) return;
+        if (__builtin_expect(ret_rsp != 0 && c->gpr[MEW_RSP] > ret_rsp, 0)) return;
+        if (__builtin_expect(c->rip == 0x0000DEAD00000000ULL, 0)) return;
+
+        MewAotFn aot = mew_aot_lookup(vm, c->rip);
+        if (__builtin_expect(aot != NULL, 1)) {
+            aot(vm, c);
+            continue;
+        }
+
+        /* Fast direct IAT/SDL3 thunk (FF 25 disp32) + HLE trap (0F 0B id16 C3) check */
+        uint8_t *pg = mew_vm_get_page(vm, c->rip >> MEW_VM_PAGE_SHIFT);
+        size_t off = (size_t)(c->rip & MEW_VM_PAGE_MASK);
+        if (pg && off + 6u <= MEW_VM_PAGE_SIZE && pg[off] == 0xFFu && pg[off + 1] == 0x25u) {
+            int32_t disp = 0;
+            memcpy(&disp, pg + off + 2, 4);
+            uint64_t ptr_va = c->rip + 6ULL + (uint64_t)(int64_t)disp;
+            uint64_t target = 0;
+            if (g_read(vm, ptr_va, &target, 8)) {
+                c->rip = target;
+                c->aot_insn_count++;
+                c->insn_count++;
+                pg = mew_vm_get_page(vm, c->rip >> MEW_VM_PAGE_SHIFT);
+                off = (size_t)(c->rip & MEW_VM_PAGE_MASK);
+            }
+        }
+        if (pg && off + 5u <= MEW_VM_PAGE_SIZE && pg[off] == 0x0Fu && pg[off + 1] == 0x0Bu && pg[off + 4] == 0xC3u) {
+            uint32_t id = (uint32_t)pg[off + 2] | ((uint32_t)pg[off + 3] << 8);
+            uint64_t next_rip = c->rip + 4;
+            c->rip = next_rip;
+            c->aot_insn_count++;
+            c->insn_count++;
+            if (id < vm->hle_count && vm->hle[id].fn) {
+                if (__builtin_expect(vm->trace_hle, 0)) {
+                    mew_vm_log(vm, "[hle-aot] %s(rcx=0x%llx, rdx=0x%llx, r8=0x%llx, r9=0x%llx)",
+                               vm->hle[id].name,
+                               (unsigned long long)c->gpr[MEW_RCX], (unsigned long long)c->gpr[MEW_RDX],
+                               (unsigned long long)c->gpr[MEW_R8], (unsigned long long)c->gpr[MEW_R9]);
+                }
+                vm->hle[id].fn(vm, c, id, vm->hle[id].userdata);
+                if (c->fault_code != MEW_RUN_OK || vm->quit_requested || c->stop_requested) return;
+                if (c->rip == next_rip) {
+                    uint64_t rva = 0;
+                    if (!g_read(vm, c->gpr[MEW_RSP], &rva, 8)) { c->fault_code = MEW_RUN_MEM_FAULT; c->fault_va = c->gpr[MEW_RSP]; return; }
+                    c->gpr[MEW_RSP] += 8;
+                    c->rip = rva;
+                }
+                continue;
+            }
+        }
+
+        /* Fallback to pre-decoded interpreter until returning to (ret_va, ret_rsp) */
+        mew_x64_run_impl(vm, c, 0, ret_va, ret_rsp);
+        return;
+    }
+}
+
+void mew_aot_call_hle_at(MewVm *vm, MewCpu *c, uint64_t target_va, uint64_t ret_va, uint64_t ret_rsp) {
+    c->rip = target_va;
+    mew_aot_dispatch_call(vm, c, ret_va, ret_rsp);
+}
+
+/* Cold out-of-line TLB miss, cross-page, fault, shift/mul/div helpers */
+uint8_t *mew_aot_tlb_miss(MewVm *vm, MewCpu *c, uint64_t p) {
+    uint64_t ep = __atomic_load_n(&vm->tlb_epoch, __ATOMIC_ACQUIRE);
+    if (ep != c->tlb_epoch) {
+        c->tlb_epoch = ep;
+        for (uint32_t i = 0; i < MEW_CPU_TLB_SIZE; ++i) c->tlb_tag[i] = ~0ULL;
+    }
+    uint8_t *pg = mew_vm_get_page(vm, p);
+    if (pg) {
+        uint32_t s = (uint32_t)p & MEW_CPU_TLB_MASK;
+        c->tlb_tag[s] = p;
+        c->tlb_ptr[s] = pg;
+    }
+    return pg;
+}
+
+static void aot_set_mem_fault(MewCpu *c, uint64_t va, uint64_t rip, uint8_t sz, bool is_write) {
+    c->fault_code = MEW_RUN_MEM_FAULT;
+    c->fault_va = va;
+    c->rip = rip;
+    snprintf(c->fault_msg, sizeof(c->fault_msg), "%s fault at 0x%llx (AOT RIP=0x%llx, sz=%u)",
+             is_write ? "Write" : "Read", (unsigned long long)va, (unsigned long long)rip, sz);
+}
+
+bool mew_aot_rd_slow(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint8_t sz, uint64_t *out) {
+    uint64_t v = 0;
+    if (g_read(vm, va, &v, sz)) { *out = v; return true; }
+    aot_set_mem_fault(c, va, rip, sz, false);
+    return false;
+}
+
+bool mew_aot_wr_slow(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint8_t sz, uint64_t v) {
+    if (g_write(vm, va, &v, sz)) return true;
+    aot_set_mem_fault(c, va, rip, sz, true);
+    return false;
+}
+
+bool mew_aot_rdx_slow(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint8_t sz, MewXmm *out) {
+    if (g_read(vm, va, out->u8, sz)) return true;
+    aot_set_mem_fault(c, va, rip, sz, false);
+    return false;
+}
+
+bool mew_aot_wrx_slow(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint8_t sz, const void *src) {
+    if (g_write(vm, va, src, sz)) return true;
+    aot_set_mem_fault(c, va, rip, sz, true);
+    return false;
+}
+
+uint64_t aot_shift(MewCpu *c, uint8_t kind, uint64_t a, uint32_t raw_cnt, uint8_t sz) {
+    uint32_t bits = sz * 8u;
+    uint32_t cnt = raw_cnt & ((sz == 8) ? 63u : 31u);
+    if (cnt == 0) return a & g_mask(sz);
+    uint64_t m = g_mask(sz), sb = g_signbit(sz), r = 0;
+    a &= m;
+    bool cf = (c->rflags & MEW_FLAG_CF) != 0, of = (c->rflags & MEW_FLAG_OF) != 0;
+    if (kind == 0) {
+        cf = (cnt <= bits) ? (((a >> (bits - cnt)) & 1u) != 0) : false;
+        r = (cnt < bits) ? ((a << cnt) & m) : 0;
+        of = (((r & sb) != 0) != cf);
+        c->rflags = (c->rflags & ~(MEW_FLAG_CF|MEW_FLAG_OF|MEW_FLAG_ZF|MEW_FLAG_SF|MEW_FLAG_PF))
+                  | flags_zsp(r, sz) | (cf ? MEW_FLAG_CF : 0) | ((cnt == 1 && of) ? MEW_FLAG_OF : 0);
+    } else if (kind == 1) {
+        cf = (cnt <= bits) ? (((a >> (cnt - 1)) & 1u) != 0) : false;
+        r = (cnt < bits) ? (a >> cnt) : 0;
+        of = (a & sb) != 0;
+        c->rflags = (c->rflags & ~(MEW_FLAG_CF|MEW_FLAG_OF|MEW_FLAG_ZF|MEW_FLAG_SF|MEW_FLAG_PF))
+                  | flags_zsp(r, sz) | (cf ? MEW_FLAG_CF : 0) | ((cnt == 1 && of) ? MEW_FLAG_OF : 0);
+    } else if (kind == 2) {
+        int64_t sa = g_sext(a, sz);
+        uint32_t ec = cnt >= bits ? (bits - 1) : cnt;
+        cf = (((uint64_t)sa >> (ec - 1)) & 1u) != 0;
+        r = (cnt >= bits) ? ((sa < 0) ? m : 0) : ((uint64_t)(sa >> cnt) & m);
+        c->rflags = (c->rflags & ~(MEW_FLAG_CF|MEW_FLAG_OF|MEW_FLAG_ZF|MEW_FLAG_SF|MEW_FLAG_PF))
+                  | flags_zsp(r, sz) | (cf ? MEW_FLAG_CF : 0);
+    } else if (kind == 3) {
+        uint32_t rc = cnt % bits;
+        r = rc ? (((a << rc) | (a >> (bits - rc))) & m) : a;
+        cf = (r & 1u) != 0; of = (((r & sb) != 0) != cf);
+        c->rflags = (c->rflags & ~(MEW_FLAG_CF | (cnt == 1 ? MEW_FLAG_OF : 0)))
+                  | (cf ? MEW_FLAG_CF : 0) | ((cnt == 1 && of) ? MEW_FLAG_OF : 0);
+    } else if (kind == 4) {
+        uint32_t rc = cnt % bits;
+        r = rc ? (((a >> rc) | (a << (bits - rc))) & m) : a;
+        cf = (r & sb) != 0; of = (((r & sb) != 0) != ((r & (sb >> 1)) != 0));
+        c->rflags = (c->rflags & ~(MEW_FLAG_CF | (cnt == 1 ? MEW_FLAG_OF : 0)))
+                  | (cf ? MEW_FLAG_CF : 0) | ((cnt == 1 && of) ? MEW_FLAG_OF : 0);
+    } else if (kind == 5) {
+        r = a; uint32_t rc = cnt % (bits + 1);
+        for (uint32_t k = 0; k < rc; ++k) { bool ncf = (r & sb) != 0; r = ((r << 1) | (cf ? 1u : 0u)) & m; cf = ncf; }
+        of = (((r & sb) != 0) != cf);
+        c->rflags = (c->rflags & ~(MEW_FLAG_CF | (cnt == 1 ? MEW_FLAG_OF : 0)))
+                  | (cf ? MEW_FLAG_CF : 0) | ((cnt == 1 && of) ? MEW_FLAG_OF : 0);
+    } else {
+        r = a; uint32_t rc = cnt % (bits + 1);
+        for (uint32_t k = 0; k < rc; ++k) { bool ncf = (r & 1u) != 0; r = (r >> 1) | (cf ? sb : 0ULL); cf = ncf; }
+        of = (((r & sb) != 0) != ((r & (sb >> 1)) != 0));
+        c->rflags = (c->rflags & ~(MEW_FLAG_CF | (cnt == 1 ? MEW_FLAG_OF : 0)))
+                  | (cf ? MEW_FLAG_CF : 0) | ((cnt == 1 && of) ? MEW_FLAG_OF : 0);
+    }
+    return r;
+}
+
+uint64_t aot_shld_shrd(MewCpu *c, bool is_shld, uint64_t a, uint64_t b, uint32_t raw_cnt, uint8_t sz) {
+    uint32_t bits = sz * 8u;
+    uint32_t cnt = raw_cnt & ((sz == 8) ? 63u : 31u);
+    if (cnt == 0 || cnt >= bits) return a & g_mask(sz);
+    a &= g_mask(sz); b &= g_mask(sz);
+    bool cf; uint64_t r;
+    if (is_shld) { cf = ((a >> (bits - cnt)) & 1u) != 0; r = ((a << cnt) | (b >> (bits - cnt))) & g_mask(sz); }
+    else         { cf = ((a >> (cnt - 1)) & 1u) != 0;    r = ((a >> cnt) | (b << (bits - cnt))) & g_mask(sz); }
+    c->rflags = (c->rflags & ~(MEW_FLAG_CF|MEW_FLAG_ZF|MEW_FLAG_SF|MEW_FLAG_PF|MEW_FLAG_OF))
+              | flags_zsp(r, sz) | (cf ? MEW_FLAG_CF : 0);
+    return r;
+}
+
+void aot_mul(MewCpu *c, uint64_t b, uint8_t sz) {
+    uint64_t a = c->gpr[MEW_RAX] & g_mask(sz); b &= g_mask(sz);
+    bool ov = false;
+    if (sz == 1) { uint16_t p = (uint16_t)(a * b); c->gpr[MEW_RAX] = (c->gpr[MEW_RAX] & ~0xFFFFULL) | p; ov = (p >> 8) != 0; }
+    else if (sz == 2) { uint32_t p = (uint32_t)(a * b); c->gpr[MEW_RAX] = (c->gpr[MEW_RAX] & ~0xFFFFULL) | (p & 0xFFFFu); c->gpr[MEW_RDX] = (c->gpr[MEW_RDX] & ~0xFFFFULL) | (p >> 16); ov = (p >> 16) != 0; }
+    else if (sz == 4) { uint64_t p = a * b; c->gpr[MEW_RAX] = (uint32_t)p; c->gpr[MEW_RDX] = (uint32_t)(p >> 32); ov = (p >> 32) != 0; }
+    else { unsigned __int128 p = (unsigned __int128)a * (unsigned __int128)b; c->gpr[MEW_RAX] = (uint64_t)p; c->gpr[MEW_RDX] = (uint64_t)(p >> 64); ov = c->gpr[MEW_RDX] != 0; }
+    c->rflags = (c->rflags & ~(MEW_FLAG_CF|MEW_FLAG_OF)) | (ov ? (MEW_FLAG_CF|MEW_FLAG_OF) : 0);
+}
+
+void aot_imul1(MewCpu *c, uint64_t b, uint8_t sz) {
+    int64_t sa = g_sext(c->gpr[MEW_RAX], sz), sb = g_sext(b, sz);
+    bool ov = false;
+    if (sz == 1) { int16_t p = (int16_t)(sa * sb); c->gpr[MEW_RAX] = (c->gpr[MEW_RAX] & ~0xFFFFULL) | (uint16_t)p; ov = p != (int16_t)(int8_t)p; }
+    else if (sz == 2) { int32_t p = (int32_t)(sa * sb); c->gpr[MEW_RAX] = (c->gpr[MEW_RAX] & ~0xFFFFULL) | (uint16_t)p; c->gpr[MEW_RDX] = (c->gpr[MEW_RDX] & ~0xFFFFULL) | (uint16_t)(p >> 16); ov = p != (int32_t)(int16_t)p; }
+    else if (sz == 4) { int64_t p = sa * sb; c->gpr[MEW_RAX] = (uint32_t)p; c->gpr[MEW_RDX] = (uint32_t)((uint64_t)p >> 32); ov = p != (int64_t)(int32_t)p; }
+    else { __int128 p = (__int128)sa * (__int128)sb; c->gpr[MEW_RAX] = (uint64_t)p; c->gpr[MEW_RDX] = (uint64_t)((unsigned __int128)p >> 64); ov = p != (__int128)(int64_t)p; }
+    c->rflags = (c->rflags & ~(MEW_FLAG_CF|MEW_FLAG_OF)) | (ov ? (MEW_FLAG_CF|MEW_FLAG_OF) : 0);
+}
+
+uint64_t aot_imul2(MewCpu *c, uint64_t a, uint64_t b, uint8_t sz) {
+    __int128 p = (__int128)g_sext(a, sz) * (__int128)g_sext(b, sz);
+    bool ov = p != (__int128)g_sext((uint64_t)p, sz);
+    c->rflags = (c->rflags & ~(MEW_FLAG_CF|MEW_FLAG_OF)) | (ov ? (MEW_FLAG_CF|MEW_FLAG_OF) : 0);
+    return (uint64_t)p & g_mask(sz);
+}
+
+bool aot_div(MewCpu *c, uint64_t b, uint8_t sz, uint64_t rip) {
+    b &= g_mask(sz);
+    if (__builtin_expect(b == 0, 0)) { c->fault_code = MEW_RUN_DIV_ZERO; c->rip = rip; return false; }
+    if (sz == 1) { uint16_t n = (uint16_t)c->gpr[MEW_RAX]; c->gpr[MEW_RAX] = (c->gpr[MEW_RAX] & ~0xFFFFULL) | (uint16_t)((n / b) | ((n % b) << 8)); }
+    else if (sz == 2) { uint32_t n = ((uint32_t)(c->gpr[MEW_RDX] & 0xFFFF) << 16) | (uint32_t)(c->gpr[MEW_RAX] & 0xFFFF); c->gpr[MEW_RAX] = (c->gpr[MEW_RAX] & ~0xFFFFULL) | (uint16_t)(n / b); c->gpr[MEW_RDX] = (c->gpr[MEW_RDX] & ~0xFFFFULL) | (uint16_t)(n % b); }
+    else if (sz == 4) { uint64_t n = ((uint64_t)(uint32_t)c->gpr[MEW_RDX] << 32) | (uint32_t)c->gpr[MEW_RAX]; c->gpr[MEW_RAX] = (uint32_t)(n / b); c->gpr[MEW_RDX] = (uint32_t)(n % b); }
+    else { unsigned __int128 n = ((unsigned __int128)c->gpr[MEW_RDX] << 64) | c->gpr[MEW_RAX]; c->gpr[MEW_RAX] = (uint64_t)(n / b); c->gpr[MEW_RDX] = (uint64_t)(n % b); }
+    return true;
+}
+
+bool aot_idiv(MewCpu *c, uint64_t b, uint8_t sz, uint64_t rip) {
+    int64_t d = g_sext(b, sz);
+    if (__builtin_expect(d == 0, 0)) { c->fault_code = MEW_RUN_DIV_ZERO; c->rip = rip; return false; }
+    if (sz == 1) { int16_t n = (int16_t)c->gpr[MEW_RAX]; c->gpr[MEW_RAX] = (c->gpr[MEW_RAX] & ~0xFFFFULL) | (uint16_t)(((uint8_t)(n / d)) | ((uint16_t)(uint8_t)(n % d) << 8)); }
+    else if (sz == 2) { int32_t n = (int32_t)(((uint32_t)(c->gpr[MEW_RDX] & 0xFFFF) << 16) | (uint32_t)(c->gpr[MEW_RAX] & 0xFFFF)); c->gpr[MEW_RAX] = (c->gpr[MEW_RAX] & ~0xFFFFULL) | (uint16_t)(n / d); c->gpr[MEW_RDX] = (c->gpr[MEW_RDX] & ~0xFFFFULL) | (uint16_t)(n % d); }
+    else if (sz == 4) { int64_t n = (int64_t)(((uint64_t)(uint32_t)c->gpr[MEW_RDX] << 32) | (uint32_t)c->gpr[MEW_RAX]); c->gpr[MEW_RAX] = (uint32_t)(n / d); c->gpr[MEW_RDX] = (uint32_t)(n % d); }
+    else { __int128 n = ((__int128)(int64_t)c->gpr[MEW_RDX] << 64) | c->gpr[MEW_RAX]; c->gpr[MEW_RAX] = (uint64_t)(int64_t)(n / d); c->gpr[MEW_RDX] = (uint64_t)(int64_t)(n % d); }
+    return true;
+}
+
+void mew_aot_pause(void) {
+#ifdef _WIN32
+    SwitchToThread();
+#else
+    sched_yield();
+#endif
+}
+
+void mew_aot_cpuid(MewCpu *c) {
+    uint32_t leaf = (uint32_t)c->gpr[MEW_RAX];
+    if (leaf == 0) {
+        c->gpr[MEW_RAX] = 7;
+        c->gpr[MEW_RBX] = 0x756e6547u; c->gpr[MEW_RDX] = 0x49656e69u; c->gpr[MEW_RCX] = 0x6c65746eu;
+    } else if (leaf == 1) {
+        c->gpr[MEW_RAX] = 0x000206A7u; c->gpr[MEW_RBX] = 0x00100800u;
+        c->gpr[MEW_RCX] = (1u<<0)|(1u<<9)|(1u<<13)|(1u<<19)|(1u<<20)|(1u<<23);
+        c->gpr[MEW_RDX] = (1u<<0)|(1u<<4)|(1u<<8)|(1u<<15)|(1u<<23)|(1u<<24)|(1u<<25)|(1u<<26);
+    } else if (leaf == 0x80000000u) {
+        c->gpr[MEW_RAX] = 0x80000001u; c->gpr[MEW_RBX] = c->gpr[MEW_RCX] = c->gpr[MEW_RDX] = 0;
+    } else if (leaf == 0x80000001u) {
+        c->gpr[MEW_RAX] = 0; c->gpr[MEW_RBX] = 0; c->gpr[MEW_RCX] = (1u<<0)|(1u<<5); c->gpr[MEW_RDX] = (1u<<29);
+    } else {
+        c->gpr[MEW_RAX] = c->gpr[MEW_RBX] = c->gpr[MEW_RCX] = c->gpr[MEW_RDX] = 0;
+    }
+}
+
+void mew_aot_pcmpstr(MewCpu *c, const MewXmm *a, const MewXmm *b, uint8_t imm8, bool explicit_len, bool mask_out) {
+    exec_pcmpstr(c, a, b, imm8, explicit_len, mask_out);
+}
+
+bool mew_aot_movs(MewVm *vm, MewCpu *c, uint8_t sz, bool rep) {
+    int64_t step = (c->rflags & MEW_FLAG_DF) ? -(int64_t)sz : (int64_t)sz;
+    uint64_t cnt = rep ? c->gpr[MEW_RCX] : 1;
+    if (step > 0 && cnt > 0) {
+        uint64_t total = cnt * sz;
+        uint8_t tmp[4096];
+        while (total > 0) {
+            size_t chunk = total > sizeof(tmp) ? sizeof(tmp) : (size_t)total;
+            if (!g_read(vm, c->gpr[MEW_RSI], tmp, chunk) || !g_write(vm, c->gpr[MEW_RDI], tmp, chunk)) {
+                c->fault_code = MEW_RUN_MEM_FAULT; return false;
+            }
+            c->gpr[MEW_RSI] += chunk; c->gpr[MEW_RDI] += chunk; total -= chunk;
+        }
+        if (rep) c->gpr[MEW_RCX] = 0;
+    } else {
+        while (cnt--) {
+            uint64_t v = 0;
+            if (!g_read(vm, c->gpr[MEW_RSI], &v, sz) || !g_write(vm, c->gpr[MEW_RDI], &v, sz)) {
+                c->fault_code = MEW_RUN_MEM_FAULT; return false;
+            }
+            c->gpr[MEW_RSI] += (uint64_t)step; c->gpr[MEW_RDI] += (uint64_t)step;
+        }
+        if (rep) c->gpr[MEW_RCX] = 0;
+    }
+    return true;
+}
+
+bool mew_aot_stos(MewVm *vm, MewCpu *c, uint8_t sz, bool rep) {
+    int64_t step = (c->rflags & MEW_FLAG_DF) ? -(int64_t)sz : (int64_t)sz;
+    uint64_t cnt = rep ? c->gpr[MEW_RCX] : 1;
+    uint64_t v = read_gpr(c, MEW_RAX, sz);
+    if (sz == 1 && step > 0 && cnt > 16) {
+        uint8_t buf[4096]; memset(buf, (int)(v & 0xFF), sizeof(buf));
+        while (cnt > 0) {
+            size_t chunk = cnt > sizeof(buf) ? sizeof(buf) : (size_t)cnt;
+            if (!g_write(vm, c->gpr[MEW_RDI], buf, chunk)) { c->fault_code = MEW_RUN_MEM_FAULT; return false; }
+            c->gpr[MEW_RDI] += chunk; cnt -= chunk;
+        }
+    } else {
+        while (cnt--) {
+            if (!g_write(vm, c->gpr[MEW_RDI], &v, sz)) { c->fault_code = MEW_RUN_MEM_FAULT; return false; }
+            c->gpr[MEW_RDI] += (uint64_t)step;
+        }
+    }
+    if (rep) c->gpr[MEW_RCX] = 0;
+    return true;
+}
+
+bool mew_aot_lods(MewVm *vm, MewCpu *c, uint8_t sz, bool rep) {
+    int64_t step = (c->rflags & MEW_FLAG_DF) ? -(int64_t)sz : (int64_t)sz;
+    uint64_t cnt = rep ? c->gpr[MEW_RCX] : 1;
+    while (cnt--) {
+        uint64_t v = 0;
+        if (!g_read(vm, c->gpr[MEW_RSI], &v, sz)) { c->fault_code = MEW_RUN_MEM_FAULT; return false; }
+        write_gpr(c, MEW_RAX, sz, v); c->gpr[MEW_RSI] += (uint64_t)step;
+    }
+    if (rep) c->gpr[MEW_RCX] = 0;
+    return true;
+}
+
+bool mew_aot_cmps(MewVm *vm, MewCpu *c, uint8_t sz, uint8_t rep_mode) {
+    int64_t step = (c->rflags & MEW_FLAG_DF) ? -(int64_t)sz : (int64_t)sz;
+    uint64_t cnt = rep_mode ? c->gpr[MEW_RCX] : 1;
+    while (cnt > 0) {
+        uint64_t s1 = 0, s2 = 0;
+        if (!g_read(vm, c->gpr[MEW_RSI], &s1, sz) || !g_read(vm, c->gpr[MEW_RDI], &s2, sz)) {
+            c->fault_code = MEW_RUN_MEM_FAULT; return false;
+        }
+        c->gpr[MEW_RSI] += (uint64_t)step; c->gpr[MEW_RDI] += (uint64_t)step; cnt--;
+        (void)alu_sub(c, s1, s2, 0, sz);
+        if (rep_mode == 1) { if (!(c->rflags & MEW_FLAG_ZF)) break; }
+        else if (rep_mode == 2) { if (c->rflags & MEW_FLAG_ZF) break; }
+    }
+    if (rep_mode) c->gpr[MEW_RCX] = cnt;
+    return true;
+}
+
+bool mew_aot_scas(MewVm *vm, MewCpu *c, uint8_t sz, uint8_t rep_mode) {
+    int64_t step = (c->rflags & MEW_FLAG_DF) ? -(int64_t)sz : (int64_t)sz;
+    uint64_t cnt = rep_mode ? c->gpr[MEW_RCX] : 1;
+    uint64_t acc = read_gpr(c, MEW_RAX, sz);
+    while (cnt > 0) {
+        uint64_t s2 = 0;
+        if (!g_read(vm, c->gpr[MEW_RDI], &s2, sz)) { c->fault_code = MEW_RUN_MEM_FAULT; return false; }
+        c->gpr[MEW_RDI] += (uint64_t)step; cnt--;
+        (void)alu_sub(c, acc, s2, 0, sz);
+        if (rep_mode == 1) { if (!(c->rflags & MEW_FLAG_ZF)) break; }
+        else if (rep_mode == 2) { if (c->rflags & MEW_FLAG_ZF) break; }
+    }
+    if (rep_mode) c->gpr[MEW_RCX] = cnt;
+    return true;
+}
+
+bool mew_aot_xchg_mem(MewVm *vm, MewCpu *c, uint64_t ea, uint8_t reg, uint8_t sz) {
+    uint8_t *pg = mew_vm_get_page(vm, ea >> MEW_VM_PAGE_SHIFT);
+    size_t off = (size_t)(ea & MEW_VM_PAGE_MASK);
+    uint64_t b = read_gpr(c, reg, sz), a = 0;
+    if (__builtin_expect(pg != NULL && off + sz <= MEW_VM_PAGE_SIZE, 1)) {
+        uint8_t *hp = pg + off;
+        if (sz == 1) a = __atomic_exchange_n((uint8_t *)hp, (uint8_t)b, __ATOMIC_SEQ_CST);
+        else if (sz == 2 && !(off & 1)) a = __atomic_exchange_n((uint16_t *)hp, (uint16_t)b, __ATOMIC_SEQ_CST);
+        else if (sz == 4 && !(off & 3)) a = __atomic_exchange_n((uint32_t *)hp, (uint32_t)b, __ATOMIC_SEQ_CST);
+        else if (sz == 8 && !(off & 7)) a = __atomic_exchange_n((uint64_t *)hp, b, __ATOMIC_SEQ_CST);
+        else {
+            mew_vm_lock(vm); bool ok = g_read(vm, ea, &a, sz) && g_write(vm, ea, &b, sz); mew_vm_unlock(vm);
+            if (!ok) { c->fault_code = MEW_RUN_MEM_FAULT; c->fault_va = ea; return false; }
+        }
+    } else {
+        mew_vm_lock(vm); bool ok = g_read(vm, ea, &a, sz) && g_write(vm, ea, &b, sz); mew_vm_unlock(vm);
+        if (!ok) { c->fault_code = MEW_RUN_MEM_FAULT; c->fault_va = ea; return false; }
+    }
+    write_gpr(c, reg, sz, a);
+    return true;
+}
+
+bool mew_aot_cmpxchg_mem(MewVm *vm, MewCpu *c, uint64_t ea, uint8_t reg, uint8_t sz, bool locked) {
+    if (locked) mew_vm_lock(vm);
+    uint64_t a = 0;
+    bool ok = g_read(vm, ea, &a, sz);
+    if (ok) {
+        a &= g_mask(sz);
+        uint64_t acc = read_gpr(c, MEW_RAX, sz);
+        (void)alu_sub(c, acc, a, 0, sz);
+        if (acc == a) {
+            uint64_t nv = read_gpr(c, reg, sz);
+            ok = g_write(vm, ea, &nv, sz);
+        } else {
+            write_gpr(c, MEW_RAX, sz, a);
+        }
+    }
+    if (locked) mew_vm_unlock(vm);
+    if (!ok) { c->fault_code = MEW_RUN_MEM_FAULT; c->fault_va = ea; return false; }
+    return true;
+}
+
+bool mew_aot_cmpxchg16b(MewVm *vm, MewCpu *c, uint64_t ea, uint8_t sz, bool locked) {
+    if (locked) mew_vm_lock(vm);
+    uint64_t cur[2] = {0, 0};
+    bool ok = g_read(vm, ea, cur, sz);
+    if (ok) {
+        if (sz == 16) {
+            if (cur[0] == c->gpr[MEW_RAX] && cur[1] == c->gpr[MEW_RDX]) {
+                uint64_t nw[2] = { c->gpr[MEW_RBX], c->gpr[MEW_RCX] };
+                ok = g_write(vm, ea, nw, 16); c->rflags |= MEW_FLAG_ZF;
+            } else {
+                c->gpr[MEW_RAX] = cur[0]; c->gpr[MEW_RDX] = cur[1]; c->rflags &= ~MEW_FLAG_ZF;
+            }
+        } else {
+            uint64_t exp = ((uint64_t)(uint32_t)c->gpr[MEW_RDX] << 32) | (uint32_t)c->gpr[MEW_RAX];
+            if (cur[0] == exp) {
+                uint64_t nw = ((uint64_t)(uint32_t)c->gpr[MEW_RCX] << 32) | (uint32_t)c->gpr[MEW_RBX];
+                ok = g_write(vm, ea, &nw, 8); c->rflags |= MEW_FLAG_ZF;
+            } else {
+                c->gpr[MEW_RAX] = (uint32_t)cur[0]; c->gpr[MEW_RDX] = (uint32_t)(cur[0] >> 32); c->rflags &= ~MEW_FLAG_ZF;
+            }
+        }
+    }
+    if (locked) mew_vm_unlock(vm);
+    if (!ok) { c->fault_code = MEW_RUN_MEM_FAULT; c->fault_va = ea; return false; }
+    return true;
+}
+
+bool mew_aot_xadd_mem(MewVm *vm, MewCpu *c, uint64_t ea, uint8_t reg, uint8_t sz, bool locked) {
+    if (locked) mew_vm_lock(vm);
+    uint64_t a = 0;
+    bool ok = g_read(vm, ea, &a, sz);
+    if (ok) {
+        a &= g_mask(sz);
+        uint64_t b = read_gpr(c, reg, sz);
+        uint64_t r = alu_add(c, a, b, 0, sz);
+        write_gpr(c, reg, sz, a);
+        ok = g_write(vm, ea, &r, sz);
+    }
+    if (locked) mew_vm_unlock(vm);
+    if (!ok) { c->fault_code = MEW_RUN_MEM_FAULT; c->fault_va = ea; return false; }
+    return true;
+}
+
+bool mew_aot_bt_mem(MewVm *vm, MewCpu *c, uint64_t ea, int64_t bit_idx, uint8_t sz, uint8_t mode, bool is_imm) {
+    uint32_t bits = sz * 8u;
+    if (!is_imm) {
+        int64_t bo = (bit_idx >= 0) ? (bit_idx / (int64_t)bits) * sz : ((bit_idx - (int64_t)bits + 1) / (int64_t)bits) * sz;
+        ea += (uint64_t)bo;
+    }
+    uint64_t a = 0;
+    if (!g_read(vm, ea, &a, sz)) { c->fault_code = MEW_RUN_MEM_FAULT; c->fault_va = ea; return false; }
+    uint32_t pos = ((uint32_t)bit_idx) & (bits - 1u);
+    bool old_bit = ((a >> pos) & 1u) != 0;
+    c->rflags = (c->rflags & ~MEW_FLAG_CF) | (old_bit ? MEW_FLAG_CF : 0);
+    if (mode == 1) a |= (1ULL << pos);
+    else if (mode == 2) a &= ~(1ULL << pos);
+    else if (mode == 3) a ^= (1ULL << pos);
+    if (mode != 0 && !g_write(vm, ea, &a, sz)) { c->fault_code = MEW_RUN_MEM_FAULT; c->fault_va = ea; return false; }
+    return true;
+}
+
+/* Populate host runtime callback table for dynamically loaded libmew_aot_arm64.dylib */
+void mew_aot_fill_host_api(MewAotHostApi *api) {
+    if (!api) return;
+    memset(api, 0, sizeof(*api));
+    api->abi_version   = MEW_AOT_HOST_API_VERSION;
+    api->struct_size   = (uint32_t)sizeof(*api);
+    api->vm_size       = (uint32_t)sizeof(MewVm);
+    api->cpu_size      = (uint32_t)sizeof(MewCpu);
+    api->off_tlb_epoch = (uint32_t)offsetof(MewVm, tlb_epoch);
+    api->off_quit_req  = (uint32_t)offsetof(MewVm, quit_requested);
+    api->register_fn   = mew_aot_register_fn;
+    api->vm_lock       = mew_vm_lock;
+    api->vm_unlock     = mew_vm_unlock;
+    api->dispatch_call = mew_aot_dispatch_call;
+    api->call_hle_at   = mew_aot_call_hle_at;
+    api->tlb_miss      = mew_aot_tlb_miss;
+    api->rd_slow       = mew_aot_rd_slow;
+    api->wr_slow       = mew_aot_wr_slow;
+    api->rdx_slow      = mew_aot_rdx_slow;
+    api->wrx_slow      = mew_aot_wrx_slow;
+    api->shift         = aot_shift;
+    api->shld_shrd     = aot_shld_shrd;
+    api->mul           = aot_mul;
+    api->imul1         = aot_imul1;
+    api->imul2         = aot_imul2;
+    api->div_u         = aot_div;
+    api->idiv_s        = aot_idiv;
+    api->pause_fn      = mew_aot_pause;
+    api->cpuid_fn      = mew_aot_cpuid;
+    api->movs          = mew_aot_movs;
+    api->stos          = mew_aot_stos;
+    api->lods          = mew_aot_lods;
+    api->cmps          = mew_aot_cmps;
+    api->scas          = mew_aot_scas;
+    api->pcmpstr       = mew_aot_pcmpstr;
+    api->cmpxchg16b    = mew_aot_cmpxchg16b;
+    api->xchg_mem      = mew_aot_xchg_mem;
+    api->cmpxchg_mem   = mew_aot_cmpxchg_mem;
+    api->xadd_mem      = mew_aot_xadd_mem;
+    api->bt_mem        = mew_aot_bt_mem;
 }
 
 /* Re-entrant helper to call a guest function (e.g. TLS callbacks, SDL_main, ThreadProc) */

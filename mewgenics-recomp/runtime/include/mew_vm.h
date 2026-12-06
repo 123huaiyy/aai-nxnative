@@ -111,6 +111,20 @@ enum {
     MEW_RUN_EXIT_PROC   = 3,
 };
 
+/* AOT Static Recompiler native function pointer & O(1) dispatch slot */
+typedef void (*MewAotFn)(MewVm *vm, MewCpu *c);
+typedef struct {
+    uint64_t va;
+    MewAotFn fn;
+} MewAotSlot;
+
+#define MEW_AOT_HASH_BITS 18u
+#define MEW_AOT_HASH_SIZE (1u << MEW_AOT_HASH_BITS) /* 262,144 slots */
+#define MEW_AOT_HASH_MASK (MEW_AOT_HASH_SIZE - 1u)
+
+#define MEW_CPU_TLB_SIZE  64u
+#define MEW_CPU_TLB_MASK  (MEW_CPU_TLB_SIZE - 1u)
+
 /* Per-thread CPU execution state */
 struct MewCpu {
     uint64_t gpr[16];
@@ -127,10 +141,15 @@ struct MewCpu {
     int      fault_code;
     uint64_t fault_va;
     uint64_t insn_count;
+    uint64_t aot_insn_count; /* Instructions executed in native compiled AOT C11 code */
     bool     stop_requested;
     char     fault_msg[256];
     uint64_t tls_slots[128];
     uint64_t fls_slots[128];
+    /* Per-thread 64-entry L1 direct-mapped guest-page TLB */
+    uint64_t tlb_epoch;
+    uint64_t tlb_tag[MEW_CPU_TLB_SIZE];
+    uint8_t *tlb_ptr[MEW_CPU_TLB_SIZE];
 };
 
 /* Platform host graphics / audio / input callbacks (Windows WGL or iOS EAGL/UIKit) */
@@ -246,6 +265,11 @@ struct MewVm {
     void       *vm_lock;
     bool        trace_hle;
     bool        trace_insns;
+
+    /* Global page-unmap TLB invalidation epoch & AOT native function dispatch table */
+    uint64_t    tlb_epoch;
+    MewAotSlot *aot_slots;
+    uint32_t    aot_fn_count;
 };
 
 /* ---------- VM Lifecycle & Memory API (mew_vm_mem.c) ---------- */
@@ -302,12 +326,74 @@ bool     mew_cpu_init_thread(MewVm *vm, MewCpu *cpu, uint64_t start_rip, uint64_
 bool     mew_cpu_init_worker(MewVm *vm, MewCpu *cpu, uint64_t start_rip, uint64_t arg_rcx);
 void     mew_cpu_destroy_thread(MewVm *vm, MewCpu *cpu);
 
-/* ---------- Zero-JIT x86_64 Decoder & Executor (mew_x64_full.c) ---------- */
+/* ---------- Zero-JIT x86_64 Decoder, Executor & AOT Dispatch ---------- */
 bool     mew_x64_decode_one(const uint8_t *code, size_t avail, uint64_t rip, MewDecInsn *out);
 int      mew_x64_run(MewVm *vm, MewCpu *cpu, uint64_t max_insns);
+int      mew_x64_run_until(MewVm *vm, MewCpu *cpu, uint64_t stop_rip, uint64_t stop_rsp);
 int      mew_x64_call_guest(MewVm *vm, MewCpu *cpu, uint64_t fn_va,
                             uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9,
                             uint64_t max_insns);
+
+/* AOT native function registry (populated by static lib OR dynamic libmew_aot_arm64.dylib) */
+#define MEW_AOT_HOST_API_VERSION 1u
+typedef struct MewAotHostApi {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint32_t vm_size;
+    uint32_t cpu_size;
+    uint32_t off_tlb_epoch;
+    uint32_t off_quit_req;
+    void     (*register_fn)(MewVm *vm, uint64_t va, MewAotFn fn);
+    void     (*vm_lock)(MewVm *vm);
+    void     (*vm_unlock)(MewVm *vm);
+    void     (*dispatch_call)(MewVm *vm, MewCpu *c, uint64_t ret_va, uint64_t ret_rsp);
+    void     (*call_hle_at)(MewVm *vm, MewCpu *c, uint64_t target_va, uint64_t ret_va, uint64_t ret_rsp);
+    uint8_t *(*tlb_miss)(MewVm *vm, MewCpu *c, uint64_t p);
+    bool     (*rd_slow)(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint8_t sz, uint64_t *out);
+    bool     (*wr_slow)(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint8_t sz, uint64_t v);
+    bool     (*rdx_slow)(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint8_t sz, MewXmm *out);
+    bool     (*wrx_slow)(MewVm *vm, MewCpu *c, uint64_t va, uint64_t rip, uint8_t sz, const void *src);
+    uint64_t (*shift)(MewCpu *c, uint8_t kind, uint64_t a, uint32_t raw_cnt, uint8_t sz);
+    uint64_t (*shld_shrd)(MewCpu *c, bool is_shld, uint64_t a, uint64_t b, uint32_t raw_cnt, uint8_t sz);
+    void     (*mul)(MewCpu *c, uint64_t b, uint8_t sz);
+    void     (*imul1)(MewCpu *c, uint64_t b, uint8_t sz);
+    uint64_t (*imul2)(MewCpu *c, uint64_t a, uint64_t b, uint8_t sz);
+    bool     (*div_u)(MewCpu *c, uint64_t b, uint8_t sz, uint64_t rip);
+    bool     (*idiv_s)(MewCpu *c, uint64_t b, uint8_t sz, uint64_t rip);
+    void     (*pause_fn)(void);
+    void     (*cpuid_fn)(MewCpu *c);
+    bool     (*movs)(MewVm *vm, MewCpu *c, uint8_t sz, bool rep);
+    bool     (*stos)(MewVm *vm, MewCpu *c, uint8_t sz, bool rep);
+    bool     (*lods)(MewVm *vm, MewCpu *c, uint8_t sz, bool rep);
+    bool     (*cmps)(MewVm *vm, MewCpu *c, uint8_t sz, uint8_t rep_mode);
+    bool     (*scas)(MewVm *vm, MewCpu *c, uint8_t sz, uint8_t rep_mode);
+    void     (*pcmpstr)(MewCpu *c, const MewXmm *a, const MewXmm *b, uint8_t imm8, bool explicit_len, bool mask_out);
+    bool     (*cmpxchg16b)(MewVm *vm, MewCpu *c, uint64_t ea, uint8_t sz, bool locked);
+    bool     (*xchg_mem)(MewVm *vm, MewCpu *c, uint64_t ea, uint8_t reg, uint8_t sz);
+    bool     (*cmpxchg_mem)(MewVm *vm, MewCpu *c, uint64_t ea, uint8_t reg, uint8_t sz, bool locked);
+    bool     (*xadd_mem)(MewVm *vm, MewCpu *c, uint64_t ea, uint8_t reg, uint8_t sz, bool locked);
+    bool     (*bt_mem)(MewVm *vm, MewCpu *c, uint64_t ea, int64_t bit_idx, uint8_t sz, uint8_t mode, bool is_imm);
+} MewAotHostApi;
+
+typedef uint32_t (*MewAotDylibInitFn)(MewVm *vm, const MewAotHostApi *api);
+
+void     mew_aot_fill_host_api(MewAotHostApi *api);
+void     mew_aot_register_fn(MewVm *vm, uint64_t va, MewAotFn fn);
+void     mew_aot_init_builtin(MewVm *vm);
+void     mew_aot_dispatch_call(MewVm *vm, MewCpu *c, uint64_t ret_va, uint64_t ret_rsp);
+void     mew_aot_call_hle_at(MewVm *vm, MewCpu *c, uint64_t target_va, uint64_t ret_va, uint64_t ret_rsp);
+
+static inline MewAotFn mew_aot_lookup(const MewVm *vm, uint64_t va) {
+    const MewAotSlot *tab = vm->aot_slots;
+    if (__builtin_expect(!tab, 0)) return NULL;
+    uint32_t idx = (uint32_t)(((va * 0x9E3779B97F4A7C15ULL) >> (64u - MEW_AOT_HASH_BITS)) & MEW_AOT_HASH_MASK);
+    for (;;) {
+        uint64_t k = tab[idx].va;
+        if (__builtin_expect(k == va, 1)) return tab[idx].fn;
+        if (k == 0) return NULL;
+        idx = (idx + 1u) & MEW_AOT_HASH_MASK;
+    }
+}
 
 /* ---------- Subsystems (mew_win32_hle.c & mew_sdl_gl_hle.c) ---------- */
 void     mew_win32_init(MewVm *vm);

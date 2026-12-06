@@ -84,6 +84,7 @@ xcrun --sdk iphoneos swiftc \
   "$ROOT/ios/MewgenicsRecompApp/MewgenicsRecompApp.swift" \
   "$BUILD/libmewrecomp.a" \
   -framework SwiftUI -framework UIKit -framework Foundation -framework QuartzCore -framework OpenGLES \
+  -Xlinker -rpath -Xlinker @executable_path/Frameworks \
   -o "$APP/MewgenicsRecomp"
 
 echo "=== 5. Merge Info.plist & Package Unsigned IPA ==="

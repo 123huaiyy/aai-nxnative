@@ -746,7 +746,12 @@ static void *tp_work_runner(void *arg)
         cpu.gpr[MEW_RCX] = 0;            /* PTP_CALLBACK_INSTANCE */
         cpu.gpr[MEW_RDX] = w->ctx_va;    /* PVOID Context */
         cpu.gpr[MEW_R8]  = w->work_handle; /* PTP_WORK Work */
-        mew_x64_run(w->vm, &cpu, 0);
+        int tp_rc = mew_x64_run(w->vm, &cpu, 0);
+        if (tp_rc != MEW_RUN_OK && tp_rc != MEW_RUN_HALTED && tp_rc != MEW_RUN_EXIT_PROC) {
+            mew_vm_log(w->vm, "[thread] TPWork #%u FAULT rc=%d insns=%llu RIP=0x%llx %s",
+                       cpu.thread_id, tp_rc, (unsigned long long)cpu.insn_count,
+                       (unsigned long long)cpu.rip, cpu.fault_msg);
+        }
         mew_cpu_destroy_thread(w->vm, &cpu);
         mew_vm_lock(w->vm);
         g_active_tp_workers--;
@@ -788,8 +793,13 @@ static void hle_SubmitThreadpoolWork(MewVm *vm, MewCpu *c, uint32_t id, void *ud
     else { __atomic_sub_fetch(&g_active_guest_threads, 1, __ATOMIC_SEQ_CST); mew_vm_lock(vm); w->pending--; mew_vm_unlock(vm); }
 #else
     pthread_t pt;
-    if (pthread_create(&pt, NULL, tp_work_runner, w) == 0) pthread_detach(pt);
-    else { __atomic_sub_fetch(&g_active_guest_threads, 1, __ATOMIC_SEQ_CST); mew_vm_lock(vm); w->pending--; mew_vm_unlock(vm); }
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 4 * 1024 * 1024);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int prc = pthread_create(&pt, &attr, tp_work_runner, w);
+    pthread_attr_destroy(&attr);
+    if (prc != 0) { __atomic_sub_fetch(&g_active_guest_threads, 1, __ATOMIC_SEQ_CST); mew_vm_lock(vm); w->pending--; mew_vm_unlock(vm); }
 #endif
 }
 static void hle_WaitForThreadpoolWorkCallbacks(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
@@ -842,8 +852,13 @@ static void hle_CreateThread(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     else { __atomic_sub_fetch(&g_active_guest_threads, 1, __ATOMIC_SEQ_CST); free(ta); }
 #else
     pthread_t pt;
-    if (pthread_create(&pt, NULL, guest_thread_trampoline, ta) == 0) pthread_detach(pt);
-    else { __atomic_sub_fetch(&g_active_guest_threads, 1, __ATOMIC_SEQ_CST); free(ta); }
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 4 * 1024 * 1024);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int prc = pthread_create(&pt, &attr, guest_thread_trampoline, ta);
+    pthread_attr_destroy(&attr);
+    if (prc != 0) { __atomic_sub_fetch(&g_active_guest_threads, 1, __ATOMIC_SEQ_CST); free(ta); }
 #endif
     win64_ret(c, h);
 }

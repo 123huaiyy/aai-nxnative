@@ -7,12 +7,18 @@
  */
 #include "mew_vm.h"
 
+#ifdef MEW_WITH_AOT_LIB
+extern void mew_aot_register_all(MewVm *vm);
+#endif
+
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <GL/gl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static uint64_t g_start_ms = 0;
 
 typedef struct {
     HWND hwnd;
@@ -88,8 +94,8 @@ static void host_swap_buffers(void *ctx) {
         static uint64_t prev_draws = 0;
         uint64_t frame_draws = wh->vm->draw_call_count - prev_draws;
         prev_draws = wh->vm->draw_call_count;
-        /* Detect transition from 6-draw loader screen to full Title Screen! */
-        if (wh->vm->frame_count > 100 && (frame_draws > 10 || (frame_draws > 0 && frame_draws != 6))) post_load_frames++;
+        /* Detect transition from 6-7 draw loader screen to full Title Screen (100+ draws)! */
+        if (frame_draws > 20) post_load_frames++;
         /* Send a gentle click/Space at post_load_frames == 180 & 300 in case of intro splash screen */
         if (post_load_frames == 180 || post_load_frames == 300) {
             mew_sdl_push_key(wh->vm, 44, ' ', true);
@@ -119,7 +125,7 @@ static void host_swap_buffers(void *ctx) {
                     glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, pix);
                     unsigned maxv = 0;
                     for (size_t k = 0; k < (size_t)w * (size_t)h * 3; k += 17) if (pix[k] > maxv) maxv = pix[k];
-                    if (!live_captured && post_load_frames >= 15 && maxv > 20) {
+                    if (!live_captured && post_load_frames >= 15 && maxv > 80) {
                         live_captured = true;
                         live_capture_at = post_load_frames;
                         save = true;
@@ -133,8 +139,9 @@ static void host_swap_buffers(void *ctx) {
                             fprintf(f, "P6\n%d %d\n255\n", w, h);
                             for (int y = h - 1; y >= 0; --y) fwrite(pix + (size_t)y * (size_t)w * 3, 1, (size_t)w * 3, f);
                             fclose(f);
-                            printf("[runner] Saved frame #%llu (draws=%llu, post=%llu, fbo=%d, vp=%d,%d,%d,%d, maxRGB=%u, err=0x%x) to %s\n",
-                                   (unsigned long long)wh->vm->frame_count, (unsigned long long)frame_draws,
+                            double elapsed_s = g_start_ms ? (double)(GetTickCount64() - g_start_ms) / 1000.0 : 0.0;
+                            printf("[runner] Saved frame #%llu (t=%.2fs, draws=%llu, post=%llu, fbo=%d, vp=%d,%d,%d,%d, maxRGB=%u, err=0x%x) to %s\n",
+                                   (unsigned long long)wh->vm->frame_count, elapsed_s, (unsigned long long)frame_draws,
                                    (unsigned long long)post_load_frames, (int)cur_fb, vp[0], vp[1], vp[2], vp[3],
                                    maxv, (unsigned)glGetError(), fn);
                             fflush(stdout);
@@ -144,6 +151,9 @@ static void host_swap_buffers(void *ctx) {
                 }
             }
             if (pBindFB && cur_fb != 0) pBindFB(0x8CA8, (GLuint)cur_fb);
+        }
+        if (live_captured && post_load_frames >= live_capture_at + 60) {
+            wh->vm->quit_requested = true;
         }
     }
     if (wh->hdc) SwapBuffers(wh->hdc);
@@ -186,8 +196,10 @@ static DWORD WINAPI watchdog_thread(LPVOID arg) {
     while (!w->vm->quit_requested) {
         Sleep(10000);
         if (w->vm->quit_requested) break;
-        printf("[watchdog] main RIP=0x%llx insns=%llu frames=%llu draws=%llu ram=%llu/%llu MB\n",
-               (unsigned long long)w->cpu->rip, (unsigned long long)w->cpu->insn_count,
+        double elapsed_s = g_start_ms ? (double)(GetTickCount64() - g_start_ms) / 1000.0 : 0.0;
+        double aot_pct = w->cpu->insn_count ? (100.0 * (double)w->cpu->aot_insn_count / (double)w->cpu->insn_count) : 0.0;
+        printf("[watchdog t=%.1fs] main RIP=0x%llx insns=%llu (AOT=%.2f%%) frames=%llu draws=%llu ram=%llu/%llu MB\n",
+               elapsed_s, (unsigned long long)w->cpu->rip, (unsigned long long)w->cpu->insn_count, aot_pct,
                (unsigned long long)w->vm->frame_count, (unsigned long long)w->vm->draw_call_count,
                (unsigned long long)(w->vm->committed_pages * 64ULL / 1024ULL),
                (unsigned long long)(w->vm->peak_committed_pages * 64ULL / 1024ULL));
@@ -247,19 +259,27 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Failed to load exe\n");
         return 1;
     }
+#ifdef MEW_WITH_AOT_LIB
+    mew_aot_register_all(vm);
+#endif
 
     MewCpu cpu;
     mew_cpu_init_thread(vm, &cpu, vm->exe_entry, 0);
+    g_start_ms = GetTickCount64();
     WatchdogCtx wctx = { vm, &cpu };
     HANDLE hwd = CreateThread(NULL, 0, watchdog_thread, &wctx, 0, NULL);
     if (hwd) CloseHandle(hwd);
-    printf("[runner] Starting Zero-JIT execution at RIP=0x%llx (max_insns=%llu)...\n",
-           (unsigned long long)cpu.rip, (unsigned long long)max_insns);
+    printf("[runner] Starting Zero-JIT%s execution at RIP=0x%llx (aot_fns=%u, max_insns=%llu)...\n",
+           vm->aot_fn_count ? " NATIVE-AOT" : "", (unsigned long long)cpu.rip,
+           vm->aot_fn_count, (unsigned long long)max_insns);
     fflush(stdout);
 
     int rc = mew_x64_run(vm, &cpu, max_insns);
-    printf("[runner] Stopped: rc=%d insns=%llu RIP=0x%llx RSP=0x%llx frames=%llu draws=%llu ram=%llu/%llu MB\n",
-           rc, (unsigned long long)cpu.insn_count, (unsigned long long)cpu.rip,
+    double total_s = (double)(GetTickCount64() - g_start_ms) / 1000.0;
+    double aot_pct = cpu.insn_count ? (100.0 * (double)cpu.aot_insn_count / (double)cpu.insn_count) : 0.0;
+    printf("[runner] Stopped: rc=%d time=%.2fs insns=%llu aot_insns=%llu (%.2f%% native) RIP=0x%llx RSP=0x%llx frames=%llu draws=%llu ram=%llu/%llu MB\n",
+           rc, total_s, (unsigned long long)cpu.insn_count, (unsigned long long)cpu.aot_insn_count, aot_pct,
+           (unsigned long long)cpu.rip,
            (unsigned long long)cpu.gpr[MEW_RSP], (unsigned long long)vm->frame_count,
            (unsigned long long)vm->draw_call_count,
            (unsigned long long)(vm->committed_pages * 64ULL / 1024ULL),
