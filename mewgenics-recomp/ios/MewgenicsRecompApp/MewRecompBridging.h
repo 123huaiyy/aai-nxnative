@@ -1,0 +1,7 @@
+#pragma once
+#include "mew_recomp_runtime.h"
+#include "mew_hle_manifest.h"
+
+extern const size_t g_mew_vtable_total_count;
+extern const size_t g_mew_fh4_total_count;
+extern void mew_register_generated_lifted_functions(MewHookBridge *hb);

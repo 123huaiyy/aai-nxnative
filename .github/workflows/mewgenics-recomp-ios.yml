@@ -1,0 +1,26 @@
+name: Mewgenics Native Static-Recomp iOS build (Zero JIT)
+
+on:
+  push:
+    branches: [build/mewgenics-recomp-ios-20261206]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-recomp-ios:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & verify ASAN host tests + iOS ARM64 IPA (Zero JIT)
+        run: |
+          chmod +x mewgenics-recomp/ios/build_recomp_ipa.sh
+          bash mewgenics-recomp/ios/build_recomp_ipa.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mewgenics-iOS-Recomp-unsigned.ipa
+          path: mewgenics-recomp/dist/Mewgenics-iOS-Recomp-unsigned.ipa
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
