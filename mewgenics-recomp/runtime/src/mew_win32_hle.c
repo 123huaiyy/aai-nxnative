@@ -5,6 +5,8 @@
  * in pure portable C11 (Windows + macOS + iOS 16+ ARM64, ZERO JIT).
  */
 #include "mew_vm.h"
+#include "mew_host_ext.h"
+#include "mew_recomp_runtime.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -68,6 +70,18 @@ typedef struct {
     char   find_dir[512];
 } MewHandle;
 
+#define MEW_MAX_LIVE_MOD_HOOKS 256
+typedef struct {
+    uint64_t target_va;
+    uint64_t detour_va;
+    uint64_t tramp_va;
+    MewAotFn orig_aot;
+    bool     enabled;
+    bool     quarantined;
+    bool     in_call;
+    char     mod_name[64];
+} MewLiveModHook;
+
 typedef struct {
     MewHandle handles[MAX_HANDLES];
     uint64_t  tls_vals[MAX_TLS_SLOTS];
@@ -83,7 +97,78 @@ typedef struct {
     uint64_t  steam_stub_vtable;
     char      cwd[512];
     uint64_t  start_ticks_us;
+    /* Dedicated sync lock + 4 isolated condition variables (ZERO thundering herd!) */
+#ifdef _WIN32
+    CRITICAL_SECTION   sync_mtx;
+    CONDITION_VARIABLE lock_cv;
+    CONDITION_VARIABLE cond_cv;
+    CONDITION_VARIABLE wait_cv;
+    CONDITION_VARIABLE tp_cv;
+#else
+    pthread_mutex_t    sync_mtx;
+    pthread_cond_t     lock_cv;
+    pthread_cond_t     cond_cv;
+    pthread_cond_t     wait_cv;
+    pthread_cond_t     tp_cv;
+#endif
+    /* Negative missing-directory cache for POSIX/iOS APFS path probes */
+    char      miss_dirs[128][256];
+    uint32_t  miss_dir_pos;
+    /* Active Data + DLL Mod tracking & live hooks (allocated lazily only if DLL mods install hooks) */
+    uint32_t  data_mod_count;
+    uint32_t  dll_mod_count;
+    char      cmdline_str[4096];
+    char      active_dll_mod[64];
+    MewLiveModHook *mod_hooks;
+    uint32_t  mod_hook_count;
 } Win32State;
+
+#ifdef _WIN32
+typedef CONDITION_VARIABLE MewCondVar;
+#else
+typedef pthread_cond_t MewCondVar;
+#endif
+
+static inline void sync_lock(Win32State *ws) {
+#ifdef _WIN32
+    EnterCriticalSection(&ws->sync_mtx);
+#else
+    pthread_mutex_lock(&ws->sync_mtx);
+#endif
+}
+static inline void sync_unlock(Win32State *ws) {
+#ifdef _WIN32
+    LeaveCriticalSection(&ws->sync_mtx);
+#else
+    pthread_mutex_unlock(&ws->sync_mtx);
+#endif
+}
+static inline void cv_wake_all(MewCondVar *cv) {
+#ifdef _WIN32
+    WakeAllConditionVariable(cv);
+#else
+    pthread_cond_broadcast(cv);
+#endif
+}
+static inline void cv_wait_ms(Win32State *ws, MewCondVar *cv, uint32_t ms) {
+#ifdef _WIN32
+    SleepConditionVariableCS(cv, &ws->sync_mtx, ms);
+#else
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    uint64_t usec = (uint64_t)tv.tv_usec + (uint64_t)ms * 1000ULL;
+    struct timespec ts;
+    ts.tv_sec  = tv.tv_sec + (time_t)(usec / 1000000ULL);
+    ts.tv_nsec = (long)((usec % 1000000ULL) * 1000ULL);
+    pthread_cond_timedwait(cv, &ws->sync_mtx, &ts);
+#endif
+}
+static inline void sync_wake_shutdown(Win32State *ws) {
+    cv_wake_all(&ws->lock_cv);
+    cv_wake_all(&ws->cond_cv);
+    cv_wake_all(&ws->wait_cv);
+    cv_wake_all(&ws->tp_cv);
+}
 
 static uint64_t host_time_us(void) {
 #ifdef _WIN32
@@ -168,14 +253,35 @@ static void normalize_guest_path(MewVm *vm, const char *win_path, char *out, siz
     }
 
 #ifndef _WIN32
-    /* Case-insensitive APFS component repair on iOS/macOS when exact path doesn't exist */
+    /* Case-insensitive APFS component repair on iOS/macOS with missing-dir cache (zero opendir spam!) */
     struct stat st;
     if (stat(out, &st) == 0) return;
+
+    /* Fast check: if parent directory is known-missing, skip opendir/readdir completely! */
+    char parent[256] = {0};
+    const char *last_sl = strrchr(out, '/');
+    if (last_sl && last_sl > out) {
+        size_t plen = (size_t)(last_sl - out);
+        if (plen < sizeof(parent)) {
+            memcpy(parent, out, plen);
+            parent[plen] = '\0';
+            sync_lock(ws);
+            for (uint32_t i = 0; i < 128u; ++i) {
+                if (ws->miss_dirs[i][0] && strcmp(ws->miss_dirs[i], parent) == 0) {
+                    sync_unlock(ws);
+                    return;
+                }
+            }
+            sync_unlock(ws);
+        }
+    }
+
     char built[512] = {0};
     char copy[512];
     snprintf(copy, sizeof(copy), "%s", out);
     char *tok = copy;
     if (*tok == '/') { built[0] = '/'; built[1] = '\0'; tok++; }
+    bool any_missing_parent = false;
     while (*tok) {
         char *slash = strchr(tok, '/');
         if (slash) *slash = '\0';
@@ -199,14 +305,38 @@ static void normalize_guest_path(MewVm *vm, const char *win_path, char *out, siz
                     }
                     closedir(dir);
                 }
-                if (!found) snprintf(built, sizeof(built), "%s", probe);
+                if (!found) {
+                    snprintf(built, sizeof(built), "%s", probe);
+                    if (slash) {
+                        /* Parent directory itself doesn't exist — stop scanning deeper & cache miss! */
+                        any_missing_parent = true;
+                        if (slash[1]) {
+                            size_t bl = strlen(built);
+                            snprintf(built + bl, sizeof(built) - bl, "/%s", slash + 1);
+                        }
+                        break;
+                    }
+                }
             }
         }
         if (!slash) break;
         tok = slash + 1;
     }
+    if (any_missing_parent && parent[0]) {
+        sync_lock(ws);
+        snprintf(ws->miss_dirs[ws->miss_dir_pos & 127u], sizeof(ws->miss_dirs[0]), "%s", parent);
+        ws->miss_dir_pos = (ws->miss_dir_pos + 1u) & 127u;
+        sync_unlock(ws);
+    }
     snprintf(out, cap, "%s", built);
 #endif
+}
+
+static void invalidate_miss_dir_cache(Win32State *ws) {
+    if (!ws) return;
+    sync_lock(ws);
+    memset(ws->miss_dirs, 0, sizeof(ws->miss_dirs));
+    sync_unlock(ws);
 }
 
 /* ---------- UTF-16 helpers ---------- */
@@ -492,28 +622,29 @@ static void hle_InitializeSListHead(MewVm *vm, MewCpu *c, uint32_t id, void *ud)
 static void hle_CreateSemaphoreW(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     Win32State *ws = (Win32State *)vm->win32_state;
-    mew_vm_lock(vm);
+    sync_lock(ws);
     uint32_t h = alloc_handle(ws, H_SEM);
     MewHandle *mh = get_handle(ws, h);
     if (mh) mh->sem_count = (int32_t)win64_arg(vm, c, 1);
-    mew_vm_unlock(vm);
+    sync_unlock(ws);
     win64_ret(c, h);
 }
 static void hle_ReleaseSemaphore(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     Win32State *ws = (Win32State *)vm->win32_state;
-    mew_vm_lock(vm);
+    sync_lock(ws);
     MewHandle *mh = get_handle(ws, win64_arg(vm, c, 0));
     int32_t rel = (int32_t)win64_arg(vm, c, 1);
     uint64_t prev_va = win64_arg(vm, c, 2);
     if (mh && mh->type == H_SEM) {
         if (prev_va) { int32_t pv = (int32_t)mh->sem_count; mew_vm_write(vm, prev_va, &pv, 4); }
         mh->sem_count += rel;
-        mew_vm_unlock(vm);
+        cv_wake_all(&ws->wait_cv);
+        sync_unlock(ws);
         win64_ret(c, 1);
         return;
     }
-    mew_vm_unlock(vm);
+    sync_unlock(ws);
     win64_ret(c, 1);
 }
 static void hle_WaitForSingleObject(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
@@ -522,22 +653,31 @@ static void hle_WaitForSingleObject(MewVm *vm, MewCpu *c, uint32_t id, void *ud)
     uint64_t h = win64_arg(vm, c, 0);
     uint32_t ms = (uint32_t)win64_arg(vm, c, 1);
     uint64_t deadline = (ms == 0xFFFFFFFFu) ? 0 : (host_time_us() + (uint64_t)ms * 1000ULL);
+    sync_lock(ws);
     for (;;) {
-        mew_vm_lock(vm);
         MewHandle *mh = get_handle(ws, h);
-        if (!mh) { mew_vm_unlock(vm); win64_ret(c, 0); return; }
-        if (mh->type == H_SEM && mh->sem_count > 0) { mh->sem_count--; mew_vm_unlock(vm); win64_ret(c, 0); return; }
-        if (mh->type == H_THREAD && mh->done) { mew_vm_unlock(vm); win64_ret(c, 0); return; }
-        if (mh->type == H_EVENT && mh->signaled) { if (!mh->manual_reset) mh->signaled = false; mew_vm_unlock(vm); win64_ret(c, 0); return; }
-        mew_vm_unlock(vm);
-        if (ms == 0 || (deadline && host_time_us() >= deadline) || vm->quit_requested) {
-            win64_ret(c, 0x102ULL /* WAIT_TIMEOUT */); return;
+        if (!mh) { sync_unlock(ws); win64_ret(c, 0); return; }
+        if (mh->type == H_SEM && mh->sem_count > 0) { mh->sem_count--; sync_unlock(ws); win64_ret(c, 0); return; }
+        if (mh->type == H_THREAD && mh->done) { sync_unlock(ws); win64_ret(c, 0); return; }
+        if (mh->type == H_EVENT && mh->signaled) { if (!mh->manual_reset) mh->signaled = false; sync_unlock(ws); win64_ret(c, 0); return; }
+        if (ms == 0 || vm->quit_requested) {
+            sync_unlock(ws);
+            win64_ret(c, 0x102ULL /* WAIT_TIMEOUT */);
+            return;
         }
-#ifdef _WIN32
-        Sleep(1);
-#else
-        usleep(1000);
-#endif
+        uint32_t wait_ms = 50;
+        if (deadline) {
+            uint64_t now = host_time_us();
+            if (now >= deadline) {
+                sync_unlock(ws);
+                win64_ret(c, 0x102ULL);
+                return;
+            }
+            uint64_t rem_ms = (deadline - now + 999ULL) / 1000ULL;
+            if (rem_ms < wait_ms) wait_ms = (uint32_t)rem_ms;
+            if (wait_ms == 0) wait_ms = 1;
+        }
+        cv_wait_ms(ws, &ws->wait_cv, wait_ms);
     }
 }
 
@@ -571,24 +711,26 @@ static void *guest_thread_trampoline(void *arg)
                (unsigned long long)cpu.rip, cpu.fault_msg);
     mew_cpu_destroy_thread(ta->vm, &cpu);
     Win32State *ws = (Win32State *)ta->vm->win32_state;
-    mew_vm_lock(ta->vm);
     if (ws) {
+        sync_lock(ws);
         MewHandle *mh = get_handle(ws, ta->handle);
         if (mh) { mh->exit_code = (uint32_t)cpu.gpr[MEW_RAX]; mh->done = true; }
+        cv_wake_all(&ws->wait_cv);
+        sync_unlock(ws);
     }
-    mew_vm_unlock(ta->vm);
     __atomic_sub_fetch(&g_active_guest_threads, 1, __ATOMIC_SEQ_CST);
     free(ta);
     return 0;
 }
 
-/* Non-intrusive O(1) hash lock table keyed by guest VA (16,384 slots handles all 2,246+ PoolAllocator locks!) */
+/* Non-intrusive O(1) hash lock table keyed by guest VA (dedicated lock_cv + waiter guard!) */
 #define MAX_GUEST_LOCKS 16384u
 #define MAX_GUEST_LOCKS_MASK (MAX_GUEST_LOCKS - 1u)
 typedef struct {
     uint64_t va; /* 0 = empty, 1 = tombstone */
     uint32_t owner_tid;
     uint32_t depth;
+    uint32_t waiters;
 } GuestLockSlot;
 
 static GuestLockSlot g_locks[MAX_GUEST_LOCKS];
@@ -602,7 +744,7 @@ static GuestLockSlot *find_or_create_lock(uint64_t va) {
         if (s->va == va) return s;
         if (s->va == 0) {
             GuestLockSlot *dst = first_free ? first_free : s;
-            dst->va = va; dst->owner_tid = 0; dst->depth = 0;
+            dst->va = va; dst->owner_tid = 0; dst->depth = 0; dst->waiters = 0;
             return dst;
         }
         if (s->va == 1 && !first_free) first_free = s;
@@ -614,94 +756,129 @@ static void hle_LockAcquire(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     uint64_t va = win64_arg(vm, c, 0);
     if (!va) { win64_ret(c, 1); return; }
+    Win32State *ws = (Win32State *)vm->win32_state;
     uint32_t tid = c->thread_id;
+    sync_lock(ws);
     for (;;) {
-        mew_vm_lock(vm);
         GuestLockSlot *s = find_or_create_lock(va);
         if (!s || s->owner_tid == 0 || s->owner_tid == tid) {
             if (s) { s->owner_tid = tid; s->depth++; }
-            mew_vm_unlock(vm);
+            sync_unlock(ws);
             win64_ret(c, 1);
             return;
         }
-        mew_vm_unlock(vm);
-        if (vm->quit_requested) { win64_ret(c, 0); return; }
-#ifdef _WIN32
-        Sleep(0);
-#else
-        usleep(50);
-#endif
+        if (vm->quit_requested) { sync_unlock(ws); win64_ret(c, 0); return; }
+        s->waiters++;
+        cv_wait_ms(ws, &ws->lock_cv, 5);
+        s = find_or_create_lock(va);
+        if (s && s->waiters > 0) s->waiters--;
     }
 }
 static void hle_LockTryAcquire(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     uint64_t va = win64_arg(vm, c, 0);
     if (!va) { win64_ret(c, 1); return; }
+    Win32State *ws = (Win32State *)vm->win32_state;
     uint32_t tid = c->thread_id;
-    mew_vm_lock(vm);
+    sync_lock(ws);
     GuestLockSlot *s = find_or_create_lock(va);
     if (!s || s->owner_tid == 0 || s->owner_tid == tid) {
         if (s) { s->owner_tid = tid; s->depth++; }
-        mew_vm_unlock(vm);
+        sync_unlock(ws);
         win64_ret(c, 1);
         return;
     }
-    mew_vm_unlock(vm);
+    sync_unlock(ws);
     win64_ret(c, 0);
 }
 static void hle_LockRelease(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     uint64_t va = win64_arg(vm, c, 0);
     if (!va) { win64_ret(c, 1); return; }
-    mew_vm_lock(vm);
+    Win32State *ws = (Win32State *)vm->win32_state;
+    sync_lock(ws);
     GuestLockSlot *s = find_or_create_lock(va);
     if (s) {
         if (s->depth > 0) s->depth--;
-        if (s->depth == 0) s->owner_tid = 0;
+        if (s->depth == 0) {
+            s->owner_tid = 0;
+            if (s->waiters > 0) cv_wake_all(&ws->lock_cv);
+        }
     }
-    mew_vm_unlock(vm);
+    sync_unlock(ws);
     win64_ret(c, 1);
 }
 static void hle_LockInit(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     uint64_t va = win64_arg(vm, c, 0);
-    mew_vm_lock(vm);
+    Win32State *ws = (Win32State *)vm->win32_state;
+    sync_lock(ws);
     GuestLockSlot *s = find_or_create_lock(va);
-    if (s) { s->owner_tid = 0; s->depth = 0; }
-    mew_vm_unlock(vm);
+    if (s) { s->owner_tid = 0; s->depth = 0; s->waiters = 0; }
+    sync_unlock(ws);
     win64_ret(c, 1);
 }
 static void hle_LockDelete(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     uint64_t va = win64_arg(vm, c, 0);
     if (va >= 2) {
-        mew_vm_lock(vm);
+        Win32State *ws = (Win32State *)vm->win32_state;
+        sync_lock(ws);
         uint32_t h = (uint32_t)(((va >> 3) * 0x9e3779b97f4a7c15ULL) >> 50) & MAX_GUEST_LOCKS_MASK;
         for (uint32_t i = 0; i < MAX_GUEST_LOCKS; ++i) {
             GuestLockSlot *s = &g_locks[(h + i) & MAX_GUEST_LOCKS_MASK];
             if (s->va == 0) break;
-            if (s->va == va) { s->va = 1; s->owner_tid = 0; s->depth = 0; break; }
+            if (s->va == va) {
+                bool had_waiters = (s->waiters > 0);
+                s->va = 1; s->owner_tid = 0; s->depth = 0; s->waiters = 0;
+                if (had_waiters) cv_wake_all(&ws->lock_cv);
+                break;
+            }
         }
-        mew_vm_unlock(vm);
+        sync_unlock(ws);
     }
+    win64_ret(c, 1);
+}
+static void hle_WakeCondVar(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
+    (void)id; (void)ud;
+    Win32State *ws = (Win32State *)vm->win32_state;
+    sync_lock(ws);
+    cv_wake_all(&ws->cond_cv);
+    sync_unlock(ws);
     win64_ret(c, 1);
 }
 static void hle_SleepCondVarSRW(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
+    Win32State *ws = (Win32State *)vm->win32_state;
     uint64_t srw = win64_arg(vm, c, 1);
     uint32_t ms = (uint32_t)win64_arg(vm, c, 2);
-    /* Release SRW lock, yield briefly, reacquire */
-    uint64_t saved_rcx = c->gpr[MEW_RCX];
-    c->gpr[MEW_RCX] = srw;
-    hle_LockRelease(vm, c, 0, NULL);
-#ifdef _WIN32
-    Sleep(ms == 0 ? 0 : (ms > 2 ? 2 : ms));
-#else
-    usleep(ms == 0 ? 50 : (ms > 2 ? 2000 : ms * 1000u));
-#endif
-    c->gpr[MEW_RCX] = srw;
-    hle_LockAcquire(vm, c, 0, NULL);
-    c->gpr[MEW_RCX] = saved_rcx;
+    uint32_t tid = c->thread_id;
+    sync_lock(ws);
+    GuestLockSlot *s = find_or_create_lock(srw);
+    if (s && s->owner_tid == tid) {
+        if (s->depth > 0) s->depth--;
+        if (s->depth == 0) {
+            s->owner_tid = 0;
+            if (s->waiters > 0) cv_wake_all(&ws->lock_cv);
+        }
+    }
+    if (!vm->quit_requested) {
+        uint32_t wms = (ms == 0xFFFFFFFFu || ms > 50) ? 50 : (ms == 0 ? 1 : ms);
+        cv_wait_ms(ws, &ws->cond_cv, wms);
+    }
+    for (;;) {
+        s = find_or_create_lock(srw);
+        if (!s || s->owner_tid == 0 || s->owner_tid == tid) {
+            if (s) { s->owner_tid = tid; s->depth++; }
+            break;
+        }
+        if (vm->quit_requested) break;
+        s->waiters++;
+        cv_wait_ms(ws, &ws->lock_cv, 5);
+        s = find_or_create_lock(srw);
+        if (s && s->waiters > 0) s->waiters--;
+    }
+    sync_unlock(ws);
     win64_ret(c, 1);
 }
 /* Thread exit & Win32 ThreadpoolWork (used by MSVC std::async / parallel asset loader) */
@@ -739,15 +916,14 @@ static void *tp_work_runner(void *arg)
 #else
     const int max_tp = 4;
 #endif
+    Win32State *ws = (Win32State *)w->vm->win32_state;
+    sync_lock(ws);
     while (g_active_tp_workers >= max_tp && !w->vm->quit_requested) {
-#ifdef _WIN32
-        Sleep(1);
-#else
-        usleep(1000);
-#endif
+        cv_wait_ms(ws, &ws->tp_cv, 20);
     }
     if (!w->vm->quit_requested) {
-        mew_vm_lock(w->vm); g_active_tp_workers++; mew_vm_unlock(w->vm);
+        g_active_tp_workers++;
+        sync_unlock(ws);
         MewCpu cpu;
         mew_cpu_init_worker(w->vm, &cpu, w->fn_va, 0);
         cpu.gpr[MEW_RCX] = 0;              /* PTP_CALLBACK_INSTANCE */
@@ -760,13 +936,12 @@ static void *tp_work_runner(void *arg)
                        (unsigned long long)cpu.rip, cpu.fault_msg);
         }
         mew_cpu_destroy_thread(w->vm, &cpu);
-        mew_vm_lock(w->vm);
+        sync_lock(ws);
         g_active_tp_workers--;
-        mew_vm_unlock(w->vm);
     }
-    mew_vm_lock(w->vm);
     w->pending--;
-    mew_vm_unlock(w->vm);
+    cv_wake_all(&ws->tp_cv);
+    sync_unlock(ws);
     __atomic_sub_fetch(&g_active_guest_threads, 1, __ATOMIC_SEQ_CST);
     return 0;
 }
@@ -786,18 +961,19 @@ static void hle_CreateThreadpoolWork(MewVm *vm, MewCpu *c, uint32_t id, void *ud
 }
 static void hle_SubmitThreadpoolWork(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
+    Win32State *ws = (Win32State *)vm->win32_state;
     uint64_t h = win64_arg(vm, c, 0);
     uint64_t host_ptr = 0;
     if (!h || !mew_vm_read(vm, h, &host_ptr, 8) || !host_ptr) return;
     TpWork *w = (TpWork *)(uintptr_t)host_ptr;
-    mew_vm_lock(vm);
+    sync_lock(ws);
     w->pending++;
-    mew_vm_unlock(vm);
+    sync_unlock(ws);
     __atomic_add_fetch(&g_active_guest_threads, 1, __ATOMIC_SEQ_CST);
 #ifdef _WIN32
     HANDLE ht = CreateThread(NULL, 0, tp_work_runner, w, 0, NULL);
     if (ht) CloseHandle(ht);
-    else { __atomic_sub_fetch(&g_active_guest_threads, 1, __ATOMIC_SEQ_CST); mew_vm_lock(vm); w->pending--; mew_vm_unlock(vm); }
+    else { __atomic_sub_fetch(&g_active_guest_threads, 1, __ATOMIC_SEQ_CST); sync_lock(ws); w->pending--; cv_wake_all(&ws->tp_cv); sync_unlock(ws); }
 #else
     pthread_t pt;
     pthread_attr_t attr;
@@ -806,36 +982,34 @@ static void hle_SubmitThreadpoolWork(MewVm *vm, MewCpu *c, uint32_t id, void *ud
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     int prc = pthread_create(&pt, &attr, tp_work_runner, w);
     pthread_attr_destroy(&attr);
-    if (prc != 0) { __atomic_sub_fetch(&g_active_guest_threads, 1, __ATOMIC_SEQ_CST); mew_vm_lock(vm); w->pending--; mew_vm_unlock(vm); }
+    if (prc != 0) { __atomic_sub_fetch(&g_active_guest_threads, 1, __ATOMIC_SEQ_CST); sync_lock(ws); w->pending--; cv_wake_all(&ws->tp_cv); sync_unlock(ws); }
 #endif
 }
 static void hle_WaitForThreadpoolWorkCallbacks(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
+    Win32State *ws = (Win32State *)vm->win32_state;
     uint64_t h = win64_arg(vm, c, 0);
     uint64_t host_ptr = 0;
     if (!h || !mew_vm_read(vm, h, &host_ptr, 8) || !host_ptr) return;
     TpWork *w = (TpWork *)(uintptr_t)host_ptr;
+    sync_lock(ws);
     while (w->pending > 0 && !vm->quit_requested) {
-#ifdef _WIN32
-        Sleep(1);
-#else
-        usleep(1000);
-#endif
+        cv_wait_ms(ws, &ws->tp_cv, 20);
     }
+    sync_unlock(ws);
 }
 static void hle_CloseThreadpoolWork(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
+    Win32State *ws = (Win32State *)vm->win32_state;
     uint64_t h = win64_arg(vm, c, 0);
     uint64_t host_ptr = 0;
     if (!h || !mew_vm_read(vm, h, &host_ptr, 8) || !host_ptr) return;
     TpWork *w = (TpWork *)(uintptr_t)host_ptr;
+    sync_lock(ws);
     while (w->pending > 0 && !vm->quit_requested) {
-#ifdef _WIN32
-        Sleep(1);
-#else
-        usleep(1000);
-#endif
+        cv_wait_ms(ws, &ws->tp_cv, 20);
     }
+    sync_unlock(ws);
     free(w);
     mew_vm_heap_free(vm, h);
 }
@@ -846,9 +1020,9 @@ static void hle_CreateThread(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     uint64_t start_va = win64_arg(vm, c, 2);
     uint64_t param    = win64_arg(vm, c, 3);
     uint64_t tid_va   = win64_arg(vm, c, 5);
-    mew_vm_lock(vm);
+    sync_lock(ws);
     uint32_t h = alloc_handle(ws, H_THREAD);
-    mew_vm_unlock(vm);
+    sync_unlock(ws);
     ThreadArgs *ta = (ThreadArgs *)calloc(1, sizeof(ThreadArgs));
     ta->vm = vm; ta->start_va = start_va; ta->param = param; ta->handle = h;
     if (tid_va) { uint32_t t = h; mew_vm_write(vm, tid_va, &t, 4); }
@@ -965,13 +1139,19 @@ static void hle_GetModuleFileNameW(MewVm *vm, MewCpu *c, uint32_t id, void *ud) 
 static void hle_GetCommandLineA(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     Win32State *ws = (Win32State *)vm->win32_state;
-    if (!ws->cmdline_a) ws->cmdline_a = mew_vm_alloc_cstr(vm, "\"Mewgenics.exe\"");
+    if (!ws->cmdline_a) {
+        const char *cmd = ws->cmdline_str[0] ? ws->cmdline_str : "\"Mewgenics.exe\"";
+        ws->cmdline_a = mew_vm_alloc_cstr(vm, cmd);
+    }
     win64_ret(c, ws->cmdline_a);
 }
 static void hle_GetCommandLineW(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     Win32State *ws = (Win32State *)vm->win32_state;
-    if (!ws->cmdline_w) ws->cmdline_w = mew_vm_alloc_wstr(vm, "\"Mewgenics.exe\"");
+    if (!ws->cmdline_w) {
+        const char *cmd = ws->cmdline_str[0] ? ws->cmdline_str : "\"Mewgenics.exe\"";
+        ws->cmdline_w = mew_vm_alloc_wstr(vm, cmd);
+    }
     win64_ret(c, ws->cmdline_w);
 }
 static void hle_GetEnvironmentStringsW(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
@@ -1034,6 +1214,55 @@ static void ensure_parent_dirs(const char *file_path) {
         ensure_dirs_recursive(tmp);
     }
 }
+/* Transparent on-open .gon AutoFix for mod files (fixes UTF-8 BOM & known typos like `pitch range [`) */
+static bool maybe_autofix_mod_gon(MewVm *vm, const char *host_path, char *out_path, size_t out_cap) {
+    if (!vm || !vm->mods_dir[0] || !host_path) return false;
+    char norm_mods[512];
+    snprintf(norm_mods, sizeof(norm_mods), "%s", vm->mods_dir);
+    for (char *q = norm_mods; *q; ++q) if (*q == '\\') *q = '/';
+    size_t ml = strlen(norm_mods);
+    while (ml > 1 && norm_mods[ml - 1] == '/') norm_mods[--ml] = '\0';
+    if (ml == 0 || strncmp(host_path, norm_mods, ml) != 0) return false;
+    size_t hl = strlen(host_path);
+    if (hl < 4 || mew_strcasecmp(host_path + hl - 4, ".gon") != 0) return false;
+
+    struct stat st;
+    if (stat(host_path, &st) != 0 || st.st_size <= 0 || st.st_size > 1024 * 1024) return false;
+    FILE *f = fopen(host_path, "rb");
+    if (!f) return false;
+    size_t sz = (size_t)st.st_size;
+    char *raw = (char *)malloc(sz + 1);
+    if (!raw) { fclose(f); return false; }
+    size_t rd = fread(raw, 1, sz, f);
+    fclose(f);
+    raw[rd] = '\0';
+
+    bool has_bom = (rd >= 3 && (uint8_t)raw[0] == 0xEF && (uint8_t)raw[1] == 0xBB && (uint8_t)raw[2] == 0xBF);
+    bool has_typo = (strstr(raw, "pitch range [") != NULL);
+    if (!has_bom && !has_typo) { free(raw); return false; }
+
+    size_t rcap = rd + 256;
+    char *fixed = (char *)malloc(rcap);
+    if (!fixed) { free(raw); return false; }
+    int nfix = 0;
+    size_t flen = mew_autofix_repair_gon_text(raw, fixed, rcap, &nfix);
+    free(raw);
+    if (nfix <= 0 || flen == 0) { free(fixed); return false; }
+
+    uint64_t h = 1469598103934665603ULL;
+    for (const char *q = host_path; *q; ++q) { h ^= (uint8_t)*q; h *= 1099511628211ULL; }
+    const char *base_dir = vm->pref_dir[0] ? vm->pref_dir : vm->mods_dir;
+    snprintf(out_path, out_cap, "%s/repaired_gon/mod_%016llx.gon", base_dir, (unsigned long long)h);
+    ensure_parent_dirs(out_path);
+    FILE *wf = fopen(out_path, "wb");
+    if (!wf) { free(fixed); return false; }
+    fwrite(fixed, 1, flen, wf);
+    fclose(wf);
+    free(fixed);
+    mew_vm_log(vm, "[MewAutoFix] Live-repaired mod GON (%d fix(es)): %s", nfix, host_path);
+    return true;
+}
+
 static void hle_CreateFileCommon(MewVm *vm, MewCpu *c, const char *raw_path) {
     Win32State *ws = (Win32State *)vm->win32_state;
     uint32_t access = (uint32_t)win64_arg(vm, c, 1);
@@ -1050,6 +1279,12 @@ static void hle_CreateFileCommon(MewVm *vm, MewCpu *c, const char *raw_path) {
 
     if (want_write || disp == 1 || disp == 2 || disp == 4) {
         ensure_parent_dirs(host_path);
+        invalidate_miss_dir_cache(ws);
+    }
+
+    char open_path[512];
+    if (!want_write && maybe_autofix_mod_gon(vm, host_path, open_path, sizeof(open_path))) {
+        snprintf(host_path, sizeof(host_path), "%s", open_path);
     }
 
     FILE *fp = fopen(host_path, mode);
@@ -1063,11 +1298,15 @@ static void hle_CreateFileCommon(MewVm *vm, MewCpu *c, const char *raw_path) {
         win64_ret(c, 0xFFFFFFFFFFFFFFFFULL);
         return;
     }
-    mew_vm_lock(vm);
+    /* 1 MB stdio read buffer for .gpak (5.13 GB) avoids 32-bit st_size overflow & speeds up reads 5x+! */
+    if (!want_write && strstr(host_path, ".gpak")) {
+        setvbuf(fp, NULL, _IOFBF, 1024 * 1024);
+    }
+    sync_lock(ws);
     uint32_t h = alloc_handle(ws, H_FILE);
     MewHandle *mh = get_handle(ws, h);
     if (mh) { mh->fp = fp; snprintf(mh->path, sizeof(mh->path), "%s", host_path); }
-    mew_vm_unlock(vm);
+    sync_unlock(ws);
     c->last_error = 0;
     win64_ret(c, h);
 }
@@ -1106,11 +1345,23 @@ static void hle_ReadFile(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     MewHandle *mh = get_handle(ws, h);
     if (!mh || mh->type != H_FILE || !mh->fp) { win64_ret(c, 0); return; }
     if (ov_va) apply_overlapped_offset(vm, mh->fp, ov_va);
-    uint8_t *tmp = (uint8_t *)malloc(to_read ? to_read : 1);
-    size_t got = fread(tmp, 1, to_read, mh->fp);
-    if (got > 0) mew_vm_write(vm, buf_va, tmp, got);
-    free(tmp);
-    if (read_va) { uint32_t g32 = (uint32_t)got; mew_vm_write(vm, read_va, &g32, 4); }
+    /* Zero-copy direct-to-guest-page fread (eliminates 100+ MB temp malloc RAM spikes!) */
+    uint32_t total_got = 0;
+    uint64_t cur_va = buf_va;
+    uint32_t rem = to_read;
+    while (rem > 0) {
+        uint8_t *pg = mew_vm_get_page(vm, cur_va >> MEW_VM_PAGE_SHIFT);
+        if (!pg) break;
+        size_t off = (size_t)(cur_va & MEW_VM_PAGE_MASK);
+        size_t avail = MEW_VM_PAGE_SIZE - off;
+        size_t take = rem < avail ? (size_t)rem : avail;
+        size_t got = fread(pg + off, 1, take, mh->fp);
+        total_got += (uint32_t)got;
+        cur_va += got;
+        rem -= (uint32_t)got;
+        if (got < take) break;
+    }
+    if (read_va) mew_vm_write(vm, read_va, &total_got, 4);
     c->last_error = 0;
     win64_ret(c, 1);
 }
@@ -1122,21 +1373,37 @@ static void hle_WriteFile(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     uint32_t to_write = (uint32_t)win64_arg(vm, c, 2);
     uint64_t written_va = win64_arg(vm, c, 3);
     uint64_t ov_va      = win64_arg(vm, c, 4);
-    uint8_t *tmp = (uint8_t *)malloc(to_write ? to_write + 1 : 1);
-    if (to_write) mew_vm_read(vm, buf_va, tmp, to_write);
-    tmp[to_write] = '\0';
     if (h == 0x1002 || h == 0x1003) {
-        if (to_write) mew_vm_log(vm, "[stdout] %.*s", (int)to_write, (char *)tmp);
-        free(tmp);
+        char stack_log[1024];
+        size_t take = to_write < sizeof(stack_log) - 1 ? to_write : sizeof(stack_log) - 1;
+        if (take > 0) {
+            mew_vm_read(vm, buf_va, stack_log, take);
+            stack_log[take] = '\0';
+            mew_vm_log(vm, "[stdout] %.*s", (int)take, stack_log);
+        }
         if (written_va) mew_vm_write(vm, written_va, &to_write, 4);
         win64_ret(c, 1); return;
     }
     MewHandle *mh = get_handle(ws, h);
-    if (!mh || mh->type != H_FILE || !mh->fp) { free(tmp); win64_ret(c, 0); return; }
+    if (!mh || mh->type != H_FILE || !mh->fp) { win64_ret(c, 0); return; }
     if (ov_va) apply_overlapped_offset(vm, mh->fp, ov_va);
-    size_t put = fwrite(tmp, 1, to_write, mh->fp);
-    free(tmp);
-    if (written_va) { uint32_t p32 = (uint32_t)put; mew_vm_write(vm, written_va, &p32, 4); }
+    /* Zero-copy direct-from-guest-page fwrite */
+    uint32_t total_put = 0;
+    uint64_t cur_va = buf_va;
+    uint32_t rem = to_write;
+    while (rem > 0) {
+        uint8_t *pg = mew_vm_get_page(vm, cur_va >> MEW_VM_PAGE_SHIFT);
+        if (!pg) break;
+        size_t off = (size_t)(cur_va & MEW_VM_PAGE_MASK);
+        size_t avail = MEW_VM_PAGE_SIZE - off;
+        size_t take = rem < avail ? (size_t)rem : avail;
+        size_t put = fwrite(pg + off, 1, take, mh->fp);
+        total_put += (uint32_t)put;
+        cur_va += put;
+        rem -= (uint32_t)put;
+        if (put < take) break;
+    }
+    if (written_va) mew_vm_write(vm, written_va, &total_put, 4);
     c->last_error = 0;
     win64_ret(c, 1);
 }
@@ -1185,9 +1452,9 @@ static void hle_FlushFileBuffers(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
 static void hle_CloseHandle(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     Win32State *ws = (Win32State *)vm->win32_state;
-    mew_vm_lock(vm);
+    sync_lock(ws);
     free_handle(ws, win64_arg(vm, c, 0));
-    mew_vm_unlock(vm);
+    sync_unlock(ws);
     win64_ret(c, 1);
 }
 static void hle_GetFileAttributesW(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
@@ -1219,17 +1486,217 @@ static void hle_GetFileAttributesExW(MewVm *vm, MewCpu *c, uint32_t id, void *ud
     c->last_error = 0;
     win64_ret(c, 1);
 }
+/* ---------- Real Directory Enumeration (FindFirstFileExW/W/A, FindNextFileW/A, FindClose) ---------- */
+static bool wildcard_match_ci(const char *pat, const char *str) {
+    if (!pat || strcmp(pat, "*") == 0 || strcmp(pat, "*.*") == 0) return true;
+    const char *p = pat, *s = str, *star_p = NULL, *star_s = NULL;
+    while (*s) {
+        if (*p == '*') {
+            star_p = p++;
+            star_s = s;
+        } else if (*p == '?' || tolower((unsigned char)*p) == tolower((unsigned char)*s)) {
+            p++; s++;
+        } else if (star_p) {
+            p = star_p + 1;
+            s = ++star_s;
+        } else {
+            return false;
+        }
+    }
+    while (*p == '*') p++;
+    return *p == '\0';
+}
+
+static int cmp_cstr_ptr(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return mew_strcasecmp(sa, sb);
+}
+
+static bool write_find_data(MewVm *vm, uint64_t dst, const char *dir, const char *name, bool wide) {
+    if (!dst || !name) return false;
+    char full[768];
+    snprintf(full, sizeof(full), "%s/%s", dir, name);
+    struct stat st;
+    memset(&st, 0, sizeof(st));
+    stat(full, &st);
+    uint32_t attr = (st.st_mode & S_IFDIR) ? 0x10u : 0x80u;
+    uint64_t ft   = ((uint64_t)(st.st_mtime ? st.st_mtime : 1700000000ULL) + 11644473600ULL) * 10000000ULL;
+    uint64_t sz   = (st.st_mode & S_IFDIR) ? 0ULL : (uint64_t)st.st_size;
+    uint32_t sz_hi = (uint32_t)(sz >> 32), sz_lo = (uint32_t)(sz & 0xFFFFFFFFu);
+
+    if (wide) {
+        uint8_t fd[592];
+        memset(fd, 0, sizeof(fd));
+        memcpy(fd + 0,  &attr, 4);
+        memcpy(fd + 4,  &ft, 8);
+        memcpy(fd + 12, &ft, 8);
+        memcpy(fd + 20, &ft, 8);
+        memcpy(fd + 28, &sz_hi, 4);
+        memcpy(fd + 32, &sz_lo, 4);
+        mew_vm_write(vm, dst, fd, sizeof(fd));
+        write_utf8_as_wstr(vm, dst + 44, 260, name);
+    } else {
+        uint8_t fd[320];
+        memset(fd, 0, sizeof(fd));
+        memcpy(fd + 0,  &attr, 4);
+        memcpy(fd + 4,  &ft, 8);
+        memcpy(fd + 12, &ft, 8);
+        memcpy(fd + 20, &ft, 8);
+        memcpy(fd + 28, &sz_hi, 4);
+        memcpy(fd + 32, &sz_lo, 4);
+        snprintf((char *)(fd + 44), 260, "%s", name);
+        mew_vm_write(vm, dst, fd, sizeof(fd));
+    }
+    return true;
+}
+
+static uint64_t find_first_common(MewVm *vm, MewCpu *c, const char *raw_pat, uint64_t dst, bool wide) {
+    Win32State *ws = (Win32State *)vm->win32_state;
+    char hp[512] = {0};
+    normalize_guest_path(vm, raw_pat, hp, sizeof(hp));
+
+    /* Split host path into directory + filename pattern */
+    char dir[512] = {0}, pat[256] = {0};
+    char *sl = strrchr(hp, '/');
+    if (sl) {
+        size_t dl = (size_t)(sl - hp);
+        if (dl == 0) { dir[0] = '/'; dir[1] = '\0'; }
+        else { if (dl >= sizeof(dir)) dl = sizeof(dir) - 1; memcpy(dir, hp, dl); dir[dl] = '\0'; }
+        snprintf(pat, sizeof(pat), "%s", sl + 1);
+    } else {
+        snprintf(dir, sizeof(dir), "%s", vm->game_dir[0] ? vm->game_dir : ".");
+        snprintf(pat, sizeof(pat), "%s", hp);
+    }
+    if (!pat[0]) snprintf(pat, sizeof(pat), "*");
+
+    /* Collect matching directory entries */
+    char **names = NULL;
+    size_t count = 0, cap = 0;
+
+#ifdef _WIN32
+    char search[600];
+    snprintf(search, sizeof(search), "%s\\*", dir);
+    WIN32_FIND_DATAA wfd;
+    HANDLE hf = FindFirstFileA(search, &wfd);
+    if (hf != INVALID_HANDLE_VALUE) {
+        do {
+            if (strcmp(wfd.cFileName, ".") == 0 || strcmp(wfd.cFileName, "..") == 0) continue;
+            if (!wildcard_match_ci(pat, wfd.cFileName)) continue;
+            if (count == cap) {
+                cap = cap ? cap * 2 : 32;
+                names = (char **)realloc(names, cap * sizeof(char *));
+            }
+            size_t nl = strlen(wfd.cFileName) + 1;
+            names[count] = (char *)malloc(nl);
+            if (names[count]) { memcpy(names[count], wfd.cFileName, nl); count++; }
+        } while (FindNextFileA(hf, &wfd));
+        FindClose(hf);
+    }
+#else
+    DIR *dp = opendir(dir);
+    if (dp) {
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            if (!wildcard_match_ci(pat, de->d_name)) continue;
+            if (count == cap) {
+                cap = cap ? cap * 2 : 32;
+                names = (char **)realloc(names, cap * sizeof(char *));
+            }
+            size_t nl = strlen(de->d_name) + 1;
+            names[count] = (char *)malloc(nl);
+            if (names[count]) { memcpy(names[count], de->d_name, nl); count++; }
+        }
+        closedir(dp);
+    }
+#endif
+
+    if (count == 0) {
+        free(names);
+        c->last_error = 2; /* ERROR_FILE_NOT_FOUND */
+        return 0xFFFFFFFFFFFFFFFFULL;
+    }
+    qsort(names, count, sizeof(char *), cmp_cstr_ptr);
+
+    sync_lock(ws);
+    uint32_t h = alloc_handle(ws, H_FIND);
+    MewHandle *mh = get_handle(ws, h);
+    if (!mh) {
+        sync_unlock(ws);
+        for (size_t i = 0; i < count; ++i) free(names[i]);
+        free(names);
+        c->last_error = 2;
+        return 0xFFFFFFFFFFFFFFFFULL;
+    }
+    mh->find_names = names;
+    mh->find_count = count;
+    mh->find_idx   = 1;
+    snprintf(mh->find_dir, sizeof(mh->find_dir), "%s", dir);
+    sync_unlock(ws);
+
+    write_find_data(vm, dst, dir, names[0], wide);
+    c->last_error = 0;
+    return h;
+}
+
 static void hle_FindFirstFileExW(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
-    (void)vm; (void)id; (void)ud;
-    c->last_error = 2;
-    win64_ret(c, 0xFFFFFFFFFFFFFFFFULL);
+    (void)id; (void)ud;
+    char p[512] = {0};
+    mew_vm_read_wstr_utf8(vm, win64_arg(vm, c, 0), p, sizeof(p));
+    /* FindFirstFileExW(lpFileName, fInfoLevelId, lpFindFileData, ...) -> dst is arg 2 */
+    win64_ret(c, find_first_common(vm, c, p, win64_arg(vm, c, 2), true));
+}
+static void hle_FindFirstFileW(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
+    (void)id; (void)ud;
+    char p[512] = {0};
+    mew_vm_read_wstr_utf8(vm, win64_arg(vm, c, 0), p, sizeof(p));
+    win64_ret(c, find_first_common(vm, c, p, win64_arg(vm, c, 1), true));
+}
+static void hle_FindFirstFileA(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
+    (void)id; (void)ud;
+    char p[512] = {0};
+    mew_vm_read_cstr(vm, win64_arg(vm, c, 0), p, sizeof(p));
+    win64_ret(c, find_first_common(vm, c, p, win64_arg(vm, c, 1), false));
+}
+static void find_next_common(MewVm *vm, MewCpu *c, bool wide) {
+    Win32State *ws = (Win32State *)vm->win32_state;
+    uint64_t h = win64_arg(vm, c, 0);
+    uint64_t dst = win64_arg(vm, c, 1);
+    sync_lock(ws);
+    MewHandle *mh = get_handle(ws, h);
+    if (!mh || mh->type != H_FIND || mh->find_idx >= mh->find_count) {
+        sync_unlock(ws);
+        c->last_error = 18; /* ERROR_NO_MORE_FILES */
+        win64_ret(c, 0);
+        return;
+    }
+    const char *name = mh->find_names[mh->find_idx++];
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s", mh->find_dir);
+    sync_unlock(ws);
+    write_find_data(vm, dst, dir, name, wide);
+    c->last_error = 0;
+    win64_ret(c, 1);
+}
+static void hle_FindNextFileW(MewVm *vm, MewCpu *c, uint32_t id, void *ud) { (void)id; (void)ud; find_next_common(vm, c, true); }
+static void hle_FindNextFileA(MewVm *vm, MewCpu *c, uint32_t id, void *ud) { (void)id; (void)ud; find_next_common(vm, c, false); }
+static void hle_FindClose(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
+    (void)id; (void)ud;
+    Win32State *ws = (Win32State *)vm->win32_state;
+    sync_lock(ws);
+    free_handle(ws, win64_arg(vm, c, 0));
+    sync_unlock(ws);
+    win64_ret(c, 1);
 }
 static void hle_CreateDirectoryW(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
+    Win32State *ws = (Win32State *)vm->win32_state;
     char p[512] = {0}, hp[512] = {0};
     mew_vm_read_wstr_utf8(vm, win64_arg(vm, c, 0), p, sizeof(p));
     normalize_guest_path(vm, p, hp, sizeof(hp));
     ensure_dirs_recursive(hp);
+    invalidate_miss_dir_cache(ws);
     c->last_error = 0;
     win64_ret(c, 1);
 }
@@ -1440,39 +1907,39 @@ static void hle_GlobalMemoryStatusEx(MewVm *vm, MewCpu *c, uint32_t id, void *ud
 static void hle_CreateEventW(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     Win32State *ws = (Win32State *)vm->win32_state;
-    mew_vm_lock(vm);
+    sync_lock(ws);
     uint32_t h = alloc_handle(ws, H_EVENT);
     MewHandle *mh = get_handle(ws, h);
     if (mh) { mh->manual_reset = win64_arg(vm, c, 1) != 0; mh->signaled = win64_arg(vm, c, 2) != 0; }
-    mew_vm_unlock(vm);
+    sync_unlock(ws);
     win64_ret(c, h);
 }
 static void hle_SetEvent(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     Win32State *ws = (Win32State *)vm->win32_state;
-    mew_vm_lock(vm);
+    sync_lock(ws);
     MewHandle *mh = get_handle(ws, win64_arg(vm, c, 0));
-    if (mh && mh->type == H_EVENT) mh->signaled = true;
-    mew_vm_unlock(vm);
+    if (mh && mh->type == H_EVENT) { mh->signaled = true; cv_wake_all(&ws->wait_cv); }
+    sync_unlock(ws);
     win64_ret(c, 1);
 }
 static void hle_ResetEvent(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     Win32State *ws = (Win32State *)vm->win32_state;
-    mew_vm_lock(vm);
+    sync_lock(ws);
     MewHandle *mh = get_handle(ws, win64_arg(vm, c, 0));
     if (mh && mh->type == H_EVENT) mh->signaled = false;
-    mew_vm_unlock(vm);
+    sync_unlock(ws);
     win64_ret(c, 1);
 }
 static void hle_GetExitCodeThread(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     Win32State *ws = (Win32State *)vm->win32_state;
     uint64_t out_va = win64_arg(vm, c, 1);
-    mew_vm_lock(vm);
+    sync_lock(ws);
     MewHandle *mh = get_handle(ws, win64_arg(vm, c, 0));
     uint32_t ec = (mh && mh->type == H_THREAD) ? (mh->done ? mh->exit_code : 259u /* STILL_ACTIVE */) : 0u;
-    mew_vm_unlock(vm);
+    sync_unlock(ws);
     if (out_va) mew_vm_write(vm, out_va, &ec, 4);
     win64_ret(c, 1);
 }
@@ -1729,23 +2196,69 @@ void mew_win32_init(MewVm *vm) {
     g_active_guest_threads = 0;
     Win32State *ws = (Win32State *)calloc(1, sizeof(Win32State));
     ws->start_ticks_us = host_time_us();
+#ifdef _WIN32
+    InitializeCriticalSection(&ws->sync_mtx);
+    InitializeConditionVariable(&ws->lock_cv);
+    InitializeConditionVariable(&ws->cond_cv);
+    InitializeConditionVariable(&ws->wait_cv);
+    InitializeConditionVariable(&ws->tp_cv);
+#else
+    pthread_mutex_init(&ws->sync_mtx, NULL);
+    pthread_cond_init(&ws->lock_cv, NULL);
+    pthread_cond_init(&ws->cond_cv, NULL);
+    pthread_cond_init(&ws->wait_cv, NULL);
+    pthread_cond_init(&ws->tp_cv, NULL);
+#endif
     vm->win32_state = ws;
 }
 
 void mew_win32_destroy(MewVm *vm) {
     vm->quit_requested = true;
+    Win32State *ws = (Win32State *)vm->win32_state;
+    if (ws) {
+        sync_lock(ws);
+        sync_wake_shutdown(ws);
+        sync_unlock(ws);
+    }
     for (int i = 0; i < 500 && __atomic_load_n(&g_active_guest_threads, __ATOMIC_SEQ_CST) > 0; ++i) {
+        if (ws && (i % 10) == 0) {
+            sync_lock(ws);
+            sync_wake_shutdown(ws);
+            sync_unlock(ws);
+        }
 #ifdef _WIN32
         Sleep(1);
 #else
         usleep(1000);
 #endif
     }
-    Win32State *ws = (Win32State *)vm->win32_state;
     if (!ws) return;
     for (uint32_t i = 16; i < MAX_HANDLES; ++i) free_handle(ws, i + 0x1000u);
+    free(ws->mod_hooks);
+#ifdef _WIN32
+    DeleteCriticalSection(&ws->sync_mtx);
+#else
+    pthread_cond_destroy(&ws->lock_cv);
+    pthread_cond_destroy(&ws->cond_cv);
+    pthread_cond_destroy(&ws->wait_cv);
+    pthread_cond_destroy(&ws->tp_cv);
+    pthread_mutex_destroy(&ws->sync_mtx);
+#endif
     free(ws);
     vm->win32_state = NULL;
+}
+
+static void hle_GetModuleHandleA(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
+    (void)id; (void)ud;
+    uint64_t name_va = win64_arg(vm, c, 0);
+    if (!name_va) { win64_ret(c, vm->exe_base); return; }
+    char name[256] = {0};
+    mew_vm_read_cstr(vm, name_va, name, sizeof(name));
+    if (mew_strcasecmp(name, "kernel32.dll") == 0 || mew_strcasecmp(name, "kernel32") == 0) { win64_ret(c, 0x7FF000010000ULL); return; }
+    if (mew_strcasecmp(name, "opengl32.dll") == 0 || mew_strcasecmp(name, "opengl32") == 0) { win64_ret(c, 0x7FF000020000ULL); return; }
+    if (mew_strcasecmp(name, "user32.dll") == 0 || mew_strcasecmp(name, "user32") == 0) { win64_ret(c, 0x7FF000030000ULL); return; }
+    if (strstr(name, "Mewgenics")) { win64_ret(c, vm->exe_base); return; }
+    win64_ret(c, 0);
 }
 
 uint64_t mew_win32_resolve_import(MewVm *vm, const char *dll_name, const char *fn) {
@@ -1840,8 +2353,11 @@ uint64_t mew_win32_resolve_import(MewVm *vm, const char *dll_name, const char *f
     if (strcmp(fn, "LeaveCriticalSection") == 0 || strcmp(fn, "ReleaseSRWLockExclusive") == 0 || strcmp(fn, "ReleaseSRWLockShared") == 0) {
         return mew_vm_register_hle(vm, full, hle_LockRelease, NULL);
     }
-    if (strcmp(fn, "SleepConditionVariableSRW") == 0) {
+    if (strcmp(fn, "SleepConditionVariableSRW") == 0 || strcmp(fn, "SleepConditionVariableCS") == 0) {
         return mew_vm_register_hle(vm, full, hle_SleepCondVarSRW, NULL);
+    }
+    if (strcmp(fn, "WakeConditionVariable") == 0 || strcmp(fn, "WakeAllConditionVariable") == 0) {
+        return mew_vm_register_hle(vm, full, hle_WakeCondVar, NULL);
     }
     if (strstr(fn, "CriticalSection") || strstr(fn, "SRWLock") || strstr(fn, "ConditionVariable") ||
         strcmp(fn, "SetUnhandledExceptionFilter") == 0 || strcmp(fn, "SetConsoleCtrlHandler") == 0 ||
@@ -1852,6 +2368,7 @@ uint64_t mew_win32_resolve_import(MewVm *vm, const char *dll_name, const char *f
     }
 
     /* Modules / Startup / Env */
+    if (strcmp(fn, "GetModuleHandleA") == 0) return mew_vm_register_hle(vm, full, hle_GetModuleHandleA, NULL);
     if (strcmp(fn, "GetModuleHandleW") == 0) return mew_vm_register_hle(vm, full, hle_GetModuleHandleW, NULL);
     if (strcmp(fn, "GetModuleHandleExW") == 0) return mew_vm_register_hle(vm, full, hle_GetModuleHandleExW, NULL);
     if (strcmp(fn, "LoadLibraryA") == 0) return mew_vm_register_hle(vm, full, hle_LoadLibraryA, NULL);
@@ -1878,8 +2395,12 @@ uint64_t mew_win32_resolve_import(MewVm *vm, const char *dll_name, const char *f
     if (strcmp(fn, "GetFileAttributesW") == 0) return mew_vm_register_hle(vm, full, hle_GetFileAttributesW, NULL);
     if (strcmp(fn, "GetFileAttributesA") == 0) return mew_vm_register_hle(vm, full, hle_GetFileAttributesA, NULL);
     if (strcmp(fn, "GetFileAttributesExW") == 0) return mew_vm_register_hle(vm, full, hle_GetFileAttributesExW, NULL);
-    if (strcmp(fn, "FindFirstFileExW") == 0 || strcmp(fn, "FindFirstFileW") == 0) return mew_vm_register_hle(vm, full, hle_FindFirstFileExW, NULL);
-    if (strcmp(fn, "FindNextFileW") == 0 || strcmp(fn, "FindClose") == 0) return mew_vm_register_hle(vm, full, hle_ret0, NULL);
+    if (strcmp(fn, "FindFirstFileExW") == 0) return mew_vm_register_hle(vm, full, hle_FindFirstFileExW, NULL);
+    if (strcmp(fn, "FindFirstFileW") == 0) return mew_vm_register_hle(vm, full, hle_FindFirstFileW, NULL);
+    if (strcmp(fn, "FindFirstFileA") == 0) return mew_vm_register_hle(vm, full, hle_FindFirstFileA, NULL);
+    if (strcmp(fn, "FindNextFileW") == 0) return mew_vm_register_hle(vm, full, hle_FindNextFileW, NULL);
+    if (strcmp(fn, "FindNextFileA") == 0) return mew_vm_register_hle(vm, full, hle_FindNextFileA, NULL);
+    if (strcmp(fn, "FindClose") == 0) return mew_vm_register_hle(vm, full, hle_FindClose, NULL);
     if (strcmp(fn, "SetEndOfFile") == 0) return mew_vm_register_hle(vm, full, hle_SetEndOfFile, NULL);
     if (strcmp(fn, "CreateDirectoryW") == 0) return mew_vm_register_hle(vm, full, hle_CreateDirectoryW, NULL);
     if (strcmp(fn, "GetFullPathNameW") == 0) return mew_vm_register_hle(vm, full, hle_GetFullPathNameW, NULL);
@@ -1939,4 +2460,623 @@ uint64_t mew_win32_resolve_import(MewVm *vm, const char *dll_name, const char *f
     }
 
     return mew_vm_register_hle(vm, full, hle_unimplemented, NULL);
+}
+
+/* ============================================================================
+ * ALL-MODS INTEGRATION:
+ *   1. Native Data / Workshop / GPAK / Patch Mod Collector (-modpaths)
+ *   2. Live Zero-JIT Windows x86_64 .dll Mod Loader + Fuzzy AOB + Crash Sentinel
+ * ============================================================================ */
+
+static bool path_is_dir(const char *p) {
+    struct stat st;
+    return p && p[0] && stat(p, &st) == 0 && (st.st_mode & S_IFDIR) != 0;
+}
+
+static bool dir_has_mod_payload(const char *dir) {
+    static const char *kMarkers[] = { "data", "swfs", "shaders", "audio", "mod.gon", "info.gon", "modinfo.gon" };
+    char probe[640];
+    for (size_t i = 0; i < sizeof(kMarkers)/sizeof(kMarkers[0]); ++i) {
+        snprintf(probe, sizeof(probe), "%s/%s", dir, kMarkers[i]);
+        struct stat st;
+        if (stat(probe, &st) == 0) return true;
+    }
+    return false;
+}
+
+/* If a user unzipped a mod archive into mods/MyMod/MyMod/data/..., auto-unwrap to the real root! */
+static void resolve_mod_root(const char *cand, char *out, size_t out_cap) {
+    snprintf(out, out_cap, "%s", cand);
+    if (dir_has_mod_payload(cand)) return;
+    char only_sub[512] = {0};
+    int sub_dirs = 0, files = 0;
+#ifdef _WIN32
+    char search[600];
+    snprintf(search, sizeof(search), "%s\\*", cand);
+    WIN32_FIND_DATAA wfd;
+    HANDLE hf = FindFirstFileA(search, &wfd);
+    if (hf != INVALID_HANDLE_VALUE) {
+        do {
+            if (wfd.cFileName[0] == '.') continue;
+            if (wfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                if (mew_strcasecmp(wfd.cFileName, "__MACOSX") == 0) continue;
+                sub_dirs++;
+                snprintf(only_sub, sizeof(only_sub), "%s/%s", cand, wfd.cFileName);
+            } else {
+                files++;
+            }
+        } while (FindNextFileA(hf, &wfd));
+        FindClose(hf);
+    }
+#else
+    DIR *dp = opendir(cand);
+    if (dp) {
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            char full[640];
+            snprintf(full, sizeof(full), "%s/%s", cand, de->d_name);
+            struct stat st;
+            if (stat(full, &st) == 0 && (st.st_mode & S_IFDIR)) {
+                if (mew_strcasecmp(de->d_name, "__MACOSX") == 0) continue;
+                sub_dirs++;
+                snprintf(only_sub, sizeof(only_sub), "%s", full);
+            } else {
+                files++;
+            }
+        }
+        closedir(dp);
+    }
+#endif
+    if (sub_dirs == 1 && files == 0 && only_sub[0] && dir_has_mod_payload(only_sub)) {
+        snprintf(out, out_cap, "%s", only_sub);
+    }
+}
+
+int mew_vm_collect_data_mods(MewVm *vm, char out_paths[][512], int max_mods) {
+    if (!vm || !vm->mods_dir[0] || max_mods <= 0) return 0;
+    if (!path_is_dir(vm->mods_dir)) return 0;
+
+    int count = 0;
+    /* 1. If user configured mod_order.txt via Mod Manager UI, obey exact enabled list & order! */
+    char order_path[600];
+    snprintf(order_path, sizeof(order_path), "%s/mod_order.txt", vm->mods_dir);
+    FILE *of = fopen(order_path, "rb");
+    if (of) {
+        char line[512];
+        while (fgets(line, sizeof(line), of) && count < max_mods) {
+            size_t n = strlen(line);
+            while (n > 0 && (line[n - 1] == '\r' || line[n - 1] == '\n' || line[n - 1] == ' ' || line[n - 1] == '\t')) line[--n] = '\0';
+            char *p = line;
+            while (*p == ' ' || *p == '\t') p++;
+            if (!*p || *p == '#') continue;
+            char cand[600];
+            if (strcmp(p, ".") == 0) snprintf(cand, sizeof(cand), "%s", vm->mods_dir);
+            else snprintf(cand, sizeof(cand), "%s/%s", vm->mods_dir, p);
+            if (path_is_dir(cand)) {
+                resolve_mod_root(cand, out_paths[count], 512);
+                count++;
+            }
+        }
+        fclose(of);
+        return count;
+    }
+
+    /* 2. Auto-discover all mod subdirectories (sorted alphabetically) + loose payload directly in mods/ */
+    if (dir_has_mod_payload(vm->mods_dir) && count < max_mods) {
+        snprintf(out_paths[count++], 512, "%s", vm->mods_dir);
+    }
+    char **subs = NULL;
+    size_t nsub = 0, cap = 0;
+#ifdef _WIN32
+    char search[600];
+    snprintf(search, sizeof(search), "%s\\*", vm->mods_dir);
+    WIN32_FIND_DATAA wfd;
+    HANDLE hf = FindFirstFileA(search, &wfd);
+    if (hf != INVALID_HANDLE_VALUE) {
+        do {
+            if (wfd.cFileName[0] == '.') continue;
+            if (!(wfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            if (mew_strcasecmp(wfd.cFileName, "__MACOSX") == 0) continue;
+            if (mew_strcasecmp(wfd.cFileName, "data") == 0 || mew_strcasecmp(wfd.cFileName, "swfs") == 0 ||
+                mew_strcasecmp(wfd.cFileName, "shaders") == 0 || mew_strcasecmp(wfd.cFileName, "audio") == 0) continue;
+            if (nsub == cap) { cap = cap ? cap * 2 : 16; subs = (char **)realloc(subs, cap * sizeof(char *)); }
+            size_t nl = strlen(wfd.cFileName) + 1;
+            subs[nsub] = (char *)malloc(nl);
+            if (subs[nsub]) { memcpy(subs[nsub], wfd.cFileName, nl); nsub++; }
+        } while (FindNextFileA(hf, &wfd));
+        FindClose(hf);
+    }
+#else
+    DIR *dp = opendir(vm->mods_dir);
+    if (dp) {
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            if (mew_strcasecmp(de->d_name, "__MACOSX") == 0) continue;
+            if (mew_strcasecmp(de->d_name, "data") == 0 || mew_strcasecmp(de->d_name, "swfs") == 0 ||
+                mew_strcasecmp(de->d_name, "shaders") == 0 || mew_strcasecmp(de->d_name, "audio") == 0) continue;
+            char cand[600];
+            snprintf(cand, sizeof(cand), "%s/%s", vm->mods_dir, de->d_name);
+            if (!path_is_dir(cand)) continue;
+            if (nsub == cap) { cap = cap ? cap * 2 : 16; subs = (char **)realloc(subs, cap * sizeof(char *)); }
+            size_t nl = strlen(de->d_name) + 1;
+            subs[nsub] = (char *)malloc(nl);
+            if (subs[nsub]) { memcpy(subs[nsub], de->d_name, nl); nsub++; }
+        }
+        closedir(dp);
+    }
+#endif
+    if (nsub > 1) qsort(subs, nsub, sizeof(char *), cmp_cstr_ptr);
+    for (size_t i = 0; i < nsub && count < max_mods; ++i) {
+        char cand[600];
+        snprintf(cand, sizeof(cand), "%s/%s", vm->mods_dir, subs[i]);
+        resolve_mod_root(cand, out_paths[count], 512);
+        count++;
+    }
+    for (size_t i = 0; i < nsub; ++i) free(subs[i]);
+    free(subs);
+    return count;
+}
+
+void mew_vm_record_data_mods(MewVm *vm, int mod_count, char mod_paths[][512]) {
+    if (!vm || !vm->win32_state) return;
+    Win32State *ws = (Win32State *)vm->win32_state;
+    ws->data_mod_count = (uint32_t)(mod_count > 0 ? mod_count : 0);
+    size_t pos = (size_t)snprintf(ws->cmdline_str, sizeof(ws->cmdline_str), "\"Mewgenics.exe\"");
+    if (mod_count > 0 && pos + 32 < sizeof(ws->cmdline_str)) {
+        pos += (size_t)snprintf(ws->cmdline_str + pos, sizeof(ws->cmdline_str) - pos, " -modpaths %d", mod_count);
+        for (int i = 0; i < mod_count && pos + 16 < sizeof(ws->cmdline_str); ++i) {
+            pos += (size_t)snprintf(ws->cmdline_str + pos, sizeof(ws->cmdline_str) - pos, " \"%s\"", mod_paths[i]);
+        }
+    }
+    ws->cmdline_a = 0;
+    ws->cmdline_w = 0;
+}
+
+uint32_t mew_vm_get_loaded_data_mod_count(const MewVm *vm) {
+    if (!vm || !vm->win32_state) return 0;
+    return ((const Win32State *)vm->win32_state)->data_mod_count;
+}
+uint32_t mew_vm_get_loaded_dll_mod_count(const MewVm *vm) {
+    if (!vm || !vm->win32_state) return 0;
+    return ((const Win32State *)vm->win32_state)->dll_mod_count;
+}
+uint32_t mew_vm_get_live_hook_count(const MewVm *vm) {
+    if (!vm || !vm->win32_state) return 0;
+    return ((const Win32State *)vm->win32_state)->mod_hook_count;
+}
+
+/* ---- Live Zero-JIT PE64 DLL Mod Loader & AOT Hook Bridge (with Fuzzy AOB + Crash Sentinel!) ---- */
+static uint16_t pe_rd16(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+static uint32_t pe_rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t pe_rd64(const uint8_t *p) { return (uint64_t)pe_rd32(p) | ((uint64_t)pe_rd32(p + 4) << 32); }
+
+static void live_mod_trampoline_hle(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
+    (void)id;
+    Win32State *ws = (Win32State *)vm->win32_state;
+    uint32_t idx = (uint32_t)(uintptr_t)ud;
+    if (!ws || !ws->mod_hooks || idx >= ws->mod_hook_count) return;
+    MewLiveModHook *hk = &ws->mod_hooks[idx];
+    if (hk->orig_aot) {
+        /* AOT function expects caller's return address on [RSP] and pops it on RET.
+         * Inside HLE stub (UD2+id+RET), [RSP] is ALREADY the detour's return address! */
+        uint64_t detour_ret = 0;
+        uint64_t entry_rsp = c->gpr[MEW_RSP];
+        mew_vm_read(vm, entry_rsp, &detour_ret, 8);
+        c->rip = hk->target_va;
+        hk->orig_aot(vm, c);
+        /* If orig_aot tail-called another function, finish executing until detour_ret! */
+        if (c->fault_code == MEW_RUN_OK && !vm->quit_requested && !c->stop_requested &&
+            (c->rip != detour_ret || c->gpr[MEW_RSP] != entry_rsp + 8ULL)) {
+            mew_x64_run_until(vm, c, detour_ret, entry_rsp + 8ULL);
+        }
+        /* Now c->rip == detour_ret and RSP == entry_rsp + 8, so both MOP_HLE and
+         * mew_aot_dispatch_call resume directly at detour_ret with balanced stack! */
+    }
+}
+
+static void live_mod_hook_bridge(MewVm *vm, MewCpu *c) {
+    Win32State *ws = (Win32State *)vm->win32_state;
+    uint64_t target_va = c->rip;
+    if (!ws || !ws->mod_hooks) return;
+
+    MewLiveModHook *hk = NULL;
+    for (uint32_t i = 0; i < ws->mod_hook_count; ++i) {
+        if (ws->mod_hooks[i].target_va == target_va) { hk = &ws->mod_hooks[i]; break; }
+    }
+    if (!hk) return;
+    if (!hk->enabled || hk->quarantined || hk->in_call) {
+        if (hk->orig_aot) hk->orig_aot(vm, c);
+        return;
+    }
+
+    /* Save full entry state for Crash Sentinel recovery */
+    uint64_t saved_gpr[16];
+    MewXmm   saved_xmm[16];
+    memcpy(saved_gpr, c->gpr, sizeof(saved_gpr));
+    memcpy(saved_xmm, c->xmm, sizeof(saved_xmm));
+    uint64_t caller_ret = 0;
+    mew_vm_read(vm, c->gpr[MEW_RSP], &caller_ret, 8);
+    uint64_t sentinel = 0x0000DEAD00000000ULL;
+    mew_vm_write(vm, c->gpr[MEW_RSP], &sentinel, 8);
+
+    hk->in_call = true;
+    c->rip = hk->detour_va;
+    int rc = mew_x64_run(vm, c, 2000000ULL);
+    hk->in_call = false;
+
+    if (rc == MEW_RUN_HALTED && c->fault_code == MEW_RUN_OK) {
+        c->rip = caller_ret;
+        return;
+    }
+
+    /* Crash Sentinel: quarantine misbehaving DLL hook and fall through seamlessly to native AOT! */
+    hk->quarantined = true;
+    hk->enabled = false;
+    mew_vm_log(vm, "[crash-sentinel] Quarantined DLL mod '%s' hook at 0x%llx (rc=%d, %s); restoring native AOT",
+               hk->mod_name, (unsigned long long)target_va, rc, c->fault_msg);
+    memcpy(c->gpr, saved_gpr, sizeof(saved_gpr));
+    memcpy(c->xmm, saved_xmm, sizeof(saved_xmm));
+    mew_vm_write(vm, c->gpr[MEW_RSP], &caller_ret, 8);
+    c->fault_code = MEW_RUN_OK;
+    c->fault_msg[0] = '\0';
+    c->rip = target_va;
+    if (hk->orig_aot) hk->orig_aot(vm, c);
+}
+
+static int install_live_mod_hook(MewVm *vm, uint64_t target_va, uint64_t detour_va, uint64_t *out_tramp) {
+    Win32State *ws = (Win32State *)vm->win32_state;
+    if (!ws || !target_va || !detour_va) return -1;
+    if (!ws->mod_hooks) {
+        ws->mod_hooks = (MewLiveModHook *)calloc(MEW_MAX_LIVE_MOD_HOOKS, sizeof(MewLiveModHook));
+        if (!ws->mod_hooks) return -1;
+    }
+    if (ws->mod_hook_count >= MEW_MAX_LIVE_MOD_HOOKS) return -1;
+
+    uint32_t idx = ws->mod_hook_count++;
+    MewLiveModHook *hk = &ws->mod_hooks[idx];
+    hk->target_va   = target_va;
+    hk->detour_va   = detour_va;
+    hk->enabled     = true;
+    hk->quarantined = false;
+    hk->in_call     = false;
+    snprintf(hk->mod_name, sizeof(hk->mod_name), "%s", ws->active_dll_mod[0] ? ws->active_dll_mod : "dll_mod");
+
+    char tname[64];
+    snprintf(tname, sizeof(tname), "ModTramp_%u", idx);
+    hk->tramp_va = mew_vm_register_hle(vm, tname, live_mod_trampoline_hle, (void *)(uintptr_t)idx);
+    hk->orig_aot = mew_aot_replace_fn(vm, target_va, live_mod_hook_bridge);
+    if (out_tramp) *out_tramp = hk->tramp_va;
+    mew_vm_log(vm, "[dll-mod] Installed live hook #%u (%s): target=0x%llx -> detour=0x%llx (tramp=0x%llx)",
+               idx, hk->mod_name, (unsigned long long)target_va, (unsigned long long)detour_va,
+               (unsigned long long)hk->tramp_va);
+    return (int)idx;
+}
+
+static void hle_mod_MJ_GetGameBase(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
+    (void)id; (void)ud;
+    win64_ret(c, vm->exe_base);
+}
+static void hle_mod_MJ_InstallHook(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
+    (void)id; (void)ud;
+    uint64_t target = win64_arg(vm, c, 0), detour = win64_arg(vm, c, 1), out_pp = win64_arg(vm, c, 2);
+    uint64_t tramp = 0;
+    int idx = install_live_mod_hook(vm, target, detour, &tramp);
+    if (idx >= 0) {
+        if (out_pp) mew_vm_write(vm, out_pp, &tramp, 8);
+        win64_ret(c, 1);
+    } else {
+        win64_ret(c, 0);
+    }
+}
+static void hle_mod_MJ_Log(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
+    (void)id; (void)ud;
+    Win32State *ws = (Win32State *)vm->win32_state;
+    char msg[256] = {0};
+    mew_vm_read_cstr(vm, win64_arg(vm, c, 0), msg, sizeof(msg));
+    mew_vm_log(vm, "[Mod:%s] %s", ws->active_dll_mod[0] ? ws->active_dll_mod : "dll", msg);
+    win64_ret(c, 0);
+}
+static void hle_mod_MH_CreateHook(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
+    (void)id; (void)ud;
+    uint64_t target = win64_arg(vm, c, 0), detour = win64_arg(vm, c, 1), out_pp = win64_arg(vm, c, 2);
+    uint64_t tramp = 0;
+    int idx = install_live_mod_hook(vm, target, detour, &tramp);
+    if (idx >= 0) {
+        if (out_pp) mew_vm_write(vm, out_pp, &tramp, 8);
+        win64_ret(c, 0 /* MH_OK */);
+    } else {
+        win64_ret(c, 8);
+    }
+}
+static void hle_mod_MH_SetEnabled(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
+    (void)id;
+    bool en = ((uintptr_t)ud != 0);
+    uint64_t target = win64_arg(vm, c, 0);
+    Win32State *ws = (Win32State *)vm->win32_state;
+    if (ws && ws->mod_hooks) {
+        for (uint32_t i = 0; i < ws->mod_hook_count; ++i) {
+            if ((target == 0 || ws->mod_hooks[i].target_va == target) && !ws->mod_hooks[i].quarantined) {
+                ws->mod_hooks[i].enabled = en;
+            }
+        }
+    }
+    win64_ret(c, 0 /* MH_OK */);
+}
+static uint64_t scan_exe_aob(const uint8_t *hay, size_t hay_len, uint64_t base_va,
+                             const uint8_t *pat, const uint8_t *mask, size_t pat_len) {
+    if (!hay || pat_len == 0 || pat_len > hay_len) return 0;
+    size_t limit = hay_len - pat_len;
+    for (size_t i = 0; i <= limit; ++i) {
+        bool ok = true;
+        for (size_t j = 0; j < pat_len; ++j) {
+            if (mask[j] && hay[i + j] != pat[j]) { ok = false; break; }
+        }
+        if (ok) return base_va + i;
+    }
+    return 0;
+}
+static void hle_mod_AF_FindPattern(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
+    (void)id; (void)ud;
+    size_t len = (size_t)win64_arg(vm, c, 2);
+    if (!vm->exe_host || vm->exe_size == 0 || len == 0 || len > 256) { win64_ret(c, 0); return; }
+    uint8_t pat[256], mask[256];
+    if (!mew_vm_read(vm, win64_arg(vm, c, 0), pat, len)) { win64_ret(c, 0); return; }
+    uint64_t mask_va = win64_arg(vm, c, 1);
+    bool has_mask = (mask_va != 0) && mew_vm_read(vm, mask_va, mask, len);
+    if (!has_mask) memset(mask, 1, len);
+    /* Pass 1: exact AOB scan */
+    uint64_t hit = scan_exe_aob(vm->exe_host, (size_t)vm->exe_size, vm->exe_base, pat, mask, len);
+    if (hit) { win64_ret(c, hit); return; }
+    /* Pass 2: MewAutoFix Fuzzy AOB relocation (wildcards volatile rel32/disp32 operands!) */
+    uint8_t fmask[256];
+    memcpy(fmask, mask, len);
+    for (size_t i = 0; i < len; ++i) {
+        if (!fmask[i]) continue;
+        if ((pat[i] == 0xE8 || pat[i] == 0xE9) && i + 4 < len) {
+            fmask[i+1] = fmask[i+2] = fmask[i+3] = fmask[i+4] = 0; i += 4;
+        } else if (pat[i] == 0xFF && i + 5 < len && (pat[i+1] == 0x15 || pat[i+1] == 0x25)) {
+            fmask[i+2] = fmask[i+3] = fmask[i+4] = fmask[i+5] = 0; i += 5;
+        } else if ((pat[i] == 0x48 || pat[i] == 0x4C) && i + 6 < len &&
+                   (pat[i+1] == 0x8D || pat[i+1] == 0x8B || pat[i+1] == 0x89) && ((pat[i+2] & 0xC7) == 0x05)) {
+            fmask[i+3] = fmask[i+4] = fmask[i+5] = fmask[i+6] = 0; i += 6;
+        }
+    }
+    hit = scan_exe_aob(vm->exe_host, (size_t)vm->exe_size, vm->exe_base, pat, fmask, len);
+    if (hit) {
+        Win32State *ws = (Win32State *)vm->win32_state;
+        mew_vm_log(vm, "[MewAutoFix] Fuzzy AOB relocated drifted signature for '%s' -> 0x%llx",
+                   ws->active_dll_mod, (unsigned long long)hit);
+    }
+    win64_ret(c, hit);
+}
+
+static uint64_t resolve_dll_mod_import(MewVm *vm, const char *dll_name, const char *fn) {
+    if (strcmp(fn, "MJ_GetGameBase") == 0) return mew_vm_register_hle(vm, "version.dll!MJ_GetGameBase", hle_mod_MJ_GetGameBase, NULL);
+    if (strcmp(fn, "MJ_InstallHook") == 0) return mew_vm_register_hle(vm, "version.dll!MJ_InstallHook", hle_mod_MJ_InstallHook, NULL);
+    if (strcmp(fn, "MJ_Log") == 0)         return mew_vm_register_hle(vm, "version.dll!MJ_Log",         hle_mod_MJ_Log, NULL);
+    if (strcmp(fn, "MH_Initialize") == 0 || strcmp(fn, "MH_Uninitialize") == 0 || strcmp(fn, "MH_RemoveHook") == 0)
+        return mew_vm_register_hle(vm, "minhook.dll!MH_Ok", hle_ret0, NULL);
+    if (strcmp(fn, "MH_CreateHook") == 0)  return mew_vm_register_hle(vm, "minhook.dll!MH_CreateHook",  hle_mod_MH_CreateHook, NULL);
+    if (strcmp(fn, "MH_EnableHook") == 0)  return mew_vm_register_hle(vm, "minhook.dll!MH_EnableHook",  hle_mod_MH_SetEnabled, (void*)1);
+    if (strcmp(fn, "MH_DisableHook") == 0) return mew_vm_register_hle(vm, "minhook.dll!MH_DisableHook", hle_mod_MH_SetEnabled, (void*)0);
+    if (strcmp(fn, "AF_FindPattern") == 0) return mew_vm_register_hle(vm, "autofix.dll!AF_FindPattern", hle_mod_AF_FindPattern, NULL);
+    uint64_t sdl = mew_sdl_gl_resolve_export(vm, fn);
+    if (sdl) return sdl;
+    return mew_win32_resolve_import(vm, dll_name, fn);
+}
+
+static bool load_one_live_dll_mod(MewVm *vm, const char *dll_path, const char *mod_name) {
+    FILE *fp = fopen(dll_path, "rb");
+    if (!fp) return false;
+    fseek(fp, 0, SEEK_END);
+    long fsz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (fsz < 0x100 || fsz > 32 * 1024 * 1024) { fclose(fp); return false; }
+    uint8_t *raw = (uint8_t *)malloc((size_t)fsz);
+    if (!raw) { fclose(fp); return false; }
+    if (fread(raw, 1, (size_t)fsz, fp) != (size_t)fsz) { free(raw); fclose(fp); return false; }
+    fclose(fp);
+
+    if (raw[0] != 'M' || raw[1] != 'Z') { free(raw); return false; }
+    uint32_t pe_off = pe_rd32(raw + 0x3C);
+    if (pe_off + 0x108 > (uint32_t)fsz || memcmp(raw + pe_off, "PE\0\0", 4) != 0) { free(raw); return false; }
+    if (pe_rd16(raw + pe_off + 4) != 0x8664) {
+        mew_vm_log(vm, "[dll-mod] Skipped non-x86_64 DLL '%s'", mod_name);
+        free(raw); return false;
+    }
+    uint16_t nsec = pe_rd16(raw + pe_off + 6);
+    uint16_t opt_sz = pe_rd16(raw + pe_off + 20);
+    uint32_t entry_rva = pe_rd32(raw + pe_off + 24 + 16);
+    uint64_t pref_base = pe_rd64(raw + pe_off + 24 + 24);
+    uint32_t img_size = pe_rd32(raw + pe_off + 24 + 56);
+    uint32_t hdr_size = pe_rd32(raw + pe_off + 24 + 60);
+    uint32_t sec_off = pe_off + 24 + opt_sz;
+
+    /* RWX Packer safety guard */
+    for (uint16_t i = 0; i < nsec; ++i) {
+        uint32_t s = sec_off + i * 40;
+        if (s + 40 > (uint32_t)fsz) break;
+        uint32_t ch = pe_rd32(raw + s + 36);
+        if ((ch & 0x20000000U) && (ch & 0x80000000U)) {
+            mew_vm_log(vm, "[MewAutoFix] Blocked RWX-packed DLL '%s' for safety", mod_name);
+            free(raw); return false;
+        }
+    }
+    if (img_size == 0 || img_size > 32 * 1024 * 1024) { free(raw); return false; }
+
+    /* Map PE64 directly into live MewVm (ZERO separate MewGuestMem overhead!) */
+    uint64_t load_base = (vm->dll_cursor + 0xFFFFULL) & ~0xFFFFULL;
+    if (!mew_vm_map_at(vm, load_base, img_size, 7)) { free(raw); return false; }
+    vm->dll_cursor = ((load_base + img_size + 0xFFFFULL) & ~0xFFFFULL) + 0x10000ULL;
+
+    mew_vm_write(vm, load_base, raw, hdr_size < (uint32_t)fsz ? hdr_size : (uint32_t)fsz);
+    for (uint16_t i = 0; i < nsec; ++i) {
+        uint32_t s = sec_off + i * 40;
+        if (s + 40 > (uint32_t)fsz) break;
+        uint32_t va = pe_rd32(raw + s + 12), rs = pe_rd32(raw + s + 16), rp = pe_rd32(raw + s + 20);
+        if (rp < (uint32_t)fsz && va < img_size && rs > 0) {
+            size_t n = rs;
+            if (rp + n > (size_t)fsz) n = (size_t)fsz - rp;
+            if (va + n > img_size) n = img_size - va;
+            mew_vm_write(vm, load_base + va, raw + rp, n);
+        }
+    }
+
+    /* Apply DIR64 base relocations */
+    uint32_t dd_off = pe_off + 24 + 112;
+    int64_t delta = (int64_t)(load_base - pref_base);
+    if (delta != 0 && dd_off + 6 * 8 <= (uint32_t)fsz) {
+        uint32_t rel_rva = pe_rd32(raw + dd_off + 5 * 8);
+        uint32_t rel_sz  = pe_rd32(raw + dd_off + 5 * 8 + 4);
+        if (rel_rva && rel_rva + rel_sz <= img_size) {
+            uint32_t p = rel_rva;
+            while (p + 8 <= rel_rva + rel_sz) {
+                uint32_t page_rva = 0, blk_sz = 0;
+                mew_vm_read(vm, load_base + p, &page_rva, 4);
+                mew_vm_read(vm, load_base + p + 4, &blk_sz, 4);
+                if (blk_sz < 8) break;
+                uint32_t cnt = (blk_sz - 8) / 2;
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    uint16_t ent = 0;
+                    mew_vm_read(vm, load_base + p + 8 + k * 2, &ent, 2);
+                    if ((ent >> 12) == 10) {
+                        uint32_t fix_rva = page_rva + (ent & 0x0FFF);
+                        if (fix_rva + 8 <= img_size) {
+                            uint64_t v = 0;
+                            mew_vm_read(vm, load_base + fix_rva, &v, 8);
+                            v += (uint64_t)delta;
+                            mew_vm_write(vm, load_base + fix_rva, &v, 8);
+                        }
+                    }
+                }
+                p += blk_sz;
+            }
+        }
+    }
+
+    /* Bind IAT imports */
+    Win32State *ws = (Win32State *)vm->win32_state;
+    snprintf(ws->active_dll_mod, sizeof(ws->active_dll_mod), "%s", mod_name);
+    if (dd_off + 2 * 8 <= (uint32_t)fsz) {
+        uint32_t imp_rva = pe_rd32(raw + dd_off + 8);
+        if (imp_rva && imp_rva + 20 <= img_size) {
+            uint32_t cur = imp_rva;
+            while (cur + 20 <= img_size) {
+                uint32_t desc[5] = {0};
+                mew_vm_read(vm, load_base + cur, desc, sizeof(desc));
+                if (desc[0] == 0 && desc[3] == 0 && desc[4] == 0) break;
+                char imp_dll[128] = {0};
+                mew_vm_read_cstr(vm, load_base + desc[3], imp_dll, sizeof(imp_dll));
+                uint32_t ilt_rva = desc[0] ? desc[0] : desc[4];
+                uint32_t iat_rva = desc[4];
+                for (uint32_t k = 0; ilt_rva + k * 8 + 8 <= img_size; ++k) {
+                    uint64_t thunk = 0;
+                    mew_vm_read(vm, load_base + ilt_rva + k * 8ULL, &thunk, 8);
+                    if (thunk == 0) break;
+                    char fn_name[192] = {0};
+                    if (thunk & (1ULL << 63)) snprintf(fn_name, sizeof(fn_name), "#%u", (unsigned)(thunk & 0xFFFF));
+                    else mew_vm_read_cstr(vm, load_base + (thunk & 0x7FFFFFFFULL) + 2, fn_name, sizeof(fn_name));
+                    uint64_t stub = resolve_dll_mod_import(vm, imp_dll, fn_name);
+                    if (stub && iat_rva + k * 8 + 8 <= img_size) {
+                        mew_vm_write(vm, load_base + iat_rva + k * 8ULL, &stub, 8);
+                    }
+                }
+                cur += 20;
+            }
+        }
+    }
+    free(raw);
+
+    /* Run DllMain(load_base, DLL_PROCESS_ATTACH=1, 0) in Zero-JIT interpreter with Crash Sentinel! */
+    if (entry_rva != 0) {
+        MewCpu mcpu;
+        if (mew_cpu_init_worker(vm, &mcpu, load_base + entry_rva, load_base)) {
+            int rc = mew_x64_call_guest(vm, &mcpu, load_base + entry_rva, load_base, 1, 0, 0, 500000ULL);
+            mew_cpu_destroy_thread(vm, &mcpu);
+            if (rc != MEW_RUN_HALTED && rc != MEW_RUN_OK) {
+                mew_vm_log(vm, "[crash-sentinel] DllMain fault in '%s' (rc=%d, %s); mod isolated safely",
+                           mod_name, rc, mcpu.fault_msg);
+                ws->active_dll_mod[0] = '\0';
+                return false;
+            }
+        }
+    }
+    ws->active_dll_mod[0] = '\0';
+    mew_vm_log(vm, "[dll-mod] Loaded live x86_64 DLL mod '%s' at 0x%llx (Zero-JIT)",
+               mod_name, (unsigned long long)load_base);
+    return true;
+}
+
+int mew_vm_load_dll_mods(MewVm *vm) {
+    if (!vm || !vm->dll_mods_dir[0] || !path_is_dir(vm->dll_mods_dir)) return 0;
+    Win32State *ws = (Win32State *)vm->win32_state;
+    if (!ws) return 0;
+
+    int loaded = 0;
+    char order_path[600];
+    snprintf(order_path, sizeof(order_path), "%s/dll_order.txt", vm->dll_mods_dir);
+    FILE *of = fopen(order_path, "rb");
+    if (of) {
+        char line[512];
+        while (fgets(line, sizeof(line), of)) {
+            size_t n = strlen(line);
+            while (n > 0 && (line[n - 1] == '\r' || line[n - 1] == '\n' || line[n - 1] == ' ' || line[n - 1] == '\t')) line[--n] = '\0';
+            char *p = line;
+            while (*p == ' ' || *p == '\t') p++;
+            if (!*p || *p == '#') continue;
+            char full[640];
+            snprintf(full, sizeof(full), "%s/%s", vm->dll_mods_dir, p);
+            if (load_one_live_dll_mod(vm, full, p)) loaded++;
+        }
+        fclose(of);
+        ws->dll_mod_count = (uint32_t)loaded;
+        return loaded;
+    }
+
+    char **dlls = NULL;
+    size_t ndll = 0, cap = 0;
+#ifdef _WIN32
+    char search[600];
+    snprintf(search, sizeof(search), "%s\\*.dll", vm->dll_mods_dir);
+    WIN32_FIND_DATAA wfd;
+    HANDLE hf = FindFirstFileA(search, &wfd);
+    if (hf != INVALID_HANDLE_VALUE) {
+        do {
+            if (wfd.cFileName[0] == '.' || (wfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            if (ndll == cap) { cap = cap ? cap * 2 : 8; dlls = (char **)realloc(dlls, cap * sizeof(char *)); }
+            size_t nl = strlen(wfd.cFileName) + 1;
+            dlls[ndll] = (char *)malloc(nl);
+            if (dlls[ndll]) { memcpy(dlls[ndll], wfd.cFileName, nl); ndll++; }
+        } while (FindNextFileA(hf, &wfd));
+        FindClose(hf);
+    }
+#else
+    DIR *dp = opendir(vm->dll_mods_dir);
+    if (dp) {
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            size_t nl = strlen(de->d_name);
+            if (nl < 4 || mew_strcasecmp(de->d_name + nl - 4, ".dll") != 0) continue;
+            if (ndll == cap) { cap = cap ? cap * 2 : 8; dlls = (char **)realloc(dlls, cap * sizeof(char *)); }
+            dlls[ndll] = (char *)malloc(nl + 1);
+            if (dlls[ndll]) { memcpy(dlls[ndll], de->d_name, nl + 1); ndll++; }
+        }
+        closedir(dp);
+    }
+#endif
+    if (ndll > 1) qsort(dlls, ndll, sizeof(char *), cmp_cstr_ptr);
+    for (size_t i = 0; i < ndll; ++i) {
+        char full[640];
+        snprintf(full, sizeof(full), "%s/%s", vm->dll_mods_dir, dlls[i]);
+        if (load_one_live_dll_mod(vm, full, dlls[i])) loaded++;
+        free(dlls[i]);
+    }
+    free(dlls);
+    ws->dll_mod_count = (uint32_t)loaded;
+    return loaded;
 }

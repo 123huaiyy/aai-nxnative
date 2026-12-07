@@ -5,6 +5,7 @@
  * Lazily caches decoded MewDecInsn per executed 64 KB code page for high throughput.
  */
 #include "mew_x64_ops.h"
+#include "mew_host_ext.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -409,7 +410,8 @@ static inline const MewDecInsn *fetch_decode(MewVm *vm, MewCpu *c, uint64_t rip)
             if (!dp) {
                 dp = (MewDecPage *)calloc(1, sizeof(MewDecPage));
                 if (dp) {
-                    dp->slots = (MewDecInsn *)calloc(MEW_VM_PAGE_SIZE, sizeof(MewDecInsn));
+                    /* Allocate 128-entry pointer table for 512-byte micro-blocks (1 KB vs 1.5 MB!) */
+                    dp->slots = (MewDecInsn *)calloc(MEW_DEC_BLK_COUNT, sizeof(MewDecInsn *));
                     __atomic_store_n(&dt->dec[l2], dp, __ATOMIC_RELEASE);
                 }
             }
@@ -418,7 +420,20 @@ static inline const MewDecInsn *fetch_decode(MewVm *vm, MewCpu *c, uint64_t rip)
         if (!dp || !dp->slots) return NULL;
     }
     size_t off = (size_t)(rip & MEW_VM_PAGE_MASK);
-    MewDecInsn *slot = &dp->slots[off];
+    MewDecInsn **blks = (MewDecInsn **)(void *)dp->slots;
+    size_t bi = off >> MEW_DEC_BLK_SHIFT;
+    MewDecInsn *blk = __atomic_load_n(&blks[bi], __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!blk, 0)) {
+        mew_vm_lock(vm);
+        blk = blks[bi];
+        if (!blk) {
+            blk = (MewDecInsn *)calloc(MEW_DEC_BLK_SIZE, sizeof(MewDecInsn));
+            if (blk) __atomic_store_n(&blks[bi], blk, __ATOMIC_RELEASE);
+        }
+        mew_vm_unlock(vm);
+        if (!blk) return NULL;
+    }
+    MewDecInsn *slot = &blk[off & MEW_DEC_BLK_MASK];
     if (__builtin_expect(__atomic_load_n(&slot->len, __ATOMIC_ACQUIRE) != 0, 1)) return slot;
 
     uint8_t bytes[16];
@@ -2106,6 +2121,36 @@ bool mew_aot_xchg_mem(MewVm *vm, MewCpu *c, uint64_t ea, uint8_t reg, uint8_t sz
 }
 
 bool mew_aot_cmpxchg_mem(MewVm *vm, MewCpu *c, uint64_t ea, uint8_t reg, uint8_t sz, bool locked) {
+    /* Lock-free native atomic fast path for aligned in-page LOCK CMPXCHG (zero global vm->lock stalls!) */
+    uint8_t *pg = mew_vm_get_page(vm, ea >> MEW_VM_PAGE_SHIFT);
+    size_t off = (size_t)(ea & MEW_VM_PAGE_MASK);
+    if (__builtin_expect(pg != NULL && off + sz <= MEW_VM_PAGE_SIZE && (off & (sz - 1u)) == 0, 1)) {
+        uint8_t *hp = pg + off;
+        uint64_t acc = read_gpr(c, MEW_RAX, sz);
+        uint64_t nv  = read_gpr(c, reg, sz);
+        uint64_t old = acc;
+        bool eq = false;
+        if (sz == 1) {
+            uint8_t exp = (uint8_t)acc;
+            eq = __atomic_compare_exchange_n((uint8_t *)hp, &exp, (uint8_t)nv, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            old = exp;
+        } else if (sz == 2) {
+            uint16_t exp = (uint16_t)acc;
+            eq = __atomic_compare_exchange_n((uint16_t *)hp, &exp, (uint16_t)nv, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            old = exp;
+        } else if (sz == 4) {
+            uint32_t exp = (uint32_t)acc;
+            eq = __atomic_compare_exchange_n((uint32_t *)hp, &exp, (uint32_t)nv, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            old = exp;
+        } else {
+            uint64_t exp = acc;
+            eq = __atomic_compare_exchange_n((uint64_t *)hp, &exp, nv, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            old = exp;
+        }
+        (void)alu_sub(c, acc, old, 0, sz);
+        if (!eq) write_gpr(c, MEW_RAX, sz, old);
+        return true;
+    }
     if (locked) mew_vm_lock(vm);
     uint64_t a = 0;
     bool ok = g_read(vm, ea, &a, sz);
@@ -2153,6 +2198,21 @@ bool mew_aot_cmpxchg16b(MewVm *vm, MewCpu *c, uint64_t ea, uint8_t sz, bool lock
 }
 
 bool mew_aot_xadd_mem(MewVm *vm, MewCpu *c, uint64_t ea, uint8_t reg, uint8_t sz, bool locked) {
+    /* Lock-free native atomic fast path for aligned in-page LOCK XADD (shared_ptr refcounts!) */
+    uint8_t *pg = mew_vm_get_page(vm, ea >> MEW_VM_PAGE_SHIFT);
+    size_t off = (size_t)(ea & MEW_VM_PAGE_MASK);
+    if (__builtin_expect(pg != NULL && off + sz <= MEW_VM_PAGE_SIZE && (off & (sz - 1u)) == 0, 1)) {
+        uint8_t *hp = pg + off;
+        uint64_t b = read_gpr(c, reg, sz);
+        uint64_t a = 0;
+        if (sz == 1)      a = __atomic_fetch_add((uint8_t *)hp, (uint8_t)b, __ATOMIC_SEQ_CST);
+        else if (sz == 2) a = __atomic_fetch_add((uint16_t *)hp, (uint16_t)b, __ATOMIC_SEQ_CST);
+        else if (sz == 4) a = __atomic_fetch_add((uint32_t *)hp, (uint32_t)b, __ATOMIC_SEQ_CST);
+        else              a = __atomic_fetch_add((uint64_t *)hp, b, __ATOMIC_SEQ_CST);
+        (void)alu_add(c, a, b, 0, sz);
+        write_gpr(c, reg, sz, a);
+        return true;
+    }
     if (locked) mew_vm_lock(vm);
     uint64_t a = 0;
     bool ok = g_read(vm, ea, &a, sz);

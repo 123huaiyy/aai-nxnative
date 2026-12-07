@@ -8,6 +8,7 @@
  *    live #version 150 -> #version 300 es shader transpiler (MewAutoFix)
  */
 #include "mew_vm.h"
+#include "mew_host_ext.h"
 #include "mew_recomp_runtime.h"
 
 #include <stdint.h>
@@ -117,21 +118,32 @@ typedef struct {
     int64_t  map_off[4];
     int64_t  map_len[4];
     uint32_t map_tgt[4];
+    uint32_t map_access[4];
     bool     map_flushed[4];
-    /* Reusable host scratch buffer for GL uniform/buffer uploads (ZERO per-call malloc/free!) */
+    /* Track buffer sizes & usage for zero-stall GLES3 buffer orphaning */
+    int64_t  buf_size[4096];
+    uint32_t buf_usage[4096];
+    /* Reusable host scratch buffer for GL uniform/buffer uploads (auto-trimmed after >1MB spikes!) */
     uint8_t *scratch;
     size_t   scratch_cap;
     /* Track VAO vertex attrib descriptors for exact ES 3.0 glDrawElementsBaseVertex! */
     MewVaoState vaos[64];
     uint32_t    bound_vao;
     uint32_t    bound_array_vbo;
+    uint32_t    bound_elem_vbo;
+    uint32_t    bound_program;
+    uint32_t    bound_fbo;
     /* Track active texture unit + bound 2D textures & pixel store for zero-stall lazy TBO uploads */
     uint32_t active_tex_unit;
     uint32_t bound_tex2d[32];
     int32_t  unpack_row_len;
-    /* iOS GLES 3.0 GL_TEXTURE_BUFFER -> GL_TEXTURE_2D (1024xN GL_R32F) lazy dirty-row shadow emulation */
+    /* iOS GLES 3.0 GL_TEXTURE_BUFFER -> 3-ring GL_TEXTURE_2D (1024xN GL_R32F) zero-stall shadow */
     uint32_t bound_tbo_buf;
     uint32_t bound_tbo_tex;
+    uint32_t tbo_ring_tex[3];
+    int      tbo_ring_rows[3];
+    int      tbo_ring_idx;
+    bool     tbo_used_by_draw;
     uint8_t *tbo_shadow_data;
     size_t   tbo_shadow_len;
     size_t   tbo_shadow_cap;
@@ -145,6 +157,14 @@ typedef struct {
     bool     gl_created;
     uint64_t audio_start_ns;
 } SdlGlState;
+
+/* Auto-trim temporary huge upload scratch (> 1 MB) back to 256 KB to keep iOS dirty RAM minimal! */
+static inline void gl_scratch_trim(SdlGlState *st) {
+    if (st && st->scratch_cap > (1u << 20)) {
+        uint8_t *nb = (uint8_t *)realloc(st->scratch, 262144u);
+        if (nb) { st->scratch = nb; st->scratch_cap = 262144u; }
+    }
+}
 
 /* Zero-copy single-page fast path + reusable scratch buffer for guest -> GL uploads */
 static const void *gl_guest_read_fast(MewVm *vm, SdlGlState *st, uint64_t va, size_t len) {
@@ -264,11 +284,34 @@ static void hle_sdl_stub_log(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
 static void hle_SDL_RunApp(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     uint64_t main_fn = w64_arg(vm, c, 2);
+
+    /* Discover all enabled Data/Workshop/GPAK mods in mods_dir and wire native -modpaths! */
+    char (*mod_paths)[512] = (char (*)[512])calloc(MEW_MAX_ACTIVE_MODS, 512);
+    int nmods = mod_paths ? mew_vm_collect_data_mods(vm, mod_paths, MEW_MAX_ACTIVE_MODS) : 0;
+    mew_vm_record_data_mods(vm, nmods, mod_paths);
+
+    int argc = (nmods > 0) ? (3 + nmods) : 1;
+    uint64_t argv = mew_vm_heap_alloc(vm, (uint64_t)(argc + 1) * 8ULL, true);
     uint64_t arg0 = mew_vm_alloc_cstr(vm, "Mewgenics.exe");
-    uint64_t argv = mew_vm_heap_alloc(vm, 16, true);
     mew_vm_write(vm, argv, &arg0, 8);
-    mew_vm_log(vm, "[sdl] SDL_RunApp -> calling SDL_main at 0x%llx", (unsigned long long)main_fn);
-    mew_x64_call_guest(vm, c, main_fn, 1, argv, 0, 0, 0);
+    if (nmods > 0) {
+        char nbuf[32];
+        snprintf(nbuf, sizeof(nbuf), "%d", nmods);
+        uint64_t a1 = mew_vm_alloc_cstr(vm, "-modpaths");
+        uint64_t a2 = mew_vm_alloc_cstr(vm, nbuf);
+        mew_vm_write(vm, argv + 8,  &a1, 8);
+        mew_vm_write(vm, argv + 16, &a2, 8);
+        for (int i = 0; i < nmods; ++i) {
+            uint64_t ap = mew_vm_alloc_cstr(vm, mod_paths[i]);
+            mew_vm_write(vm, argv + (uint64_t)(3 + i) * 8ULL, &ap, 8);
+            mew_vm_log(vm, "[mods] Native -modpaths[%d]: %s", i, mod_paths[i]);
+        }
+        mew_vm_log(vm, "[mods] Mounted %d data/workshop mod(s) via native -modpaths", nmods);
+    }
+    free(mod_paths);
+
+    mew_vm_log(vm, "[sdl] SDL_RunApp -> calling SDL_main(argc=%d) at 0x%llx", argc, (unsigned long long)main_fn);
+    mew_x64_call_guest(vm, c, main_fn, (uint64_t)argc, argv, 0, 0, 0);
     w64_ret(c, c->gpr[MEW_RAX]);
 }
 
@@ -324,13 +367,16 @@ static void hle_SDL_GL_CreateContext(MewVm *vm, MewCpu *c, uint32_t id, void *ud
 
 static void hle_SDL_GL_SwapWindow(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
+    if (st) st->tbo_used_by_draw = false;
     vm->frame_count++;
     if (vm->host.swap_buffers) vm->host.swap_buffers(vm->host.host_ctx);
-    if (vm->frame_count <= 5 || (vm->frame_count % 60) == 0) {
-        mew_vm_log(vm, "[sdl] Frame #%llu swapped (draw_calls=%llu, insns=%llu, aot=%llu)",
+    if (vm->frame_count <= 5 || (vm->frame_count % 300) == 0) {
+        mew_vm_log(vm, "[sdl] Frame #%llu swapped (draws=%llu, aot=%llu/%llu, ram=%u MB)",
                    (unsigned long long)vm->frame_count, (unsigned long long)vm->draw_call_count,
+                   (unsigned long long)c->aot_insn_count,
                    (unsigned long long)(c->insn_count + c->aot_insn_count),
-                   (unsigned long long)c->aot_insn_count);
+                   mew_vm_get_ram_mb(vm));
     }
     w64_ret(c, 1);
 }
@@ -351,6 +397,11 @@ static void hle_SDL_PumpEvents(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
 static void hle_SDL_PollEvent(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     if (vm->host.pump_events) vm->host.pump_events(vm->host.host_ctx, vm);
+    /* Lock-free empty fast path: avoids vm->lock contention on 99% of frames! */
+    if (__atomic_load_n(&vm->event_head, __ATOMIC_ACQUIRE) == __atomic_load_n(&vm->event_tail, __ATOMIC_ACQUIRE)) {
+        w64_ret(c, 0);
+        return;
+    }
     uint64_t ev_va = w64_arg(vm, c, 0);
     mew_vm_lock(vm);
     if (vm->event_head == vm->event_tail) {
@@ -359,7 +410,7 @@ static void hle_SDL_PollEvent(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
         return;
     }
     MewSdlEvent ev = vm->event_q[vm->event_head];
-    vm->event_head = (vm->event_head + 1u) % MEW_SDL_EVENT_QUEUE_CAP;
+    __atomic_store_n(&vm->event_head, (vm->event_head + 1u) % MEW_SDL_EVENT_QUEUE_CAP, __ATOMIC_RELEASE);
     mew_vm_unlock(vm);
     if (ev_va) mew_vm_write(vm, ev_va, ev.raw, sizeof(ev.raw));
     w64_ret(c, 1);
@@ -379,8 +430,9 @@ static void hle_SDL_DelayPrecise(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
 #ifdef _WIN32
     if (us >= 1000u) Sleep(us / 1000u);
 #elif defined(MEW_USE_GLES3)
-    /* On iOS, presentRenderbuffer: already syncs to CoreAnimation vsync; avoid usleep timer coalescing oversleep! */
-    if (us >= 2500u) usleep(us - 1000u);
+    /* On iOS, CADisplayLink paces ios_swap_buffers_cb cleanly to exact VBlank (60Hz/30Hz);
+     * skipping usleep here eliminates double-sleeping and CoreAnimation beat jitter! */
+    (void)us;
 #else
     if (us > 0) usleep(us);
 #endif
@@ -777,6 +829,23 @@ static void hle_glDeleteTextures(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     if (n <= 0 || !src) return;
     uint32_t *ids = (uint32_t *)malloc((size_t)n * 4u);
     mew_vm_read(vm, src, ids, (size_t)n * 4u);
+#if defined(MEW_USE_GLES3)
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
+    if (st) {
+        for (int32_t i = 0; i < n; ++i) {
+            uint32_t tid = ids[i];
+            if (!tid) continue;
+            for (uint32_t u = 0; u < 32u; ++u) {
+                if (st->bound_tex2d[u] == tid) st->bound_tex2d[u] = 0;
+            }
+            if (st->tbo_alloc_tex == tid) {
+                if (st->tbo_ring_tex[1]) glDeleteTextures(2, &st->tbo_ring_tex[1]);
+                st->tbo_ring_tex[0] = st->tbo_ring_tex[1] = st->tbo_ring_tex[2] = 0;
+                st->tbo_alloc_tex = 0;
+            }
+        }
+    }
+#endif
 #if defined(_WIN32) || defined(MEW_USE_GLES3)
     glDeleteTextures(n, ids);
 #endif
@@ -787,14 +856,18 @@ static void hle_glBindTexture(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     uint32_t tgt = (uint32_t)w64_arg(vm,c,0), tex = (uint32_t)w64_arg(vm,c,1);
     SdlGlState *st = (SdlGlState *)vm->gl_state;
 #if defined(MEW_USE_GLES3)
+    uint32_t u = st->active_tex_unit & 31u;
     if (tgt == 0x8C2Au /* GL_TEXTURE_BUFFER */) {
         st->bound_tbo_tex = tex;
-        st->bound_tex2d[st->active_tex_unit & 31u] = tex;
-        glBindTexture(GL_TEXTURE_2D, tex);
+        uint32_t actual = (tex && st->tbo_ring_tex[0] && tex == st->tbo_alloc_tex)
+                        ? st->tbo_ring_tex[st->tbo_ring_idx] : tex;
+        st->bound_tex2d[u] = actual;
+        glBindTexture(GL_TEXTURE_2D, actual);
         return;
     }
     if (tgt == GL_TEXTURE_2D) {
-        st->bound_tex2d[st->active_tex_unit & 31u] = tex;
+        if (st->bound_tex2d[u] == tex) return;
+        st->bound_tex2d[u] = tex;
     }
 #else
     (void)st;
@@ -836,20 +909,20 @@ static void hle_glTexImage2D(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     else if (ifmt == 0x1903 /* GL_RED */ || ifmt == 1) ifmt = GL_R8;
     else if (ifmt == 0x1902 /* GL_DEPTH_COMPONENT */) ifmt = 0x81A6 /* GL_DEPTH_COMPONENT24 */;
 #endif
-    uint8_t *tmp = NULL;
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
+    const void *tmp = NULL;
     if (pix_va && w > 0 && h > 0) {
         size_t bpp = (fmt == 0x1903 /* RED */ || fmt == 0x1906 /* ALPHA */) ? 1 :
                      (fmt == 0x8227 /* RG */ ? 2 : (fmt == 0x1907 /* RGB */ ? 3 : 4));
         if (typ == 0x1406 /* FLOAT */) bpp *= 4;
         else if (typ == 0x140B /* HALF_FLOAT */ || typ == 0x1403 /* UNSIGNED_SHORT */) bpp *= 2;
         size_t sz = (size_t)w * (size_t)h * bpp;
-        tmp = (uint8_t *)malloc(sz);
-        if (tmp) mew_vm_read(vm, pix_va, tmp, sz);
+        tmp = gl_guest_read_fast(vm, st, pix_va, sz);
     }
 #if defined(_WIN32) || defined(MEW_USE_GLES3)
     glTexImage2D(tgt, (GLint)lvl, ifmt, w, h, brd, fmt, typ, tmp);
 #endif
-    free(tmp);
+    gl_scratch_trim(st);
 }
 static void hle_glCopyTexSubImage2D(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
@@ -910,23 +983,44 @@ static void es3_flush_tbo_if_dirty(SdlGlState *st) {
     int rows = (int)((nfloats + 1023u) / 1024u);
     if (rows < 1) rows = 1;
 
-    uint32_t unit = st->active_tex_unit & 31u;
-    uint32_t prev_tex = st->bound_tex2d[unit];
-    if (prev_tex != st->bound_tbo_tex) {
-        glBindTexture(GL_TEXTURE_2D, st->bound_tbo_tex);
-    }
-    if (st->unpack_row_len != 0) {
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    /* Lazily initialize 3-texture TBO ring (slot 0 = game's own tex ID, slots 1..2 = shadow ring)
+     * so mid-frame TBO updates rotate to a fresh texture and NEVER stall Apple's Metal-backed GLES3! */
+    if (st->tbo_alloc_tex != st->bound_tbo_tex) {
+        if (st->tbo_ring_tex[1]) glDeleteTextures(2, &st->tbo_ring_tex[1]);
+        st->tbo_ring_tex[0] = st->bound_tbo_tex;
+        glGenTextures(2, &st->tbo_ring_tex[1]);
+        st->tbo_ring_rows[0] = st->tbo_ring_rows[1] = st->tbo_ring_rows[2] = 0;
+        st->tbo_ring_idx = 0;
+        st->tbo_alloc_tex = st->bound_tbo_tex;
+        st->tbo_needs_realloc = true;
     }
 
-    if (st->tbo_needs_realloc || st->tbo_alloc_tex != st->bound_tbo_tex || st->tbo_alloc_rows != rows) {
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, 1024, rows, 0, GL_RED, GL_FLOAT, st->tbo_shadow_data);
-        st->tbo_alloc_tex = st->bound_tbo_tex;
-        st->tbo_alloc_rows = rows;
+    uint32_t old_active_tex = st->tbo_ring_tex[st->tbo_ring_idx];
+    bool rotated = false;
+    if (st->tbo_used_by_draw && st->tbo_ring_tex[1] && st->tbo_ring_tex[2]) {
+        st->tbo_ring_idx = (st->tbo_ring_idx + 1) % 3;
+        rotated = true;
+    }
+    uint32_t dst_tex = st->tbo_ring_tex[st->tbo_ring_idx];
+    int *dst_rows = &st->tbo_ring_rows[st->tbo_ring_idx];
+
+    uint32_t unit = st->active_tex_unit & 31u;
+    uint32_t prev_tex = st->bound_tex2d[unit];
+    if (st->unpack_row_len != 0) glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+
+    if (prev_tex != dst_tex) glBindTexture(GL_TEXTURE_2D, dst_tex);
+    if (st->tbo_needs_realloc || *dst_rows != rows || rotated) {
+        if (*dst_rows != rows) {
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, 1024, rows, 0, GL_RED, GL_FLOAT, st->tbo_shadow_data);
+            *dst_rows = rows;
+        } else {
+            /* Full shadow upload into freshly rotated idle ring texture -> ZERO GPU wait! */
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1024, rows, GL_RED, GL_FLOAT, st->tbo_shadow_data);
+        }
         st->tbo_needs_realloc = false;
     } else if (st->tbo_dirty_hi > st->tbo_dirty_lo) {
         int row0 = (int)(st->tbo_dirty_lo / 4096u);
@@ -939,12 +1033,25 @@ static void es3_flush_tbo_if_dirty(SdlGlState *st) {
         }
     }
 
-    if (st->unpack_row_len != 0) {
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, st->unpack_row_len);
-    }
-    if (prev_tex != st->bound_tbo_tex) {
+    if (st->unpack_row_len != 0) glPixelStorei(GL_UNPACK_ROW_LENGTH, st->unpack_row_len);
+
+    /* If we rotated to a new ring texture, rebind every texture unit that had the old TBO texture! */
+    if (rotated && old_active_tex != dst_tex) {
+        for (uint32_t u = 0; u < 16u; ++u) {
+            if (st->bound_tex2d[u] == old_active_tex) {
+                if (u != unit) glActiveTexture(GL_TEXTURE0 + u);
+                glBindTexture(GL_TEXTURE_2D, dst_tex);
+                st->bound_tex2d[u] = dst_tex;
+                if (u != unit) glActiveTexture(GL_TEXTURE0 + unit);
+            }
+        }
+        if (st->bound_tex2d[unit] != dst_tex) {
+            glBindTexture(GL_TEXTURE_2D, st->bound_tex2d[unit]);
+        }
+    } else if (prev_tex != dst_tex) {
         glBindTexture(GL_TEXTURE_2D, prev_tex);
     }
+
     st->tbo_dirty = false;
     st->tbo_dirty_lo = ~(size_t)0;
     st->tbo_dirty_hi = 0;
@@ -1200,6 +1307,9 @@ static void hle_glUseProgram(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     uint32_t prog = (uint32_t)w64_arg(vm,c,0);
 #if defined(MEW_USE_GLES3)
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
+    if (st->bound_program == prog) return;
+    st->bound_program = prog;
     glUseProgram((GLuint)prog);
 #elif defined(_WIN32)
     GL_PROC_TYPED(void, glUseProgram, (GLuint));
@@ -1209,12 +1319,17 @@ static void hle_glUseProgram(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
 }
 static void hle_glDeleteProgram(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
+    uint32_t prog = (uint32_t)w64_arg(vm,c,0);
 #if defined(MEW_USE_GLES3)
-    glDeleteProgram((GLuint)w64_arg(vm,c,0));
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
+    if (st && st->bound_program == prog) st->bound_program = 0;
+    glDeleteProgram((GLuint)prog);
 #elif defined(_WIN32)
     GL_PROC_TYPED(void, glDeleteProgram, (GLuint));
     pfn_glDeleteProgram fn = GET_WIN_GL(glDeleteProgram);
-    if (fn) fn((GLuint)w64_arg(vm,c,0));
+    if (fn) fn((GLuint)prog);
+#else
+    (void)prog;
 #endif
 }
 static void hle_glGetProgramiv(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
@@ -1433,6 +1548,7 @@ static void hle_glBindBuffer(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     SdlGlState *st = (SdlGlState *)vm->gl_state;
     uint32_t tgt = (uint32_t)w64_arg(vm,c,0), buf = (uint32_t)w64_arg(vm,c,1);
     if (tgt == 0x8892u /* GL_ARRAY_BUFFER */) st->bound_array_vbo = buf;
+    else if (tgt == 0x8893u /* GL_ELEMENT_ARRAY_BUFFER */) st->bound_elem_vbo = buf;
 #if defined(MEW_USE_GLES3)
     if (tgt == 0x8C2Au /* GL_TEXTURE_BUFFER */) {
         st->bound_tbo_buf = buf;
@@ -1448,6 +1564,11 @@ static void hle_glBufferData(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     SdlGlState *st = (SdlGlState *)vm->gl_state;
     uint32_t tgt=(uint32_t)w64_arg(vm,c,0), usage=(uint32_t)w64_arg(vm,c,3);
     int64_t sz=(int64_t)w64_arg(vm,c,1); uint64_t p=w64_arg(vm,c,2);
+    uint32_t bid = (tgt == 0x8892u) ? st->bound_array_vbo : ((tgt == 0x8893u) ? st->bound_elem_vbo : 0u);
+    if (bid > 0 && bid < 4096u && sz >= 0) {
+        st->buf_size[bid] = sz;
+        st->buf_usage[bid] = usage;
+    }
 #if defined(MEW_USE_GLES3)
     if (tgt == 0x8C2Au) {
         if (sz > 0) {
@@ -1473,9 +1594,11 @@ static void hle_glBufferData(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     }
     const void *tmp = (p && sz > 0) ? gl_guest_read_fast(vm, st, p, (size_t)sz) : NULL;
     glBufferData(tgt, (GLsizeiptr)sz, tmp, usage);
+    gl_scratch_trim(st);
 #elif defined(_WIN32)
     const void *tmp = (p && sz > 0) ? gl_guest_read_fast(vm, st, p, (size_t)sz) : NULL;
     GL_PROC_TYPED(void, glBufferData, (GLenum,GLsizeiptr,const void*,GLenum)); pfn_glBufferData fn=GET_WIN_GL(glBufferData); if(fn) fn(tgt,(GLsizeiptr)sz,tmp,usage);
+    gl_scratch_trim(st);
 #endif
 }
 static void hle_glBufferSubData(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
@@ -1518,6 +1641,12 @@ static void hle_glDeleteVertexArrays(MewVm *vm, MewCpu *c, uint32_t id, void *ud
     if (n<=0||!src) return;
     uint32_t *ids=(uint32_t*)malloc((size_t)n*4u); mew_vm_read(vm,src,ids,(size_t)n*4u);
 #if defined(MEW_USE_GLES3)
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
+    if (st) {
+        for (int32_t i = 0; i < n; ++i) {
+            if (ids[i] && st->bound_vao == ids[i]) st->bound_vao = 0;
+        }
+    }
     glDeleteVertexArrays(n, ids);
 #elif defined(_WIN32)
     GL_PROC_TYPED(void, glDeleteVertexArrays, (GLsizei,const GLuint*)); pfn_glDeleteVertexArrays fn=GET_WIN_GL(glDeleteVertexArrays); if(fn) fn(n,ids);
@@ -1527,11 +1656,16 @@ static void hle_glDeleteVertexArrays(MewVm *vm, MewCpu *c, uint32_t id, void *ud
 static void hle_glBindVertexArray(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     uint32_t vao = (uint32_t)w64_arg(vm,c,0);
-    ((SdlGlState *)vm->gl_state)->bound_vao = vao;
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
 #if defined(MEW_USE_GLES3)
+    if (st->bound_vao == vao) return;
+    st->bound_vao = vao;
     glBindVertexArray((GLuint)vao);
 #elif defined(_WIN32)
+    st->bound_vao = vao;
     GL_PROC_TYPED(void, glBindVertexArray, (GLuint)); pfn_glBindVertexArray fn=GET_WIN_GL(glBindVertexArray); if(fn) fn((GLuint)vao);
+#else
+    st->bound_vao = vao;
 #endif
 }
 static void hle_glEnableVertexAttribArray(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
@@ -1685,6 +1819,7 @@ static void hle_glDrawArrays(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     es3_flush_tbo_if_dirty(st);
     es3_apply_vao_bv(st, 0);
     glDrawArrays((GLenum)w64_arg(vm,c,0), (GLint)w64_arg(vm,c,1), (GLsizei)w64_arg(vm,c,2));
+    st->tbo_used_by_draw = true;
 #elif defined(_WIN32)
     glDrawArrays((GLenum)w64_arg(vm,c,0), (GLint)w64_arg(vm,c,1), (GLsizei)w64_arg(vm,c,2));
 #endif
@@ -1697,6 +1832,7 @@ static void hle_glDrawElements(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     es3_flush_tbo_if_dirty(st);
     es3_apply_vao_bv(st, 0);
     glDrawElements((GLenum)w64_arg(vm,c,0), (GLsizei)w64_arg(vm,c,1), (GLenum)w64_arg(vm,c,2), (const void*)(uintptr_t)w64_arg(vm,c,3));
+    st->tbo_used_by_draw = true;
 #elif defined(_WIN32)
     glDrawElements((GLenum)w64_arg(vm,c,0), (GLsizei)w64_arg(vm,c,1), (GLenum)w64_arg(vm,c,2), (const void*)(uintptr_t)w64_arg(vm,c,3));
 #endif
@@ -1709,6 +1845,7 @@ static void hle_glDrawArraysInstanced(MewVm *vm, MewCpu *c, uint32_t id, void *u
     es3_flush_tbo_if_dirty(st);
     es3_apply_vao_bv(st, 0);
     glDrawArraysInstanced((GLenum)w64_arg(vm,c,0),(GLint)w64_arg(vm,c,1),(GLsizei)w64_arg(vm,c,2),(GLsizei)w64_arg(vm,c,3));
+    st->tbo_used_by_draw = true;
 #elif defined(_WIN32)
     GL_PROC_TYPED(void, glDrawArraysInstanced, (GLenum,GLint,GLsizei,GLsizei));
     pfn_glDrawArraysInstanced fn=GET_WIN_GL(glDrawArraysInstanced);
@@ -1818,11 +1955,12 @@ static void hle_glTexImage3D(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     else if (ifmt == GL_RGB || ifmt == 3) ifmt = GL_RGB8;
     else if (ifmt == 0x1903 || ifmt == 1) ifmt = GL_R8;
 #endif
-    uint8_t *tmp = NULL;
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
+    const void *tmp = NULL;
     if (p && w>0 && h>0 && d>0) {
         size_t bpp = (fmt==0x1903||fmt==0x1906)?1:(fmt==0x1907?3:4);
         size_t sz = (size_t)w*(size_t)h*(size_t)d*bpp;
-        tmp = (uint8_t*)malloc(sz); if(tmp) mew_vm_read(vm,p,tmp,sz);
+        tmp = gl_guest_read_fast(vm, st, p, sz);
     }
 #if defined(MEW_USE_GLES3)
     glTexImage3D(tgt,(GLint)lvl,ifmt,w,h,d,brd,fmt,typ,tmp);
@@ -1830,7 +1968,7 @@ static void hle_glTexImage3D(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     GL_PROC_TYPED(void, glTexImage3D, (GLenum,GLint,GLint,GLsizei,GLsizei,GLsizei,GLint,GLenum,GLenum,const void*));
     pfn_glTexImage3D fn=GET_WIN_GL(glTexImage3D); if(fn) fn(tgt,(GLint)lvl,ifmt,w,h,d,brd,fmt,typ,tmp);
 #endif
-    free(tmp);
+    gl_scratch_trim(st);
 }
 static void hle_glTexSubImage3D(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
@@ -1842,17 +1980,17 @@ static void hle_glTexSubImage3D(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     if (!p || w<=0 || h<=0 || d<=0) return;
     size_t bpp = (fmt==0x1903||fmt==0x1906)?1:(fmt==0x1907?3:4);
     size_t sz = (size_t)w*(size_t)h*(size_t)d*bpp;
-    uint8_t *tmp = (uint8_t*)malloc(sz);
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
+    const void *tmp = gl_guest_read_fast(vm, st, p, sz);
     if (tmp) {
-        mew_vm_read(vm,p,tmp,sz);
 #if defined(MEW_USE_GLES3)
         glTexSubImage3D(tgt,(GLint)lvl,x,y,z,w,h,d,fmt,typ,tmp);
 #elif defined(_WIN32)
         GL_PROC_TYPED(void, glTexSubImage3D, (GLenum,GLint,GLint,GLint,GLint,GLsizei,GLsizei,GLsizei,GLenum,GLenum,const void*));
         pfn_glTexSubImage3D fn=GET_WIN_GL(glTexSubImage3D); if(fn) fn(tgt,(GLint)lvl,x,y,z,w,h,d,fmt,typ,tmp);
 #endif
-        free(tmp);
     }
+    gl_scratch_trim(st);
 }
 static void hle_glCompressedTexSubImage3D(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
@@ -1861,27 +1999,39 @@ static void hle_glCompressedTexSubImage3D(MewVm *vm, MewCpu *c, uint32_t id, voi
     int32_t w=(int32_t)w64_arg(vm,c,5), h=(int32_t)w64_arg(vm,c,6), d=(int32_t)w64_arg(vm,c,7);
     uint32_t fmt=(uint32_t)w64_arg(vm,c,8); int32_t img_sz=(int32_t)w64_arg(vm,c,9); uint64_t p=w64_arg(vm,c,10);
     if (!p || img_sz<=0) return;
-    uint8_t *tmp=(uint8_t*)malloc((size_t)img_sz);
+    SdlGlState *st = (SdlGlState *)vm->gl_state;
+    const void *tmp = gl_guest_read_fast(vm, st, p, (size_t)img_sz);
     if (tmp) {
-        mew_vm_read(vm,p,tmp,(size_t)img_sz);
 #if defined(MEW_USE_GLES3)
         glCompressedTexSubImage3D(tgt,(GLint)lvl,x,y,z,w,h,d,fmt,img_sz,tmp);
 #elif defined(_WIN32)
         GL_PROC_TYPED(void, glCompressedTexSubImage3D, (GLenum,GLint,GLint,GLint,GLint,GLsizei,GLsizei,GLsizei,GLenum,GLsizei,const void*));
         pfn_glCompressedTexSubImage3D fn=GET_WIN_GL(glCompressedTexSubImage3D); if(fn) fn(tgt,(GLint)lvl,x,y,z,w,h,d,fmt,img_sz,tmp);
 #endif
-        free(tmp);
     }
+    gl_scratch_trim(st);
 }
 static int map_slot_for_tgt(uint32_t tgt) {
     if (tgt == 0x8893u /* ELEMENT_ARRAY */) return 1;
     if (tgt == 0x8C2Au /* TEXTURE_BUFFER */) return 2;
     return 0;
 }
+#if defined(MEW_USE_GLES3)
+static inline void es3_maybe_orphan_buffer(SdlGlState *st, uint32_t tgt, int64_t off, uint32_t access) {
+    /* When guest invalidates buffer/range starting at 0, orphan with NULL to prevent Apple GPU sync stalls! */
+    if (off != 0 || !(access & 0x0Cu /* GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT */)) return;
+    uint32_t bid = (tgt == 0x8892u) ? st->bound_array_vbo : ((tgt == 0x8893u) ? st->bound_elem_vbo : 0u);
+    if (bid > 0 && bid < 4096u && st->buf_size[bid] > 0) {
+        glBufferData((GLenum)tgt, (GLsizeiptr)st->buf_size[bid], NULL,
+                     st->buf_usage[bid] ? (GLenum)st->buf_usage[bid] : GL_STREAM_DRAW);
+    }
+}
+#endif
 static void hle_glMapBufferRange(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
     (void)id; (void)ud;
     SdlGlState *st = (SdlGlState *)vm->gl_state;
     uint32_t tgt=(uint32_t)w64_arg(vm,c,0); int64_t off=(int64_t)w64_arg(vm,c,1), len=(int64_t)w64_arg(vm,c,2);
+    uint32_t access = (uint32_t)w64_arg(vm,c,3);
     int slot = map_slot_for_tgt(tgt);
     int64_t need = len > 0 ? len : 16;
     if (!st->map_va[slot] || need > st->map_cap[slot]) {
@@ -1891,6 +2041,7 @@ static void hle_glMapBufferRange(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
         st->map_cap[slot] = st->map_va[slot] ? alloc_sz : 0;
     }
     st->map_off[slot] = off; st->map_len[slot] = len; st->map_tgt[slot] = tgt;
+    st->map_access[slot] = access;
     st->map_flushed[slot] = false;
     w64_ret(c, st->map_va[slot]);
 }
@@ -1910,13 +2061,17 @@ static void hle_glFlushMappedBufferRange(MewVm *vm, MewCpu *c, uint32_t id, void
         }
         return;
     }
+    es3_maybe_orphan_buffer(st, tgt, st->map_off[slot] + off, st->map_access[slot]);
+    st->map_access[slot] = 0; /* Only orphan once per Map/Unmap cycle */
     const void *tmp = gl_guest_read_fast(vm, st, st->map_va[slot] + (uint64_t)off, (size_t)len);
     if (tmp) glBufferSubData(tgt, (GLintptr)(st->map_off[slot] + off), (GLsizeiptr)len, tmp);
+    gl_scratch_trim(st);
 #elif defined(_WIN32)
     const void *tmp = gl_guest_read_fast(vm, st, st->map_va[slot] + (uint64_t)off, (size_t)len);
     GL_PROC_TYPED(void, glBufferSubData, (GLenum,GLintptr,GLsizeiptr,const void*));
     pfn_glBufferSubData fn=GET_WIN_GL(glBufferSubData);
     if(fn && tmp) fn(tgt, (GLintptr)(st->map_off[slot] + off), (GLsizeiptr)len, tmp);
+    gl_scratch_trim(st);
 #endif
 }
 static void hle_glUnmapBuffer(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
@@ -1932,18 +2087,27 @@ static void hle_glUnmapBuffer(MewVm *vm, MewCpu *c, uint32_t id, void *ud) {
                 es3_mark_tbo_dirty(st, (size_t)st->map_off[slot], (size_t)(st->map_off[slot] + st->map_len[slot]));
             }
         } else {
+            es3_maybe_orphan_buffer(st, tgt, st->map_off[slot], st->map_access[slot]);
             const void *tmp = gl_guest_read_fast(vm, st, st->map_va[slot], (size_t)st->map_len[slot]);
             if (tmp) glBufferSubData(tgt, (GLintptr)st->map_off[slot], (GLsizeiptr)st->map_len[slot], tmp);
+            gl_scratch_trim(st);
         }
 #elif defined(_WIN32)
         const void *tmp = gl_guest_read_fast(vm, st, st->map_va[slot], (size_t)st->map_len[slot]);
         GL_PROC_TYPED(void, glBufferSubData, (GLenum,GLintptr,GLsizeiptr,const void*));
         pfn_glBufferSubData fn=GET_WIN_GL(glBufferSubData);
         if(fn && tmp) fn(tgt, (GLintptr)st->map_off[slot], (GLsizeiptr)st->map_len[slot], tmp);
+        gl_scratch_trim(st);
 #endif
     }
-    /* Keep st->map_va[slot] allocated for reuse — avoids per-frame heap_free & global TLB flushes! */
+    /* Keep <= 2 MB bounce buffers reused (zero per-frame alloc/TLB flush), release rare >2 MB spikes! */
+    if (st->map_va[slot] && st->map_cap[slot] > (2 << 20)) {
+        mew_vm_heap_free(vm, st->map_va[slot]);
+        st->map_va[slot] = 0;
+        st->map_cap[slot] = 0;
+    }
     st->map_len[slot] = 0;
+    st->map_access[slot] = 0;
     st->map_flushed[slot] = false;
     w64_ret(c, 1);
 }
@@ -1958,6 +2122,7 @@ static void hle_glDrawElementsBaseVertex(MewVm *vm, MewCpu *c, uint32_t id, void
     es3_flush_tbo_if_dirty(st);
     es3_apply_vao_bv(st, bv);
     glDrawElements((GLenum)mode,(GLsizei)cnt,(GLenum)typ,(const void*)(uintptr_t)idx);
+    st->tbo_used_by_draw = true;
 #elif defined(_WIN32)
     GL_PROC_TYPED(void, glDrawElementsBaseVertex, (GLenum,GLsizei,GLenum,const void*,GLint));
     pfn_glDrawElementsBaseVertex fn=GET_WIN_GL(glDrawElementsBaseVertex);
@@ -2000,6 +2165,7 @@ static void hle_glDrawElementsInstanced(MewVm *vm, MewCpu *c, uint32_t id, void 
     es3_flush_tbo_if_dirty(st);
     es3_apply_vao_bv(st, 0);
     glDrawElementsInstanced((GLenum)w64_arg(vm,c,0),(GLsizei)w64_arg(vm,c,1),(GLenum)w64_arg(vm,c,2),(const void*)(uintptr_t)w64_arg(vm,c,3),(GLsizei)w64_arg(vm,c,4));
+    st->tbo_used_by_draw = true;
 #elif defined(_WIN32)
     GL_PROC_TYPED(void, glDrawElementsInstanced, (GLenum,GLsizei,GLenum,const void*,GLsizei));
     pfn_glDrawElementsInstanced fn=GET_WIN_GL(glDrawElementsInstanced);

@@ -6,6 +6,7 @@
  * GPAK mounting, and frame rendering before packaging for iOS 16+ ARM64.
  */
 #include "mew_vm.h"
+#include "mew_host_ext.h"
 
 #ifdef MEW_WITH_AOT_LIB
 extern void mew_aot_register_all(MewVm *vm);
@@ -95,7 +96,10 @@ static void host_swap_buffers(void *ctx) {
         uint64_t frame_draws = wh->vm->draw_call_count - prev_draws;
         prev_draws = wh->vm->draw_call_count;
         /* Detect transition from 6-7 draw loader screen to full Title Screen (100+ draws)! */
-        if (frame_draws > 20) post_load_frames++;
+        if (frame_draws > 20) {
+            post_load_frames++;
+            if (post_load_frames == 1) mew_vm_trim_memory(wh->vm);
+        }
         /* Send a gentle click/Space at post_load_frames == 180 & 300 in case of intro splash screen */
         if (post_load_frames == 180 || post_load_frames == 300) {
             mew_sdl_push_key(wh->vm, 44, ' ', true);
@@ -160,19 +164,30 @@ static void host_swap_buffers(void *ctx) {
     if (wh->headless && wh->vm) {
         static uint64_t bench_start_ms = 0;
         static uint64_t bench_start_frames = 0;
+        static uint64_t last_f_ms = 0;
+        static uint64_t f_min = 999999, f_max = 0, f_spikes = 0;
         if (post_load_frames == 0) {
             Sleep(16); /* Pace loader loop at 60Hz so worker threads get full CPU cores! */
         } else if (post_load_frames >= 20) {
+            uint64_t now = GetTickCount64();
             if (bench_start_ms == 0) {
-                bench_start_ms = GetTickCount64();
+                bench_start_ms = now;
+                last_f_ms = now;
                 bench_start_frames = post_load_frames;
-            } else if (post_load_frames == bench_start_frames + 60) {
-                uint64_t dt_ms = GetTickCount64() - bench_start_ms;
-                double fps = dt_ms ? (60000.0 / (double)dt_ms) : 0.0;
-                printf("[bench] Live Title Screen 60 steady frames (post=%llu..%llu) in %llu ms = %.1f FPS (uncapped CPU+GL)!\n",
-                       (unsigned long long)bench_start_frames, (unsigned long long)post_load_frames,
-                       (unsigned long long)dt_ms, fps);
-                fflush(stdout);
+            } else {
+                uint64_t fdt = now - last_f_ms;
+                last_f_ms = now;
+                if (fdt < f_min) f_min = fdt;
+                if (fdt > f_max) f_max = fdt;
+                if (fdt > 25) f_spikes++;
+                if (post_load_frames == bench_start_frames + 60) {
+                    uint64_t dt_ms = now - bench_start_ms;
+                    double fps = dt_ms ? (60000.0 / (double)dt_ms) : 0.0;
+                    printf("[bench] Live Title Screen 60 steady frames (post=%llu..%llu) in %llu ms = %.1f FPS (min=%llums max=%llums >25ms=%llu)\n",
+                           (unsigned long long)bench_start_frames, (unsigned long long)post_load_frames,
+                           (unsigned long long)dt_ms, fps, (unsigned long long)f_min, (unsigned long long)f_max, (unsigned long long)f_spikes);
+                    fflush(stdout);
+                }
             }
         }
         if (post_load_frames >= 600 || wh->vm->frame_count >= 14000) wh->vm->quit_requested = true;
@@ -228,15 +243,21 @@ static DWORD WINAPI watchdog_thread(LPVOID arg) {
 int main(int argc, char **argv) {
     const char *exe = "Mewgenics.exe";
     const char *gdir = ".";
+    const char *mods_dir = NULL;
+    const char *dll_mods_dir = NULL;
     uint64_t max_insns = 50000000ULL;
     bool trace_hle = false;
     bool headless = true;
+    bool low_ram_settings = true;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--trace-hle") == 0) trace_hle = true;
         else if (strcmp(argv[i], "--visible") == 0) headless = false;
+        else if (strcmp(argv[i], "--desktop-settings") == 0) low_ram_settings = false;
         else if (strcmp(argv[i], "--max-insns") == 0 && i + 1 < argc) max_insns = strtoull(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--exe") == 0 && i + 1 < argc) exe = argv[++i];
         else if (strcmp(argv[i], "--gdir") == 0 && i + 1 < argc) gdir = argv[++i];
+        else if (strcmp(argv[i], "--mods") == 0 && i + 1 < argc) mods_dir = argv[++i];
+        else if (strcmp(argv[i], "--dll-mods") == 0 && i + 1 < argc) dll_mods_dir = argv[++i];
     }
 
     MewVm *vm = mew_vm_create();
@@ -244,11 +265,13 @@ int main(int argc, char **argv) {
     wh.vm = vm; wh.headless = headless; wh.w = 1280; wh.h = 720;
 
     snprintf(vm->game_dir, sizeof(vm->game_dir), "%s", gdir);
+    if (mods_dir && mods_dir[0]) snprintf(vm->mods_dir, sizeof(vm->mods_dir), "%s", mods_dir);
+    if (dll_mods_dir && dll_mods_dir[0]) snprintf(vm->dll_mods_dir, sizeof(vm->dll_mods_dir), "%s", dll_mods_dir);
     char tpath[384] = {0};
     GetTempPathA(sizeof(tpath), tpath);
     snprintf(vm->pref_dir, sizeof(vm->pref_dir), "%smew_recomp_pref", tpath);
     CreateDirectoryA(vm->pref_dir, NULL);
-    /* Pre-seed mobile-safe settings.txt (antialias 0 + texture_compression false) matching iOS! */
+    /* Pre-seed mobile-safe settings.txt matching iOS v0.3.2 ultra-low-RAM defaults! */
     {
         char udir[512], spath[560];
         snprintf(udir, sizeof(udir), "%s\\76561198000068606", vm->pref_dir);
@@ -256,7 +279,23 @@ int main(int argc, char **argv) {
         snprintf(spath, sizeof(spath), "%s\\settings.txt", udir);
         FILE *sf = fopen(spath, "wb");
         if (sf) {
-            fprintf(sf, "antialias 0\ncurrent_language zh-CN\nscreen_mode borderless\ntexture_atlas_size 2048\ntexture_compression false\nvsync true\n");
+            if (low_ram_settings) {
+                fprintf(sf,
+                        "antialias 0\n"
+                        "current_language zh-CN\n"
+                        "curve_resolution 1.5\n"
+                        "noise_and_grain off\n"
+                        "screen_mode borderless\n"
+                        "soundeffect_cache_size_mb 4\n"
+                        "texture_atlas_size 2048\n"
+                        "texture_compression false\n"
+                        "texture_scale_big 1.0\n"
+                        "texture_scale_small 1.0\n"
+                        "vignette_flicker off\n"
+                        "vsync true\n");
+            } else {
+                fprintf(sf, "antialias 0\ncurrent_language zh-CN\nscreen_mode borderless\ntexture_atlas_size 2048\ntexture_compression false\nvsync true\n");
+            }
             fclose(sf);
         }
     }
@@ -279,6 +318,12 @@ int main(int argc, char **argv) {
 #ifdef MEW_WITH_AOT_LIB
     mew_aot_register_all(vm);
 #endif
+    if (vm->dll_mods_dir[0]) {
+        uint32_t dll_n = mew_vm_load_dll_mods(vm);
+        printf("[runner] Live DLL mods loaded: %u (live hooks: %u)\n",
+               dll_n, mew_vm_get_live_hook_count(vm));
+        fflush(stdout);
+    }
 
     MewCpu cpu;
     mew_cpu_init_thread(vm, &cpu, vm->exe_entry, 0);
@@ -317,6 +362,12 @@ int main(int argc, char **argv) {
     }
     printf("\n");
 
+    printf("[runner] Active Mods: data=%u dll=%u live_hooks=%u ram_mb=%u\n",
+           mew_vm_get_loaded_data_mod_count(vm),
+           mew_vm_get_loaded_dll_mod_count(vm),
+           mew_vm_get_live_hook_count(vm),
+           mew_vm_get_ram_mb(vm));
+    mew_vm_dump_mem_profile(vm);
     mew_vm_destroy(vm);
     return (rc == MEW_RUN_OK || rc == MEW_RUN_STEP_LIMIT || rc == MEW_RUN_HALTED) ? 0 : 2;
 }

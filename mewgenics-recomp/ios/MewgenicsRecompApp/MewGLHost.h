@@ -13,12 +13,18 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) double currentFps;
 @property (nonatomic, readonly) double aotPercent;
 @property (nonatomic, readonly) uint32_t aotLoadedCount;
+@property (nonatomic, readonly) uint32_t ramUsageMB;
+@property (nonatomic, readonly) uint32_t loadedDataMods;
+@property (nonatomic, readonly) uint32_t loadedDllMods;
+@property (nonatomic, readonly) uint32_t liveHookCount;
 @property (nonatomic, readonly, copy) NSString *aotErrorText;
 @property (nonatomic, readonly, copy) NSString *statusText;
 @property (nonatomic, readonly, copy) NSString *recentLogs;
-@property (nonatomic, assign) NSInteger resolutionPreset; /* 0=720p(1280), 1=900p(1600), 2=Native 2x */
+@property (nonatomic, assign) NSInteger resolutionPreset; /* 0=720p(1280), 1=540p(960), 2=900p(1600), 3=Native 2x */
+@property (nonatomic, assign) NSInteger targetFps;        /* 60 or 30 (CADisplayLink VBlank lock) */
 
 + (BOOL)isNativeAotBuild;
++ (BOOL)applyLowRamSettingsToPrefDir:(NSString *)prefDir forceOverwrite:(BOOL)force;
 - (void)startGameWithGameDir:(NSString *)gameDir
                      prefDir:(NSString *)prefDir
                      modsDir:(NSString *)modsDir

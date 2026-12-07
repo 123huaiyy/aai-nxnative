@@ -31,6 +31,12 @@ enum MewRecompFolders {
     }
 }
 
+struct MewManagedModItem: Identifiable, Equatable {
+    let id: String
+    var enabled: Bool
+    let badge: String
+}
+
 struct MewRecompDllReport: Identifiable {
     let id: String
     let sizeKB: Int64
@@ -40,14 +46,19 @@ struct MewRecompDllReport: Identifiable {
 
 @MainActor
 final class MewRecompModel: ObservableObject {
-    @Published var selftestLog: String = "点击下方按钮在当前 iPhone/iPad ARM64 CPU 上运行无 JIT 静态重编译 + MewAutoFix + x86_64 解释器实机验证。"
+    @Published var selftestLog: String = "点击下方按钮在当前 iPhone/iPad ARM64 CPU 上运行无 JIT 静态重编译 + MewAutoFix + x86_64 Mod 自检。"
     @Published var selftestPassed: Bool? = nil
     @Published var gpakStats: MewGpakStats? = nil
     @Published var gpakStatus: String = "等待导入 MewgenicsRecomp/game/resources.gpak"
     @Published var exePresent: Bool = false
-    @Published var dataModsCount: Int = 0
+    @Published var dataMods: [MewManagedModItem] = []
+    @Published var dllMods: [MewManagedModItem] = []
     @Published var autofixSummary: String = "尚未执行设备端自动修复扫描。"
+    @Published var lowRamNotice: String = ""
     @Published var dllReports: [MewRecompDllReport] = []
+
+    var enabledDataModCount: Int { dataMods.filter(\.enabled).count }
+    var enabledDllModCount: Int { dllMods.filter(\.enabled).count }
 
     func refreshAll() {
         MewRecompFolders.ensure()
@@ -72,8 +83,141 @@ final class MewRecompModel: ObservableObject {
             gpakStatus = "请将 PC 游戏文件放到「文件 → 我的 iPhone → 喵喵的结合-重编译 → MewgenicsRecomp → game」"
         }
 
-        let modDirs = ((try? fm.contentsOfDirectory(atPath: MewRecompFolders.mods.path)) ?? []).filter { !$0.hasPrefix(".") }
-        dataModsCount = modDirs.count
+        refreshModsLists()
+    }
+
+    private func detectModBadge(at url: URL) -> String {
+        let fm = FileManager.default
+        var tags: [String] = []
+        let check: [(String, String)] = [("data", "数据"), ("swfs", "美术/SWF"), ("shaders", "着色器"), ("audio", "音频")]
+        for (sub, label) in check {
+            if fm.fileExists(atPath: url.appendingPathComponent(sub).path) {
+                tags.append(label)
+            }
+        }
+        if tags.isEmpty {
+            if let children = try? fm.contentsOfDirectory(atPath: url.path) {
+                if children.contains(where: { $0.lowercased().hasSuffix(".gpak") || $0.lowercased().hasSuffix(".rawpak") }) {
+                    tags.append("GPAK包")
+                } else if children.contains(where: { $0.lowercased().hasSuffix(".gon") }) {
+                    tags.append("GON配置")
+                }
+            }
+        }
+        return tags.isEmpty ? "文件夹Mod" : tags.joined(separator: "·")
+    }
+
+    func refreshModsLists() {
+        let fm = FileManager.default
+        let orderURL = MewRecompFolders.mods.appendingPathComponent("mod_order.txt")
+        let hasOrder = fm.fileExists(atPath: orderURL.path)
+        let savedOrder: [String] = (try? String(contentsOf: orderURL, encoding: .utf8))?
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("#") } ?? []
+
+        let rawDirs = ((try? fm.contentsOfDirectory(at: MewRecompFolders.mods, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? [])
+            .filter { url in
+                let name = url.lastPathComponent
+                if name == "__MACOSX" || name == "mod_order.txt" { return false }
+                let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                return isDir
+            }
+            .sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
+
+        let dirNames = Set(rawDirs.map(\.lastPathComponent))
+        var ordered: [MewManagedModItem] = []
+        var seen = Set<String>()
+        for name in savedOrder where dirNames.contains(name) && !seen.contains(name) {
+            seen.insert(name)
+            let url = MewRecompFolders.mods.appendingPathComponent(name)
+            ordered.append(MewManagedModItem(id: name, enabled: true, badge: detectModBadge(at: url)))
+        }
+        for url in rawDirs {
+            let name = url.lastPathComponent
+            if seen.contains(name) { continue }
+            seen.insert(name)
+            ordered.append(MewManagedModItem(id: name, enabled: !hasOrder, badge: detectModBadge(at: url)))
+        }
+        dataMods = ordered
+
+        let dllOrderURL = MewRecompFolders.dllMods.appendingPathComponent("dll_order.txt")
+        let hasDllOrder = fm.fileExists(atPath: dllOrderURL.path)
+        let savedDllOrder: [String] = (try? String(contentsOf: dllOrderURL, encoding: .utf8))?
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("#") } ?? []
+
+        let rawDlls = ((try? fm.contentsOfDirectory(at: MewRecompFolders.dllMods, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])) ?? [])
+            .filter { $0.pathExtension.lowercased() == "dll" }
+            .sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
+
+        let dllNames = Set(rawDlls.map(\.lastPathComponent))
+        var orderedDlls: [MewManagedModItem] = []
+        var seenDll = Set<String>()
+        for name in savedDllOrder where dllNames.contains(name) && !seenDll.contains(name) {
+            seenDll.insert(name)
+            let sz = Int64((try? MewRecompFolders.dllMods.appendingPathComponent(name).resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            orderedDlls.append(MewManagedModItem(id: name, enabled: true, badge: "x64 DLL · \(max(1, sz / 1024))KB"))
+        }
+        for url in rawDlls {
+            let name = url.lastPathComponent
+            if seenDll.contains(name) { continue }
+            seenDll.insert(name)
+            let sz = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            orderedDlls.append(MewManagedModItem(id: name, enabled: !hasDllOrder, badge: "x64 DLL · \(max(1, sz / 1024))KB"))
+        }
+        dllMods = orderedDlls
+    }
+
+    func saveDataModOrder() {
+        let lines = ["# Mewgenics-iOS-Recomp enabled data/workshop mods (load order)"] + dataMods.filter(\.enabled).map(\.id)
+        let txt = lines.joined(separator: "\n") + "\n"
+        try? txt.write(to: MewRecompFolders.mods.appendingPathComponent("mod_order.txt"), atomically: true, encoding: .utf8)
+    }
+
+    func saveDllModOrder() {
+        let lines = ["# Mewgenics-iOS-Recomp enabled x86_64 DLL mods (Zero-JIT + Crash Sentinel)"] + dllMods.filter(\.enabled).map(\.id)
+        let txt = lines.joined(separator: "\n") + "\n"
+        try? txt.write(to: MewRecompFolders.dllMods.appendingPathComponent("dll_order.txt"), atomically: true, encoding: .utf8)
+    }
+
+    func toggleDataMod(_ id: String) {
+        if let idx = dataMods.firstIndex(where: { $0.id == id }) {
+            dataMods[idx].enabled.toggle()
+            saveDataModOrder()
+        }
+    }
+
+    func moveDataMod(_ id: String, delta: Int) {
+        guard let idx = dataMods.firstIndex(where: { $0.id == id }) else { return }
+        let dst = idx + delta
+        guard dst >= 0 && dst < dataMods.count else { return }
+        dataMods.swapAt(idx, dst)
+        saveDataModOrder()
+    }
+
+    func toggleDllMod(_ id: String) {
+        if let idx = dllMods.firstIndex(where: { $0.id == id }) {
+            dllMods[idx].enabled.toggle()
+            saveDllModOrder()
+        }
+    }
+
+    func moveDllMod(_ id: String, delta: Int) {
+        guard let idx = dllMods.firstIndex(where: { $0.id == id }) else { return }
+        let dst = idx + delta
+        guard dst >= 0 && dst < dllMods.count else { return }
+        dllMods.swapAt(idx, dst)
+        saveDllModOrder()
+    }
+
+    func applyLowRamPreset() {
+        MewRecompFolders.ensure()
+        let ok = MewIOSCanvasView.applyLowRamSettings(toPrefDir: MewRecompFolders.saves.path, forceOverwrite: true)
+        lowRamNotice = ok
+            ? "已写入极致省内存配置（2048 安全图集 / 曲线 1.5 / 音效缓存 4MB / 关粒子噪点 / 零 CPU 重采样），存档完好无损！"
+            : "写入 settings.txt 失败，请检查权限。"
     }
 
     func runSelftest() {
@@ -91,7 +235,7 @@ final class MewRecompModel: ObservableObject {
         var shadersFixed = 0
         var pathsFixed = 0
 
-        // 1. Auto-repair Data Mods in MewgenicsRecomp/mods/
+        // 1. Scan Data Mods in MewgenicsRecomp/mods/ (also applied transparently live on open!)
         if let en = fm.enumerator(at: MewRecompFolders.mods, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
             for case let fileURL as URL in en {
                 guard (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
@@ -104,71 +248,67 @@ final class MewRecompModel: ObservableObject {
                     if fixes > 0 {
                         gonFixedFiles += 1
                         gonTotalFixes += Int(fixes)
-                        let rel = fileURL.lastPathComponent
-                        let dest = MewRecompFolders.repairedOut.appendingPathComponent("repaired_\(rel)")
-                        try? Data(String(cString: out).utf8).write(to: dest, options: .atomic)
                     }
                 } else if ext == "shader", let txt = try? String(contentsOf: fileURL, encoding: .utf8) {
                     var ok = false
                     let cap = txt.utf8.count + 2048
                     var out = [CChar](repeating: 0, count: cap)
                     _ = txt.withCString { mew_autofix_transpile_shader_es300($0, "", false, &out, cap, &ok) }
-                    if ok {
-                        shadersFixed += 1
-                        let dest = MewRecompFolders.repairedOut.appendingPathComponent(fileURL.lastPathComponent + ".es300.frag")
-                        try? Data(String(cString: out).utf8).write(to: dest, options: .atomic)
-                    }
+                    if ok { shadersFixed += 1 }
                 }
                 if fileURL.path.contains("\\") { pathsFixed += 1 }
             }
         }
 
-        // 2. Auto-inspect & test-load x86_64 DLL Mods via No-JIT PE64 loader + MewAutoFix!
-        var mem = MewGuestMem()
-        var hb = MewHookBridge()
+        // 2. Only load PE mirror for DLL pre-check when .dll files actually exist (keeps idle RAM near 0!)
         var rep = MewAutoFixReport()
-        mew_mem_init(&mem)
-        mew_hooks_init(&hb, nil, nil)
-        mew_register_generated_lifted_functions(&hb)
-
-        let exeURL = MewRecompFolders.game.appendingPathComponent("Mewgenics.exe")
-        if let exeData = try? Data(contentsOf: exeURL) {
-            exeData.withUnsafeBytes { ptr in
-                if let base = ptr.baseAddress?.assumingMemoryBound(to: UInt8.self) {
-                    _ = mew_mem_load_game_pe_mirror(&mem, base, exeData.count)
-                }
-            }
-        }
-
         var reports: [MewRecompDllReport] = []
-        let dllFiles = ((try? fm.contentsOfDirectory(at: MewRecompFolders.dllMods, includingPropertiesForKeys: [.fileSizeKey], options: .skipsHiddenFiles)) ?? [])
+        let dllFiles = ((try? fm.contentsOfDirectory(at: MewRecompFolders.dllMods, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])) ?? [])
             .filter { $0.pathExtension.lowercased() == "dll" }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
 
-        for dllURL in dllFiles {
-            let sz = Int64((try? dllURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-            if let data = try? Data(contentsOf: dllURL) {
-                let rc: Int32 = data.withUnsafeBytes { ptr in
-                    guard let base = ptr.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return -1 }
-                    return dllURL.lastPathComponent.withCString { namePtr in
-                        mew_autofix_load_dll_mod(&mem, &hb, namePtr, base, data.count, &rep)
+        if !dllFiles.isEmpty {
+            var mem = MewGuestMem()
+            var hb = MewHookBridge()
+            mew_mem_init(&mem)
+            mew_hooks_init(&hb, nil, nil)
+            mew_register_generated_lifted_functions(&hb)
+
+            let exeURL = MewRecompFolders.game.appendingPathComponent("Mewgenics.exe")
+            if let exeData = try? Data(contentsOf: exeURL) {
+                exeData.withUnsafeBytes { ptr in
+                    if let base = ptr.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                        _ = mew_mem_load_game_pe_mirror(&mem, base, exeData.count)
                     }
                 }
-                let status: String
-                switch rc {
-                case 0: status = "无 JIT 沙盒加载通过（Hook 已登记）"
-                case -3: status = "架构非 x86_64，已跳过"
-                case -4: status = "检测到加壳 RWX 节，MewAutoFix 已安全拦截"
-                case -7: status = "DllMain 触发异常，崩溃哨兵已安全隔离"
-                default: status = "PE64 预检未通过 (rc=\(rc))"
-                }
-                reports.append(MewRecompDllReport(id: dllURL.lastPathComponent, sizeKB: sz / 1024, status: status, ok: rc == 0))
             }
+
+            for dllURL in dllFiles {
+                let sz = Int64((try? dllURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                if let data = try? Data(contentsOf: dllURL) {
+                    let rc: Int32 = data.withUnsafeBytes { ptr in
+                        guard let base = ptr.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return -1 }
+                        return dllURL.lastPathComponent.withCString { namePtr in
+                            mew_autofix_load_dll_mod(&mem, &hb, namePtr, base, data.count, &rep)
+                        }
+                    }
+                    let status: String
+                    switch rc {
+                    case 0: status = "无 JIT 预检通过（启动游戏时将自动实机挂载）"
+                    case -3: status = "架构非 x86_64，已跳过"
+                    case -4: status = "检测到加壳 RWX 节，MewAutoFix 已安全拦截"
+                    case -7: status = "DllMain 触发异常，崩溃哨兵已安全隔离"
+                    default: status = "PE64 预检未通过 (rc=\(rc))"
+                    }
+                    reports.append(MewRecompDllReport(id: dllURL.lastPathComponent, sizeKB: sz / 1024, status: status, ok: rc == 0))
+                }
+            }
+            mew_mem_destroy(&mem)
         }
 
-        mew_mem_destroy(&mem)
         dllReports = reports
-        autofixSummary = "数据 Mod 修复：GON 语法修正 \(gonFixedFiles) 份（\(gonTotalFixes) 处）、Shader 转 ES300 \(shadersFixed) 份、路径归一 \(pathsFixed) 处；DLL Mod：扫描 \(rep.dll_mods_scanned) 个，成功 \(rep.dll_mods_loaded) 个，模糊 AOB 重定位 \(rep.aob_fuzzy_relocated) 处，RWX 拦截 \(rep.dll_rwx_blocked) 个，异常隔离 \(rep.crashes_trapped) 次。"
+        refreshModsLists()
+        autofixSummary = "数据 Mod 扫描：GON 待修 \(gonFixedFiles) 份（\(gonTotalFixes) 处，进入游戏时自动实时修补）、Shader ES300 \(shadersFixed) 份、路径归一 \(pathsFixed) 处；DLL Mod：扫描 \(rep.dll_mods_scanned) 个，通过 \(rep.dll_mods_loaded) 个，模糊 AOB \(rep.aob_fuzzy_relocated) 处，RWX 拦截 \(rep.dll_rwx_blocked) 个，异常隔离 \(rep.crashes_trapped) 次。"
     }
 }
 
@@ -183,21 +323,24 @@ struct MewPlayOverlayView: View {
     @State private var canvas = MewIOSCanvasView(frame: UIScreen.main.bounds)
     @State private var showHud = true
     @State private var showLogs = false
-    @State private var statusLine = "正在初始化无 JIT OpenGL ES 3.0 引擎..."
+    @State private var statusLine = "正在初始化无 JIT ARM64 引擎与全 Mod 运行时..."
     @State private var frames: UInt64 = 0
-    @State private var draws: UInt64 = 0
     @State private var fps: Double = 0
     @State private var aotPct: Double = 0
     @State private var aotCount: UInt32 = 0
+    @State private var ramMB: UInt32 = 0
+    @State private var activeMods: UInt32 = 0
     @State private var aotError = ""
     @State private var resPreset: Int = 0
+    @State private var targetFps: Int = 60
     @State private var logsText = ""
-    let timer = Timer.publish(every: 0.4, on: .main, in: .common).autoconnect()
+    let timer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
     private var resLabel: String {
         switch resPreset {
         case 0: return "720p"
-        case 1: return "900p"
+        case 1: return "540p极省"
+        case 2: return "900p"
         default: return "2x高清"
         }
     }
@@ -208,7 +351,7 @@ struct MewPlayOverlayView: View {
                 .ignoresSafeArea()
 
             VStack {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Button {
                         canvas.stopGame()
                         dismiss()
@@ -219,38 +362,49 @@ struct MewPlayOverlayView: View {
                             .background(.ultraThinMaterial, in: Capsule())
                     }
                     if showHud {
+                        let modTag = activeMods > 0 ? " · \(activeMods)Mod" : ""
+                        let ramTag = ramMB > 0 ? " · \(ramMB)MB" : ""
                         Text(aotCount > 0
-                             ? String(format: "AOT · %.0f FPS · %.0f%%原生 · %dx%d", fps, aotPct, canvas.backingWidth, canvas.backingHeight)
-                             : String(format: "解释器 · %.0f FPS · 帧:%llu", fps, frames))
+                             ? String(format: "AOT · %.0f FPS · %.0f%%%@%@", fps, aotPct, ramTag, modTag)
+                             : String(format: "解释器 · %.0f FPS%@%@", fps, ramTag, modTag))
                             .font(.system(.caption2, design: .monospaced))
-                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .padding(.horizontal, 9).padding(.vertical, 6)
                             .background(.black.opacity(0.65), in: Capsule())
                             .foregroundStyle(aotCount > 0 ? .green : .orange)
                     }
                     Spacer()
                     Button {
-                        resPreset = (resPreset + 1) % 3
+                        targetFps = (targetFps == 60) ? 30 : 60
+                        canvas.targetFps = targetFps
+                    } label: {
+                        Text(targetFps == 60 ? "60帧" : "30稳帧")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 8).padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
+                    Button {
+                        resPreset = (resPreset + 1) % 4
                         canvas.resolutionPreset = resPreset
                     } label: {
                         Text(resLabel)
                             .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 9).padding(.vertical, 6)
+                            .padding(.horizontal, 8).padding(.vertical, 6)
                             .background(.ultraThinMaterial, in: Capsule())
                     }
                     Button {
                         showLogs.toggle()
                     } label: {
                         Image(systemName: showLogs ? "terminal.fill" : "terminal")
-                            .padding(8).background(.ultraThinMaterial, in: Circle())
+                            .padding(7).background(.ultraThinMaterial, in: Circle())
                     }
                     Button {
                         showHud.toggle()
                     } label: {
                         Image(systemName: showHud ? "gamecontroller.fill" : "gamecontroller")
-                            .padding(8).background(.ultraThinMaterial, in: Circle())
+                            .padding(7).background(.ultraThinMaterial, in: Circle())
                     }
                 }
-                .padding(.horizontal, 12).padding(.top, 8)
+                .padding(.horizontal, 10).padding(.top, 8)
 
                 if !aotError.isEmpty {
                     Text("⚠️ AOT未生效：\(aotError)")
@@ -302,6 +456,7 @@ struct MewPlayOverlayView: View {
         .onAppear {
             MewRecompFolders.ensure()
             canvas.resolutionPreset = resPreset
+            canvas.targetFps = targetFps
             canvas.startGame(
                 withGameDir: MewRecompFolders.game.path,
                 prefDir: MewRecompFolders.saves.path,
@@ -314,10 +469,11 @@ struct MewPlayOverlayView: View {
         }
         .onReceive(timer) { _ in
             frames = canvas.frameCount
-            draws = canvas.drawCallCount
             fps = canvas.currentFps
             aotPct = canvas.aotPercent
             aotCount = canvas.aotLoadedCount
+            ramMB = canvas.ramUsageMB
+            activeMods = canvas.loadedDataMods + canvas.loadedDllMods
             aotError = canvas.aotErrorText
             statusLine = canvas.statusText
             if showLogs { logsText = canvas.recentLogs }
@@ -353,8 +509,8 @@ struct MewRecompRootView: View {
             overviewTab
                 .tabItem { Label("无 JIT 启动", systemImage: "play.display") }
                 .tag(0)
-            autofixTab
-                .tabItem { Label("MewAutoFix", systemImage: "wrench.and.screwdriver") }
+            modsTab
+                .tabItem { Label("Mod 与修复", systemImage: "puzzlepiece.extension") }
                 .tag(1)
             assetsTab
                 .tabItem { Label("原生资产", systemImage: "archivebox") }
@@ -378,12 +534,12 @@ struct MewRecompRootView: View {
                             .overlay(LinearGradient(colors: [.clear, .black.opacity(0.85)], startPoint: .top, endPoint: .bottom))
                         VStack(alignment: .leading, spacing: 3) {
                             Text(MewIOSCanvasView.isNativeAotBuild()
-                                 ? "喵喵的结合 · 真原生 ARM64 AOT 版 v0.3.1 极速版"
-                                 : "喵喵的结合 · 免 JIT 静态重编译版 v0.3.1")
+                                 ? "喵喵的结合 · 真原生 ARM64 AOT v0.3.2"
+                                 : "喵喵的结合 · 免 JIT 静态重编译版 v0.3.2")
                                 .font(.headline.weight(.bold)).foregroundStyle(.white)
                             Text(MewIOSCanvasView.isNativeAotBuild()
-                                 ? "57,174 原生 ARM64 静态编译（零 JIT）· 1024项TLB · 脏行TBO · P核QoS"
-                                 : "零 JIT 预解码 x86_64 引擎 + 硬件 OpenGL ES 3.0 + MewAutoFix")
+                                 ? "零头Slab极低内存 · CADisplayLink稳帧 · 全Mod实机接入（数据+DLL）"
+                                 : "零 JIT 引擎 + 硬件 OpenGL ES 3.0 + 全 Mod 支持")
                                 .font(.caption2).foregroundStyle(.white.opacity(0.85))
                         }.padding(10)
                     }
@@ -409,20 +565,30 @@ struct MewRecompRootView: View {
                     .tint(model.exePresent ? Color(red: 0.85, green: 0.56, blue: 0.16) : .gray)
                     .disabled(!model.exePresent)
 
+                    LabeledContent("已启用数据/工坊 Mod", value: "\(model.enabledDataModCount) / \(model.dataMods.count)")
+                    LabeledContent("已启用 x86_64 DLL Mod", value: "\(model.enabledDllModCount) / \(model.dllMods.count)")
+
+                    Button {
+                        model.applyLowRamPreset()
+                    } label: {
+                        Label("一键应用极致省内存配置（不删存档）", systemImage: "memorychip")
+                    }
+                    if !model.lowRamNotice.isEmpty {
+                        Text(model.lowRamNotice).font(.caption2).foregroundStyle(.green)
+                    }
+
                     Text(model.exePresent
-                         ? "已检测到游戏资产（\(model.gpakStatus)）。点击上方按钮即可直接拉起硬件 OpenGL ES 3.0 画布并运行游戏，全程无需开启 JIT！操作：单指点击/拖动=鼠标左键，双指点击=右键，双指上下滑=缩放。"
+                         ? "已检测到游戏资产（\(model.gpakStatus)）。进入游戏后可随时点顶部「60帧/30稳帧」和「720p/540p极省」实时调节稳帧与内存。"
                          : "请把 Mewgenics.exe 和 resources.gpak 放到「文件 → 我的 iPhone → 喵喵的结合-重编译 → MewgenicsRecomp → game」，然后点下方刷新。")
                         .font(.caption).foregroundStyle(.secondary)
-                    Button("刷新资产检测") { model.refreshAll() }
+                    Button("刷新资产与 Mod 列表") { model.refreshAll() }
                 }
 
-                Section("已链接至本 ARM64 二进制的重编译表（0 JIT）") {
+                Section("引擎规格（0 JIT）") {
                     LabeledContent("执行引擎模式", value: MewIOSCanvasView.isNativeAotBuild() ? "真原生 ARM64 AOT 机器码（~95%+ 原生）" : "零 JIT 解释器")
-                    LabeledContent("Mewgenics.exe 总函数 (.pdata)", value: "\(MEW_TOTAL_PDATA_FUNCS)")
-                    LabeledContent("游戏与自研引擎区 (<0x0a80000)", value: "\(MEW_GAME_REGION_FUNCS)")
+                    LabeledContent("原生静态编译函数", value: "\(MEW_TOTAL_PDATA_FUNCS)")
                     LabeledContent("原生 HLE 切面（SDL3 / FAudio / IAT）", value: "\(MEW_HLE_SDL3_EXPORTS) / \(MEW_HLE_FAUDIO_EXPORTS) / \(MEW_HLE_WIN32_IAT_COUNT)")
-                    LabeledContent("已生成 RTTI C++ 虚表映射", value: "\(g_mew_vtable_total_count)")
-                    LabeledContent("已索引 MSVC FH4 异常处理表", value: "\(g_mew_fh4_total_count)")
+                    LabeledContent("已索引 RTTI 虚表 / FH4 异常表", value: "\(g_mew_vtable_total_count) / \(g_mew_fh4_total_count)")
                 }
 
                 Section("实机无 JIT 重编译 & DLL Mod 桥接验证") {
@@ -445,44 +611,93 @@ struct MewRecompRootView: View {
         }
     }
 
-    private var autofixTab: some View {
+    private var modsTab: some View {
         NavigationStack {
             List {
-                Section("一键自动修复（数据 Mod + x86_64 DLL Mod）") {
-                    Button {
-                        model.runAutoFixPass()
-                    } label: {
-                        Label("立即扫描并修复全部 Mod", systemImage: "wand.and.stars")
-                    }
-                    Text(model.autofixSummary).font(.caption).foregroundStyle(.secondary)
-                }
-
-                Section("自动修复能力清单") {
-                    Text("• 模糊 AOB 自动重定位：DLL 特征码因版本更新偏移变化时，自动掩码 rel32/disp32 重新命中\n• RWX 加壳安全拦截：阻止 RUNE 等加壳 DLL 破坏内存\n• 无 JIT x86_64 解释器：直接运行闭源 PC DLL 钩子，共享原版结构体偏移\n• 崩溃哨兵：DLL 越界或异常时自动隔离并无缝回退原版函数\n• 数据 Mod 修复：修补 GON 语法手误、Windows 路径反斜杠、GLSL 150 → Metal/ES300 着色器转译")
-                        .font(.caption)
-                }
-
-                Section("DLL Mod 沙盒实测结果（MewgenicsRecomp/dll_mods/）") {
-                    if model.dllReports.isEmpty {
-                        Text("未发现 DLL Mod。把 PC 的 `.dll` Mod 放进「文件 → 我的 iPhone → 喵喵的结合-重编译 → MewgenicsRecomp → dll_mods」后再点上方扫描。")
+                Section("数据 / 创意工坊 / 汉化 / GPAK Mod（MewgenicsRecomp/mods/）") {
+                    if model.dataMods.isEmpty {
+                        Text("暂未检测到数据 Mod。把 PC / 创意工坊 Mod 文件夹复制到「文件 → 我的 iPhone → 喵喵的结合-重编译 → MewgenicsRecomp → mods」，点刷新即可通过官方 -modpaths 原生加载（支持 .append/.merge/.patch/data/swfs/shaders/audio）。")
                             .font(.caption).foregroundStyle(.secondary)
                     } else {
-                        ForEach(model.dllReports) { item in
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack {
-                                    Text(item.id).font(.subheadline.weight(.semibold))
-                                    Spacer()
-                                    Text("\(item.sizeKB) KB").font(.caption2).foregroundStyle(.secondary)
+                        ForEach(model.dataMods) { item in
+                            HStack(spacing: 8) {
+                                Button {
+                                    model.toggleDataMod(item.id)
+                                } label: {
+                                    Image(systemName: item.enabled ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(item.enabled ? .green : .secondary)
                                 }
-                                Text(item.status)
-                                    .font(.caption2)
-                                    .foregroundStyle(item.ok ? .green : .orange)
+                                .buttonStyle(.plain)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.id).font(.subheadline.weight(.semibold))
+                                    Text(item.badge).font(.caption2).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button { model.moveDataMod(item.id, delta: -1) } label: {
+                                    Image(systemName: "arrow.up.circle").font(.callout)
+                                }.buttonStyle(.plain)
+                                Button { model.moveDataMod(item.id, delta: 1) } label: {
+                                    Image(systemName: "arrow.down.circle").font(.callout)
+                                }.buttonStyle(.plain)
                             }
                         }
                     }
                 }
+
+                Section("Windows x86_64 DLL 插件 Mod（MewgenicsRecomp/dll_mods/）") {
+                    if model.dllMods.isEmpty {
+                        Text("暂未检测到 DLL Mod。把 PC 的 `.dll` Mod 放进「MewgenicsRecomp → dll_mods」，启动游戏时将通过无 JIT 引擎实机挂载（内置模糊 AOB 重定位 + 崩溃哨兵隔离）。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        ForEach(model.dllMods) { item in
+                            HStack(spacing: 8) {
+                                Button {
+                                    model.toggleDllMod(item.id)
+                                } label: {
+                                    Image(systemName: item.enabled ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(item.enabled ? .green : .secondary)
+                                }
+                                .buttonStyle(.plain)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.id).font(.subheadline.weight(.semibold))
+                                    Text(item.badge).font(.caption2).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button { model.moveDllMod(item.id, delta: -1) } label: {
+                                    Image(systemName: "arrow.up.circle").font(.callout)
+                                }.buttonStyle(.plain)
+                                Button { model.moveDllMod(item.id, delta: 1) } label: {
+                                    Image(systemName: "arrow.down.circle").font(.callout)
+                                }.buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+
+                Section("MewAutoFix 自动兼容扫描与预检") {
+                    Button {
+                        model.runAutoFixPass()
+                    } label: {
+                        Label("扫描全部数据 Mod 与 DLL Mod", systemImage: "wand.and.stars")
+                    }
+                    Button("重新读取 Mod 目录") { model.refreshModsLists() }
+                    Text(model.autofixSummary).font(.caption).foregroundStyle(.secondary)
+
+                    ForEach(model.dllReports) { item in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text(item.id).font(.subheadline.weight(.semibold))
+                                Spacer()
+                                Text("\(item.sizeKB) KB").font(.caption2).foregroundStyle(.secondary)
+                            }
+                            Text(item.status)
+                                .font(.caption2)
+                                .foregroundStyle(item.ok ? .green : .orange)
+                        }
+                    }
+                }
             }
-            .navigationTitle("MewAutoFix 修复中心")
+            .navigationTitle("Mod 管理与修复")
         }
     }
 
@@ -506,7 +721,7 @@ struct MewRecompRootView: View {
                         LabeledContent("LVL 战棋房间", value: "\(st.lvl_count)")
                         LabeledContent("GLSL 着色器", value: "\(st.shader_count)")
                         LabeledContent("WAV / OGG 音频", value: "\(st.audio_count)")
-                        LabeledContent("已检测到本地数据 Mod", value: "\(model.dataModsCount)")
+                        LabeledContent("已启用数据 / DLL Mod", value: "\(model.enabledDataModCount) / \(model.enabledDllModCount)")
                     }
                 }
             }

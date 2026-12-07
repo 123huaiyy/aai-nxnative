@@ -1,5 +1,5 @@
 /*
- * Native iOS 16+ OpenGL ES 3.0 Hardware Canvas & Touch Host (MewGLHost.m)
+ * Native iOS 16+ OpenGL ES 3.0 Hardware Canvas, CADisplayLink VBlank Pacer & Touch Host (MewGLHost.m)
  * ZERO JIT — binds CAEAGLLayer + EAGLContext(ES3) to Mewgenics Zero-JIT C11 Engine.
  */
 #import "MewGLHost.h"
@@ -9,13 +9,25 @@
 #import <OpenGLES/ES3/gl.h>
 #import <OpenGLES/ES3/glext.h>
 #include <dlfcn.h>
+#include <mach/mach.h>
 #include <pthread.h>
 #include <string.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include "mew_vm.h"
+#include "mew_host_ext.h"
 #ifdef MEW_WITH_AOT_LIB
 extern void mew_aot_register_all(MewVm *vm);
 #endif
+
+static uint32_t ios_phys_footprint_mb(void) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) {
+        return (uint32_t)(info.phys_footprint >> 20);
+    }
+    return 0;
+}
 
 static NSString *mew_aot_dylib_path(void) {
     NSString *fw = [NSBundle mainBundle].privateFrameworksPath;
@@ -73,12 +85,26 @@ typedef struct {
     CFTimeInterval fpsPrevTime;
     MewCpu *mainCpu;
     MewVm *vm;
+    /* CADisplayLink VBlank synchronization */
+    pthread_mutex_t vsyncMtx;
+    pthread_cond_t  vsyncCond;
+    uint64_t        vsyncTick;
+    uint64_t        lastConsumedTick;
+    bool            vsyncActive;
+    bool            postLoadTrimmed;
 } IOSHostCtx;
+
+/* Weak proxy avoids CADisplayLink -> MewIOSCanvasView retain cycle */
+@interface MewDisplayLinkProxy : NSObject
+@property (nonatomic, weak) MewIOSCanvasView *owner;
+- (void)onDisplayLink:(CADisplayLink *)link;
+@end
 
 @interface MewIOSCanvasView () {
     MewVm *_vm;
     IOSHostCtx _host;
     EAGLContext *_strongGlCtx;
+    CADisplayLink *_displayLink;
     pthread_t _gameThread;
     BOOL _threadStarted;
     NSLock *_logLock;
@@ -90,6 +116,7 @@ typedef struct {
     CGPoint _lastTouchPt;
     NSUInteger _activeTouchCount;
     NSInteger _resolutionPreset;
+    NSInteger _targetFps;
 }
 @property (nonatomic, readwrite) NSInteger backingWidth;
 @property (nonatomic, readwrite) NSInteger backingHeight;
@@ -100,11 +127,23 @@ typedef struct {
 @property (nonatomic, readwrite) double currentFps;
 @property (nonatomic, readwrite) double aotPercent;
 @property (nonatomic, readwrite) uint32_t aotLoadedCount;
+@property (nonatomic, readwrite) uint32_t ramUsageMB;
+@property (nonatomic, readwrite) uint32_t loadedDataMods;
+@property (nonatomic, readwrite) uint32_t loadedDllMods;
+@property (nonatomic, readwrite) uint32_t liveHookCount;
 @property (nonatomic, readwrite, copy) NSString *aotErrorText;
 @property (nonatomic, readwrite, copy) NSString *statusText;
 @property (nonatomic, strong, nullable) EAGLContext *strongGlCtx;
 - (void)appendLogLine:(NSString *)line;
 - (void)applyResolutionScale;
+- (void)handleDisplayLinkTick;
+@end
+
+@implementation MewDisplayLinkProxy
+- (void)onDisplayLink:(CADisplayLink *)link {
+    (void)link;
+    [self.owner handleDisplayLinkTick];
+}
 @end
 
 static void ios_log_cb(void *ctx, const char *line) {
@@ -205,6 +244,21 @@ static void ios_rebuild_renderbuffers(IOSHostCtx *hc) {
     mew_sdl_push_window_resized(hc->vm, hc->rbWidth, hc->rbHeight);
 }
 
+static void ios_wait_display_vsync(IOSHostCtx *hc) {
+    pthread_mutex_lock(&hc->vsyncMtx);
+    if (hc->vsyncActive && !hc->vm->quit_requested && hc->vsyncTick == hc->lastConsumedTick) {
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        uint64_t usec = (uint64_t)tv.tv_usec + 40000ULL; /* 40ms safety cap */
+        struct timespec ts;
+        ts.tv_sec  = tv.tv_sec + (time_t)(usec / 1000000ULL);
+        ts.tv_nsec = (long)((usec % 1000000ULL) * 1000ULL);
+        pthread_cond_timedwait(&hc->vsyncCond, &hc->vsyncMtx, &ts);
+    }
+    hc->lastConsumedTick = hc->vsyncTick;
+    pthread_mutex_unlock(&hc->vsyncMtx);
+}
+
 static void ios_swap_buffers_cb(void *ctx) {
     IOSHostCtx *hc = (IOSHostCtx *)ctx;
     if (!hc || !hc->glCtx) return;
@@ -212,10 +266,23 @@ static void ios_swap_buffers_cb(void *ctx) {
         hc->needsResize = 0;
         ios_rebuild_renderbuffers(hc);
     }
-    /* Tell Apple TBDR GPU to discard depth+stencil tiles instead of writing them back to DRAM! */
+
+    uint64_t fdraws = hc->vm->draw_call_count - hc->prevDraws;
+    hc->prevDraws = hc->vm->draw_call_count;
+
+    /* Discard Apple TBDR depth+stencil tiles so they are NEVER written back to DRAM! */
     static const GLenum kDiscard[2] = { GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT };
     glBindFramebuffer(GL_FRAMEBUFFER, hc->fbo);
     glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, kDiscard);
+
+    /* Pace gameplay frames cleanly on CADisplayLink VBlank (eliminates usleep beat jitter!) */
+    if (fdraws > 6) {
+        if (!hc->postLoadTrimmed && fdraws > 20) {
+            hc->postLoadTrimmed = true;
+            mew_vm_trim_memory(hc->vm);
+        }
+        ios_wait_display_vsync(hc);
+    }
 
     glBindRenderbuffer(GL_RENDERBUFFER, hc->colorRB);
     [hc->glCtx presentRenderbuffer:GL_RENDERBUFFER];
@@ -224,7 +291,7 @@ static void ios_swap_buffers_cb(void *ctx) {
     hc->view.frameCount = fc;
     hc->view.drawCallCount = hc->vm->draw_call_count;
 
-    /* Live rolling FPS + native AOT% every ~0.5s */
+    /* Live rolling FPS + native AOT% + real iOS Jetsam RAM footprint every ~0.5s */
     CFTimeInterval now = CACurrentMediaTime();
     if (hc->fpsPrevTime == 0.0) {
         hc->fpsPrevTime = now;
@@ -235,6 +302,11 @@ static void ios_swap_buffers_cb(void *ctx) {
         hc->fpsPrevTime = now;
         hc->fpsPrevFrames = fc;
         hc->view.currentFps = fps;
+        uint32_t phys = ios_phys_footprint_mb();
+        hc->view.ramUsageMB = phys > 0 ? phys : mew_vm_get_ram_mb(hc->vm);
+        hc->view.loadedDataMods = mew_vm_get_loaded_data_mod_count(hc->vm);
+        hc->view.loadedDllMods  = mew_vm_get_loaded_dll_mod_count(hc->vm);
+        hc->view.liveHookCount  = mew_vm_get_live_hook_count(hc->vm);
         MewCpu *mc = hc->mainCpu;
         if (mc) {
             uint64_t tot = mc->insn_count + mc->aot_insn_count;
@@ -243,8 +315,6 @@ static void ios_swap_buffers_cb(void *ctx) {
     }
 
     /* Pace loader screen gently so worker threads get full Apple Silicon cores */
-    uint64_t fdraws = hc->vm->draw_call_count - hc->prevDraws;
-    hc->prevDraws = hc->vm->draw_call_count;
     if (fdraws <= 6) usleep(8000);
 }
 
@@ -265,17 +335,10 @@ static void *ios_game_thread_main(void *arg) {
         MewVm *vm = hc->vm;
         MewIOSCanvasView *view = hc->view;
 
-        /* Pre-seed iOS-optimal settings.txt on first launch (disables desktop DXT S3TC & 4x MSAA, cuts boot time & VRAM!) */
-        NSString *steamDir = [NSString stringWithFormat:@"%s/76561198000068606", vm->pref_dir];
-        NSString *settingsPath = [steamDir stringByAppendingPathComponent:@"settings.txt"];
-        if (![[NSFileManager defaultManager] fileExistsAtPath:settingsPath]) {
-            [[NSFileManager defaultManager] createDirectoryAtPath:steamDir withIntermediateDirectories:YES attributes:nil error:nil];
-            NSString *prefLang = [NSLocale preferredLanguages].firstObject ?: @"en";
-            NSString *mewLang = @"en";
-            if ([prefLang hasPrefix:@"zh-Hant"] || [prefLang hasPrefix:@"zh-TW"] || [prefLang hasPrefix:@"zh-HK"]) mewLang = @"zh-TW";
-            else if ([prefLang hasPrefix:@"zh"]) mewLang = @"zh-CN";
-            NSString *defaults = [NSString stringWithFormat:@"antialias 0\ncurrent_language %@\ncurve_resolution 3\nnoise_and_grain off\nscreen_mode borderless\nsoundeffect_cache_size_mb 32\ntexture_atlas_size 2048\ntexture_compression false\nvignette_flicker off\nvsync true\n", mewLang];
-            [defaults writeToFile:settingsPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        /* Auto-seed or one-time upgrade settings.txt to ultra-low-RAM iOS defaults (preserves language & saves!) */
+        NSString *prefStr = [NSString stringWithUTF8String:vm->pref_dir];
+        if (prefStr) {
+            [MewIOSCanvasView applyLowRamSettingsToPrefDir:prefStr forceOverwrite:NO];
         }
 
         char exePath[640];
@@ -318,6 +381,17 @@ static void *ios_game_thread_main(void *arg) {
         }
 #endif
 
+        /* Mount ALL enabled Windows x86_64 .dll Mods directly into live MewVm (Zero-JIT + Crash Sentinel!) */
+        int dllLoaded = mew_vm_load_dll_mods(vm);
+        view.loadedDllMods = (uint32_t)(dllLoaded > 0 ? dllLoaded : 0);
+        view.liveHookCount = mew_vm_get_live_hook_count(vm);
+        if (dllLoaded > 0) {
+            char msg[192];
+            snprintf(msg, sizeof(msg), "[ios-mods] Loaded %d live x86_64 DLL mod(s) (%u hook(s) active, Crash Sentinel ON)",
+                     dllLoaded, view.liveHookCount);
+            ios_log_cb(hc, msg);
+        }
+
         MewCpu cpu;
         mew_cpu_init_thread(vm, &cpu, vm->exe_entry, 0);
         hc->mainCpu = &cpu;
@@ -329,8 +403,9 @@ static void *ios_game_thread_main(void *arg) {
         view.instructionCount = totalInsns;
         double aotPct = totalInsns ? (100.0 * (double)cpu.aot_insn_count / (double)totalInsns) : 0.0;
         char doneMsg[320];
-        snprintf(doneMsg, sizeof(doneMsg), "[ios-recomp] Session ended rc=%d frames=%llu insns=%llu (AOT=%.1f%%) %s",
-                 rc, (unsigned long long)vm->frame_count, (unsigned long long)totalInsns, aotPct, cpu.fault_msg);
+        snprintf(doneMsg, sizeof(doneMsg), "[ios-recomp] Session ended rc=%d frames=%llu insns=%llu (AOT=%.1f%%) ram=%uMB %s",
+                 rc, (unsigned long long)vm->frame_count, (unsigned long long)totalInsns, aotPct,
+                 ios_phys_footprint_mb(), cpu.fault_msg);
         ios_log_cb(hc, doneMsg);
 
         if (hc->glCtx) {
@@ -364,6 +439,59 @@ static void *ios_game_thread_main(void *arg) {
 #endif
 }
 
++ (BOOL)applyLowRamSettingsToPrefDir:(NSString *)prefDir forceOverwrite:(BOOL)force {
+    if (!prefDir.length) return NO;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *steamDir = [prefDir stringByAppendingPathComponent:@"76561198000068606"];
+    NSString *settingsPath = [steamDir stringByAppendingPathComponent:@"settings.txt"];
+    [fm createDirectoryAtPath:steamDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    NSString *prefLang = [NSLocale preferredLanguages].firstObject ?: @"en";
+    NSString *mewLang = @"en";
+    if ([prefLang hasPrefix:@"zh-Hant"] || [prefLang hasPrefix:@"zh-TW"] || [prefLang hasPrefix:@"zh-HK"]) mewLang = @"zh-TW";
+    else if ([prefLang hasPrefix:@"zh"]) mewLang = @"zh-CN";
+
+    BOOL exists = [fm fileExistsAtPath:settingsPath];
+    if (!exists || force) {
+        /* Preserve existing current_language if force-overwriting */
+        if (exists) {
+            NSString *old = [NSString stringWithContentsOfFile:settingsPath encoding:NSUTF8StringEncoding error:nil];
+            for (NSString *line in [old componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+                if ([line hasPrefix:@"current_language "]) {
+                    NSString *val = [[line substringFromIndex:17] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    if (val.length > 0) mewLang = val;
+                }
+            }
+        }
+        NSString *defaults = [NSString stringWithFormat:
+            @"antialias 0\n"
+             "current_language %@\n"
+             "curve_resolution 1.5\n"
+             "noise_and_grain off\n"
+             "screen_mode borderless\n"
+             "soundeffect_cache_size_mb 4\n"
+             "texture_atlas_size 2048\n"
+             "texture_compression false\n"
+             "texture_scale_big 1.0\n"
+             "texture_scale_small 1.0\n"
+             "vignette_flicker off\n"
+             "vsync true\n", mewLang];
+        return [defaults writeToFile:settingsPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+
+    /* Non-destructive upgrade for existing v0.3.0 / v0.3.1 users: inject missing low-RAM keys once! */
+    NSString *existing = [NSString stringWithContentsOfFile:settingsPath encoding:NSUTF8StringEncoding error:nil];
+    if (!existing) return NO;
+    if ([existing containsString:@"curve_resolution"]) return YES;
+    NSMutableString *updated = [existing mutableCopy];
+    if (![updated hasSuffix:@"\n"]) [updated appendString:@"\n"];
+    [updated appendString:@"curve_resolution 1.5\n"];
+    if (![updated containsString:@"soundeffect_cache_size_mb"]) [updated appendString:@"soundeffect_cache_size_mb 4\n"];
+    if (![updated containsString:@"noise_and_grain"]) [updated appendString:@"noise_and_grain off\n"];
+    if (![updated containsString:@"vignette_flicker"]) [updated appendString:@"vignette_flicker off\n"];
+    return [updated writeToFile:settingsPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
 + (Class)layerClass {
     return [CAEAGLLayer class];
 }
@@ -374,7 +502,8 @@ static void *ios_game_thread_main(void *arg) {
         self.opaque = YES;
         self.multipleTouchEnabled = YES;
         self.backgroundColor = [UIColor blackColor];
-        _resolutionPreset = 0; /* Default: 720p-class (~1280px max edge) for peak Apple GPU framerate & cool thermals */
+        _resolutionPreset = 0; /* Default: 720p (~1280px long edge) */
+        _targetFps = 60;
         CAEAGLLayer *eagl = (CAEAGLLayer *)self.layer;
         eagl.opaque = YES;
         eagl.drawableProperties = @{
@@ -386,8 +515,21 @@ static void *ios_game_thread_main(void *arg) {
         _logRing = [[NSMutableArray alloc] init];
         _statusText = @"准备就绪";
         _aotErrorText = @"";
+        pthread_mutex_init(&_host.vsyncMtx, NULL);
+        pthread_cond_init(&_host.vsyncCond, NULL);
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(handleMemoryWarning:)
+                                                     name:UIApplicationDidReceiveMemoryWarningNotification
+                                                   object:nil];
     }
     return self;
+}
+
+- (void)handleMemoryWarning:(NSNotification *)note {
+    (void)note;
+    if (_vm && _isRunning) {
+        mew_vm_trim_memory(_vm);
+    }
 }
 
 - (NSInteger)resolutionPreset {
@@ -396,11 +538,30 @@ static void *ios_game_thread_main(void *arg) {
 
 - (void)setResolutionPreset:(NSInteger)preset {
     if (preset < 0) preset = 0;
-    if (preset > 2) preset = 2;
+    if (preset > 3) preset = 3;
     _resolutionPreset = preset;
     [self applyResolutionScale];
     [self setNeedsLayout];
     [self layoutIfNeeded];
+}
+
+- (NSInteger)targetFps {
+    return _targetFps;
+}
+
+- (void)setTargetFps:(NSInteger)fps {
+    _targetFps = (fps <= 30) ? 30 : 60;
+    if (_displayLink) {
+        float f = (float)_targetFps;
+        _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(f, f, f);
+    }
+}
+
+- (void)handleDisplayLinkTick {
+    pthread_mutex_lock(&_host.vsyncMtx);
+    _host.vsyncTick++;
+    pthread_cond_signal(&_host.vsyncCond);
+    pthread_mutex_unlock(&_host.vsyncMtx);
 }
 
 - (void)applyResolutionScale {
@@ -413,10 +574,13 @@ static void *ios_game_thread_main(void *arg) {
     }
     CGFloat scale = screenScale;
     if (_resolutionPreset == 0) {
-        /* 720p performance target: ~1280px long edge */
+        /* 720p balanced target: ~1280px long edge */
         scale = MIN(screenScale, 1280.0 / longPt);
     } else if (_resolutionPreset == 1) {
-        /* 900p balanced target: ~1600px long edge */
+        /* 540p ultra-low-VRAM / ultra-smooth target: ~960px long edge */
+        scale = MIN(screenScale, 960.0 / longPt);
+    } else if (_resolutionPreset == 2) {
+        /* 900p crisp target: ~1600px long edge */
         scale = MIN(screenScale, 1600.0 / longPt);
     }
     if (scale < 1.0) scale = 1.0;
@@ -474,12 +638,37 @@ static void *ios_game_thread_main(void *arg) {
     snprintf(_vm->mods_dir, sizeof(_vm->mods_dir), "%s", modsDir.UTF8String ?: "");
     snprintf(_vm->dll_mods_dir, sizeof(_vm->dll_mods_dir), "%s", dllModsDir.UTF8String ?: "");
 
-    memset(&_host, 0, sizeof(_host));
+    /* Reset host fields while preserving initialized vsyncMtx/vsyncCond */
     _host.view = self;
     _host.eaglLayer = (CAEAGLLayer *)self.layer;
+    _host.glCtx = nil;
+    _host.fbo = 0;
+    _host.colorRB = 0;
+    _host.depthStencilRB = 0;
+    _host.needsResize = 0;
+    _host.prevDraws = 0;
+    _host.postLoadTrimmed = false;
+    _host.fpsPrevFrames = 0;
+    _host.fpsPrevTime = 0.0;
+    _host.mainCpu = NULL;
     _host.vm = _vm;
     _host.rbWidth = (GLint)(_backingWidth > 0 ? _backingWidth : 1280);
     _host.rbHeight = (GLint)(_backingHeight > 0 ? _backingHeight : 720);
+
+    pthread_mutex_lock(&_host.vsyncMtx);
+    _host.vsyncTick = 0;
+    _host.lastConsumedTick = 0;
+    _host.vsyncActive = true;
+    pthread_mutex_unlock(&_host.vsyncMtx);
+
+    /* Start CADisplayLink on main runloop for locked 60/30 Hz VBlank frame pacing */
+    [_displayLink invalidate];
+    MewDisplayLinkProxy *proxy = [[MewDisplayLinkProxy alloc] init];
+    proxy.owner = self;
+    _displayLink = [CADisplayLink displayLinkWithTarget:proxy selector:@selector(onDisplayLink:)];
+    float fps = (float)(_targetFps <= 30 ? 30 : 60);
+    _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(fps, fps, fps);
+    [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
 
     _vm->host.create_window = ios_create_window_cb;
     _vm->host.create_gl_context = ios_create_gl_ctx_cb;
@@ -491,7 +680,7 @@ static void *ios_game_thread_main(void *arg) {
     _vm->host.is_gles3 = true;
 
     self.isRunning = YES;
-    self.statusText = @"正在初始化无 JIT ARM64 引擎与 OpenGL ES 3.0...";
+    self.statusText = @"正在初始化无 JIT ARM64 引擎与全 Mod 运行时...";
 
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -503,6 +692,15 @@ static void *ios_game_thread_main(void *arg) {
 }
 
 - (void)stopGame {
+    if (_displayLink) {
+        [_displayLink invalidate];
+        _displayLink = nil;
+    }
+    pthread_mutex_lock(&_host.vsyncMtx);
+    _host.vsyncActive = false;
+    pthread_cond_broadcast(&_host.vsyncCond);
+    pthread_mutex_unlock(&_host.vsyncMtx);
+
     if (_vm) {
         _vm->quit_requested = true;
         mew_sdl_push_quit(_vm);
@@ -519,7 +717,10 @@ static void *ios_game_thread_main(void *arg) {
 }
 
 - (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
     [self stopGame];
+    pthread_cond_destroy(&_host.vsyncCond);
+    pthread_mutex_destroy(&_host.vsyncMtx);
 }
 
 /* ---------- Touch -> SDL3 Mouse / Right-Click / Scroll ---------- */
@@ -538,7 +739,6 @@ static void *ios_game_thread_main(void *arg) {
     CGPoint p = [self scaledPoint:t];
     _lastTouchPt = p;
     if (allCnt >= 2) {
-        /* 2-finger tap = Right Click (inspect / cancel in tactical combat!) */
         mew_sdl_push_mouse_motion(_vm, (float)p.x, (float)p.y, 0, 0, _vm->mouse_buttons);
         mew_sdl_push_mouse_button(_vm, 3, true, (float)p.x, (float)p.y);
     } else {
