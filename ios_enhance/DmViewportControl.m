@@ -19,6 +19,13 @@ static CGRect g_vp_last_host = {0};
 static CGRect g_vp_last_game = {0};
 static char g_vp_summary_buf[160];
 
+static inline CGRect vp_aspect_fill(CGRect b, CGFloat aspect) {
+    CGFloat w = b.size.width, h = b.size.height;
+    if (w <= 0 || h <= 0 || aspect <= 0) return CGRectZero;
+    if (w / h < aspect) w = h * aspect; else h = w / aspect;
+    return CGRectMake(floor(CGRectGetMidX(b) - w / 2), floor(CGRectGetMidY(b) - h / 2), w, h);
+}
+
 static CGFloat vp_clamp(CGFloat v, CGFloat lo, CGFloat hi) {
     if (!isfinite(v)) return lo;
     return v < lo ? lo : (v > hi ? hi : v);
@@ -402,7 +409,7 @@ DmLayout dm_viewport_apply(DmLayout base, CGRect containerBounds, UIEdgeInsets s
 
     CGRect r;
     if (cfg.mode == 1) {
-        r = dm_aspect_fill(host, aspect > 0 ? aspect : DM_PICTURE_16_9);
+        r = vp_aspect_fill(host, aspect > 0 ? aspect : DM_PICTURE_16_9);
     } else if (cfg.mode == 2) {
         r = host;
     } else {
