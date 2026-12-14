@@ -5,6 +5,50 @@ extension LauncherModel {
     func binding(_ s: Setting) -> Binding<String> { Binding(get: { self.values[s.env] ?? s.def }, set: { self.values[s.env] = $0 }) }
 }
 
+struct RowLabel<Lines: View>: View {
+    let icon: String
+    var changed = false
+    var changedHelp = ""
+    @ViewBuilder let lines: Lines
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: icon)
+                .foregroundStyle(changed ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                .frame(width: 20)
+                .accessibilityLabel(changed ? changedHelp : "")
+                .accessibilityHidden(!changed)
+            VStack(alignment: .leading, spacing: 4) { lines }
+        }
+    }
+}
+
+struct InfoButton: View {
+    let title, text: String
+    @State private var shown = false
+
+    var body: some View {
+        Button { shown.toggle() } label: {
+            Image(systemName: "info.circle")
+                .symbolVariant(shown ? .fill : .none)
+                .foregroundStyle(shown ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                .padding(4)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(-4)
+        .popover(isPresented: $shown) {
+            ScrollView {
+                Text(text).font(.footnote)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 260, alignment: .leading)
+                    .padding(14)
+            }
+            .presentationCompactAdaptation(.popover)
+        }
+    }
+}
+
 struct SettingRow: View {
     let s: Setting
     @ObservedObject var m: LauncherModel

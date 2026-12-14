@@ -3399,7 +3399,7 @@ index b15849e..269a447 100644
          let tapOn = dm_pad_tap()
          controls.append(UIAction(title: GameMenuText.tap.text, state: tapOn ? .on : .off) { _ in dm_pad_tap_set(!tapOn) })
 diff --git a/dm/ios/Sources/LauncherSettings.swift b/dm/ios/Sources/LauncherSettings.swift
-index 0fd1073..a6e97d2 100644
+index 0fd1073..d312d9a 100644
 --- a/dm/ios/Sources/LauncherSettings.swift
 +++ b/dm/ios/Sources/LauncherSettings.swift
 @@ -12,6 +12,8 @@ struct Setting: Decodable, Identifiable {
@@ -3451,12 +3451,13 @@ index 0fd1073..a6e97d2 100644
          ignoreSaved = env["DM_SAVED_CHOICES"] == "0"
          padPrefsChanged = !ignoreSaved && settings.contains { $0.env == "DM_MENU_BUTTON" } && Self.padPrefKeys.contains { defaults.object(forKey: $0) != nil }
          if ignoreSaved { fputs("launcher: saved choices ignored (DM_SAVED_CHOICES=0)\n", stderr) }
-@@ -188,6 +203,65 @@ final class LauncherModel: ObservableObject {
+@@ -188,6 +203,66 @@ final class LauncherModel: ObservableObject {
              let tag = s.isDefault(v) ? "" : (persist ? " (changed)" : " (saved choice)")
              fputs("launcher: \(s.env)=\(v)\(tag)\n", stderr)
          }
 +        applyPragmataEnvironment()
 +    }
++    func applySaved() { apply(persist: false) }
 +
 +    private func applyPragmataEnvironment() {
 +        let env = ProcessInfo.processInfo.environment
