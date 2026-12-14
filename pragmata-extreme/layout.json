@@ -1,0 +1,32 @@
+{
+  "game": "0400C76024710000",
+  "game_tsv": "# PRAGMATA (Switch 2, update v196608). Plays on the Mac: see README.md\n# RE Engine, SDK 20.5.15 built for the Switch 2 (Ounce), NVN2; Havok, Wwise. Modules main, sdk; subsdk0 and subsdk1 (C / libc) are not loaded.\n# The RomFS is three KPKA PAKs; the shaders are SDF definitions inside them (shader_split.py kpka_jobs / sdf_shaders), as in Monster Hunter Rise.\n# Made by scripts/build_ipa_from_nsp.py from the survey (dm/games/profile_guess.py); the values below are its guesses, kept as the game runs with them.\n\n# ---- Identity ----\ntitle_id\t0400C76024710000\nprogram_id\t0400C76024710000\n\n# ---- App ----\nname\tPRAGMATA\nipa\tPragmata.ipa\napp_category\tpublic.app-category.games\n\n# ---- Versions ----\nbuild\tv196608\tv196608\tmain=b83eeb94da35ff07d0cfa955875e8258\tsdk=820cd7d096aac448693f504400cc2375\npackage\tv196608\nshader_versions\tv196608\n\n# ---- Files ----\n# not loaded, main takes nothing from them the host does not supply: subsdk0 (C / libc), subsdk1 (C / libc)\nmodules\tmain sdk\nromfs_marker\tre_chunk_000.pak\nzip_store\t.pak:.metallib\n\n# ---- Memory ----\n# In its first 15 s in nnMain the game reserves 32.00 GiB (main+0x12de5a4) and 6.27 GiB (main+0x14cda60), reaching alias +38.41 GiB.\n# The Mac gives every game at least the Switch's 64 GiB; iOS takes this row: 40 GiB (verified on an A20 Pro iPhone with DM_ALIAS_SIZE=42949672960, issue #2935; requires the extended virtual addressing entitlement).\n# mem_reserve is the 40 GiB alias region plus the 640 MB the provisional profile had besides it (256 MB in front, a 128 MB heap region, the 256 MB of stacks).\nmem_reserve\t0xA28000000\nmem_alias\t0xA00000000\nmem_stack\t0x10000000\n# the sdk is built for the Switch 2 (spec: Ounce): its 9 GB pool\napp_pool\t0x240000000\n# the NPDM declares 20 MB of system resource\nsys_resource\t0x1400000\n\n# ---- Shader split ----\n# RE Engine: the shaders are SDF definitions inside the KPKA PAKs (shader_split.py kpka_jobs / sdf_shaders), as in Monster Hunter Rise's and PRAGMATA's profiles\nshader_groups\tre_chunk=sdf\nshader_note\tPRAGMATA shaders\n\n# heap check: 2026-11-09, heap 0.12 GB\n\n# ---- Address region check ----\n# the game calls nvnDeviceSetDepthMode with near = 0 in the check boot: the pipeline bases made before it runs are made for that mode\ndepth_mode\tzero\nfps_target\t30\nfps_link_cap\ton\npad_layout\tfull\ntouch_style\torbit\n\n# address regions: 2026-11-10, in its first 15 s in nnMain the game's regions reach alias +38.41 GB: the request returning to main+0x12de5a4 takes 32.00 GB and main+0x14cda60 takes 6.27 GB (rewrite 6d87e4dc95ee)\n",
+  "display_name": "PRAGMATA",
+  "version": "196608",
+  "language": "zh-Hans",
+  "app_category": "public.app-category.games",
+  "modules": [
+    {
+      "name": "main",
+      "size": 188169652,
+      "header": {
+        "PATCH_OFF": "-0x3d0000",
+        "KEY_PAGE_OFF": "0xb410000",
+        "KEY_PAGE_SIZE": "0x4000",
+        "TEXT_END": "0x7c18690",
+        "IMAGE_SIZE": "0xb414000",
+        "FILE_IMAGE_LEN": "0xb1ac000"
+      }
+    },
+    {
+      "name": "sdk",
+      "size": 17527636,
+      "header": {
+        "PATCH_OFF": "0x1000000",
+        "KEY_PAGE_OFF": "0xff0000",
+        "KEY_PAGE_SIZE": "0x4000",
+        "TEXT_END": "0x7b6990"
+      }
+    }
+  ]
+}

@@ -1,0 +1,63 @@
+name: PRAGMATA Extreme Optimization iOS Shell
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+
+jobs:
+  shell:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ci
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: seedds/nxnative
+          ref: c1359656b804c248c3a5836cc62377ec86d3cf60
+          path: nxnative
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          xcodebuild -downloadComponent MetalToolchain
+          xcrun metal --version
+          command -v xcodegen || brew install xcodegen
+          python3 -m pip install fonttools
+      - name: Apply patches and unified iOS enhancements
+        run: |
+          git -C nxnative apply --check --whitespace=nowarn "$GITHUB_WORKSPACE/ci/patches/pragmata-extreme-c135965.patch"
+          git -C nxnative apply --whitespace=nowarn "$GITHUB_WORKSPACE/ci/patches/pragmata-extreme-c135965.patch"
+          cp "$GITHUB_WORKSPACE/ci/art/PragmataTouch.png" nxnative/dm/ios/Sources/
+          python3 "$GITHUB_WORKSPACE/ci/ios_enhance/apply_ios_enhancements.py" nxnative
+      - name: Run host header and tool smoke tests
+        run: |
+          clang -Wall -Wextra -Werror -O2 -Inxnative/dm/gfx/nvn nxnative/dm/gfx/tests/t_framegen_budget.c -o "$RUNNER_TEMP/t_framegen_budget"
+          "$RUNNER_TEMP/t_framegen_budget"
+          python3 -m py_compile nxnative/dm/tools/pragmata_performance.py
+      - name: Build the app
+        run: python3 ci/ci/build_shell.py --repo nxnative --layout "$GITHUB_WORKSPACE/ci/pragmata-extreme/layout.json" --output "$RUNNER_TEMP/shell"
+      - name: Archive
+        run: |
+          cd "$RUNNER_TEMP/shell/out"
+          ditto -c -k --sequesterRsrc --keepParent DmIOS.app "$GITHUB_WORKSPACE/DmIOS-shell.zip"
+          cp shell.json "$GITHUB_WORKSPACE/shell.json"
+          cat "$GITHUB_WORKSPACE/shell.json"
+          ls -la "$GITHUB_WORKSPACE/DmIOS-shell.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pragmata-extreme-shell
+          path: |
+            DmIOS-shell.zip
+            shell.json
+          retention-days: 14
