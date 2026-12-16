@@ -1,0 +1,61 @@
+name: DBXV2 iOS Shell
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+
+jobs:
+  shell:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: ci
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: seedds/nxnative
+          ref: f3ec8fc81e49744d178379a38ceae0fc1cba04d0
+          path: nxnative
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.14'
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          xcodebuild -downloadComponent MetalToolchain
+          command -v xcodegen || brew install xcodegen
+          python3 -m pip install fonttools
+      - name: Apply patches and iOS enhancements
+        run: |
+          git -C nxnative apply --whitespace=nowarn "$GITHUB_WORKSPACE/ci/patches/four-ios-touch.patch"
+          git -C nxnative apply --whitespace=nowarn "$GITHUB_WORKSPACE/ci/patches/dbxv2-mods-profile.patch"
+          python3 "$GITHUB_WORKSPACE/ci/ios_enhance/apply_ios_enhancements.py" nxnative
+      - name: Layout
+        env:
+          LAYOUT: ewogICJnYW1lIjogIjAxMDA3OEQwMDBGODgwMDAiLAogICJtb2R1bGVzIjogWwogICAgewogICAgICAibmFtZSI6ICJtYWluIiwKICAgICAgInNpemUiOiA3OTgyMjg0OCwKICAgICAgImhlYWRlciI6IHsKICAgICAgICAiUEFUQ0hfT0ZGIjogIjB4NGJjMDAwMCIsCiAgICAgICAgIktFWV9QQUdFX09GRiI6ICIweDRiYjAwMDAiLAogICAgICAgICJLRVlfUEFHRV9TSVpFIjogIjB4NDAwMCIsCiAgICAgICAgIlRFWFRfRU5EIjogIjB4MTMxMDkwMCIKICAgICAgfQogICAgfSwKICAgIHsKICAgICAgIm5hbWUiOiAic3Vic2RrMCIsCiAgICAgICJzaXplIjogOTYzNTk4NCwKICAgICAgImhlYWRlciI6IHsKICAgICAgICAiUEFUQ0hfT0ZGIjogIjB4OTEwMDAwIiwKICAgICAgICAiS0VZX1BBR0VfT0ZGIjogIjB4OTBjMDAwIiwKICAgICAgICAiS0VZX1BBR0VfU0laRSI6ICIweDQwMDAiLAogICAgICAgICJURVhUX0VORCI6ICIweDU2MDRhMCIKICAgICAgfQogICAgfSwKICAgIHsKICAgICAgIm5hbWUiOiAic3Vic2RrMSIsCiAgICAgICJzaXplIjogNzUwMjA5MiwKICAgICAgImhlYWRlciI6IHsKICAgICAgICAiUEFUQ0hfT0ZGIjogIjB4NmMwMDAwIiwKICAgICAgICAiS0VZX1BBR0VfT0ZGIjogIjB4NmI0MDAwIiwKICAgICAgICAiS0VZX1BBR0VfU0laRSI6ICIweDQwMDAiLAogICAgICAgICJURVhUX0VORCI6ICIweDM1NDhlMCIKICAgICAgfQogICAgfSwKICAgIHsKICAgICAgIm5hbWUiOiAic2RrIiwKICAgICAgInNpemUiOiAxNDI1ODE4OCwKICAgICAgImhlYWRlciI6IHsKICAgICAgICAiUEFUQ0hfT0ZGIjogIjB4ZDIwMDAwIiwKICAgICAgICAiS0VZX1BBR0VfT0ZGIjogIjB4ZDE4MDAwIiwKICAgICAgICAiS0VZX1BBR0VfU0laRSI6ICIweDQwMDAiLAogICAgICAgICJURVhUX0VORCI6ICIweDU4MjY4MCIKICAgICAgfQogICAgfQogIF0sCiAgImdhbWVfdHN2IjogIiMgR2FtZSBwcm9maWxlIG9mIERSQUdPTiBCQUxMIFhFTk9WRVJTRSAyIEZPUiBOSU5URU5ETyBTV0lUQ0ggKHYxLjI3LjAwID0gdjI2ODY5NzYpXG5cbiMgLS0tLSBJZGVudGl0eSAtLS0tXG50aXRsZV9pZFx0MDEwMDc4RDAwMEY4ODAwMFxucHJvZ3JhbV9pZFx0MDEwMDc4RDAwMEY4ODAwMFxuXG4jIC0tLS0gQXBwIC0tLS1cbm5hbWVcdERSQUdPTiBCQUxMIFhFTk9WRVJTRSAyXG5pcGFcdERCWFYyLmlwYVxuYXBwX2NhdGVnb3J5XHRwdWJsaWMuYXBwLWNhdGVnb3J5LmFjdGlvbi1nYW1lc1xucGFkX2xheW91dFx0ZnVsbFxuXG4jIC0tLS0gVmVyc2lvbnMgLS0tLVxuYnVpbGRcdHYyNjg2OTc2XHQxLjI3LjAwXHRtYWluPTBhYWNlZTkxMzg4N2JhYTBhZTk5OTZlNWU1MDRmOWM1XHRzdWJzZGswPWViZWRiMjY0NWNiOGE5NjE3MTRlYmMyOWU5ZWVlMGE5XHRzdWJzZGsxPTg0ZTUwNDYwNDkzYTEyZjI2MTAwZTUxNTBmYmZmMjcxXHRzZGs9ZDlhZGQ3NmZjMjY0ODYzZDg1ZmJiZDFkNzAwNzZjNzZcbnBhY2thZ2VcdHYyNjg2OTc2XG5zaGFkZXJfdmVyc2lvbnNcdHYyNjg2OTc2XG5cbiMgLS0tLSBGaWxlcyAtLS0tXG5tb2R1bGVzXHRtYWluIHN1YnNkazAgc3Vic2RrMSBzZGtcbnJvbWZzX21hcmtlclx0ZGF0YTIuY3BrXG56aXBfc3RvcmVcdC5jcGs6LnVzbTouYWNiOi5hd2I6LmVtejoubWV0YWxsaWJcblxuIyAtLS0tIE1lbW9yeSAtLS0tXG5tZW1fcmVzZXJ2ZVx0MHgxMDAwMDAwMDBcbm1lbV9hbGlhc1x0MHgxMDAwMDAwMFxubWVtX3N0YWNrXHQweDEwMDAwMDAwXG5hcHBfcG9vbFx0MHhDRDUwMDAwMFxuc3lzX3Jlc291cmNlXHQweDBcbm1lbV91c2VkXHQweDZjMDAwMDBcblxuIyAtLS0tIFNoYWRlcnMgLS0tLVxuc2hhZGVyX2dyb3Vwc1x0L2FkYW1fc2hhZGVyLz1hZGFtIC89cm9tZnNcbnNoYWRlcl9ub3RlXHREUkFHT04gQkFMTCBYRU5PVkVSU0UgMiBzaGFkZXJzICh2MS4yNy4wMCArIGFkYW1fc2hhZGVyIGVteilcbiIsCiAgImRpc3BsYXlfbmFtZSI6ICLpvpnnj6DvvJrotoXlroflrpkyIiwKICAidmVyc2lvbiI6ICIxLjI3LjAwIiwKICAibGFuZ3VhZ2UiOiAiemgtSGFucyIKfQ==
+        run: |
+          echo "$LAYOUT" | base64 --decode > "$RUNNER_TEMP/layout.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps({k:v for k,v in d.items() if k!="game_tsv"}, indent=1))' "$RUNNER_TEMP/layout.json"
+      - name: Build the app
+        run: python3 ci/ci/build_shell.py --repo nxnative --layout "$RUNNER_TEMP/layout.json" --output "$RUNNER_TEMP/shell"
+      - name: Archive
+        run: |
+          cd "$RUNNER_TEMP/shell/out"
+          ditto -c -k --sequesterRsrc --keepParent DmIOS.app "$GITHUB_WORKSPACE/DmIOS-shell.zip"
+          cp shell.json "$GITHUB_WORKSPACE/shell.json"
+          ls -lh "$GITHUB_WORKSPACE/DmIOS-shell.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: dbxv2-ios-shell
+          path: |
+            DmIOS-shell.zip
+            shell.json
+          retention-days: 14

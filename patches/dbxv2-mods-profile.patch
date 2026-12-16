@@ -1,0 +1,33 @@
+diff --git a/dm/games/010078D000F88000/game.tsv b/dm/games/010078D000F88000/game.tsv
+new file mode 100644
+index 0000000..48cdce8
+--- /dev/null
++++ b/dm/games/010078D000F88000/game.tsv
+@@ -0,0 +1 @@
++placeholder
+diff --git a/dm/ios/Sources/main.m b/dm/ios/Sources/main.m
+index 7cd198e..6666e88 100644
+--- a/dm/ios/Sources/main.m
++++ b/dm/ios/Sources/main.m
+@@ -129,9 +129,9 @@ static int boot_env(void) {
+     NSFileManager *fm = NSFileManager.defaultManager;
+     NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
+     NSString *res = NSBundle.mainBundle.resourcePath;
+-    for (NSString *d in @[@"save", @"temp"]) [fm createDirectoryAtPath:[doc stringByAppendingPathComponent:d] withIntermediateDirectories:YES attributes:nil error:nil];
++    for (NSString *d in @[@"save", @"temp", @"mods"]) [fm createDirectoryAtPath:[doc stringByAppendingPathComponent:d] withIntermediateDirectories:YES attributes:nil error:nil];
+     // Keep game files and scratch data out of device backups (Documents is backed up by default; a RomFS placed there is many GB). Saves, logs and the pipeline list stay in the backup
+-    for (NSString *d in [@[@"romfs", @"aoc", @"temp"] arrayByAddingObjectsFromArray:[romfs_document_images(doc) valueForKey:@"lastPathComponent"]]) {
++    for (NSString *d in [@[@"romfs", @"aoc", @"mods", @"temp"] arrayByAddingObjectsFromArray:[romfs_document_images(doc) valueForKey:@"lastPathComponent"]]) {
+         NSURL *u = [NSURL fileURLWithPath:[doc stringByAppendingPathComponent:d]]; NSError *e = nil;
+         if ([fm fileExistsAtPath:u.path] && ![u setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:&e]) fprintf(stderr, "boot: %s could not be excluded from backup: %s\n", d.UTF8String, e.localizedDescription.UTF8String);
+     }
+@@ -181,6 +181,9 @@ static int boot_env(void) {
+     setenv("DM_GUEST_FILE_DIR", NSTemporaryDirectory().fileSystemRepresentation, 0);   // DM_GUEST_FILE (hle_svc.c) keeps the guest's memory in files there
+     setenv("DM_FONT_DIR", [[res stringByAppendingPathComponent:@"dm"] stringByAppendingPathComponent:@"font"].fileSystemRepresentation, 0);   // Shared-font stand-ins (standard.ttf / nintendo_ext.ttf): iOS lacks the macOS font path
+     aoc_locate();   // add-on content: Documents/aoc, else <App>/aoc; an empty Documents/aoc explicitly selects no DLC
++    NSString *mods = [doc stringByAppendingPathComponent:@"mods"];
++    if (!getenv("DM_ROMFS_OVERLAY")) setenv("DM_ROMFS_OVERLAY", mods.fileSystemRepresentation, 0);
++    fprintf(stderr, "boot: RomFS mod overlay %s (Documents/mods; matching files replace game archives)\n", getenv("DM_ROMFS_OVERLAY"));
+     NSString *pso = [res stringByAppendingPathComponent:@"pso"];   // the pipeline archive made offline (build_ipa.sh, dm/gfx/tools/pso_offline.py): the shader pairs' bases, which the device then does not build
+     if ([fm fileExistsAtPath:pso]) setenv("DM_PSO_BUNDLE", pso.fileSystemRepresentation, 0);
+     chdir(doc.fileSystemRepresentation);
